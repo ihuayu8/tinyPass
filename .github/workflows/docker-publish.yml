@@ -1,4 +1,4 @@
-name: Build and Push Docker Image
+name: Build, Push Docker Hub & Deploy Fly.io
 
 on:
   push:
@@ -10,9 +10,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional extra image tag (e.g. v0.4.0)"
+        description: "Optional extra image tag (e.g. v0.5.0)"
         required: false
         default: ""
+      skip_fly:
+        description: "Skip automatic Fly.io deployment"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -24,6 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      image: ${{ steps.info.outputs.image }}
+      pushed: ${{ steps.info.outputs.can_push }}
+      version: ${{ steps.info.outputs.version }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -87,6 +97,7 @@ jobs:
             type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
 
       - name: Build and push multi-arch image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -99,3 +110,60 @@ jobs:
             VERSION=${{ steps.info.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy-fly:
+    name: Deploy to Fly.io (256MB / 1GB)
+    needs: docker
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' && needs.docker.outputs.pushed == 'true' && inputs.skip_fly != true
+    concurrency:
+      group: deploy-fly-tinypass
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Fly.io deploy token
+        id: check
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -n "$FLY_API_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "FLY_API_TOKEN secret not set; skipping Fly.io deployment."
+          fi
+
+      - name: Set up flyctl
+        if: steps.check.outputs.enabled == 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy pre-built Docker Hub image to Fly.io
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP_NAME: ${{ vars.FLY_APP_NAME }}
+          IMAGE_NAME: ${{ needs.docker.outputs.image }}
+          IMAGE_VERSION: ${{ needs.docker.outputs.version }}
+        run: |
+          APP="${FLY_APP_NAME:-tinypass}"
+          IMAGE_REF="${IMAGE_NAME}:latest"
+          echo "Deploying ${IMAGE_REF} (version=${IMAGE_VERSION}) to Fly.io app '${APP}' (1x shared-cpu-1x 256MB, no remote build)..."
+          flyctl deploy \
+            --app "${APP}" \
+            --config fly.toml \
+            --image "${IMAGE_REF}" \
+            --ha=false \
+            --vm-size shared-cpu-1x \
+            --vm-memory 256 \
+            --yes
+
+      - name: Verify Fly.io health endpoint
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          FLY_APP_NAME: ${{ vars.FLY_APP_NAME }}
+        run: |
+          APP="${FLY_APP_NAME:-tinypass}"
+          curl -fsS --retry 5 --retry-delay 3 "https://${APP}.fly.dev/api/v1/health"
+          echo ""

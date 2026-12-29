@@ -61,9 +61,11 @@ See [docs/design.md](docs/design.md) for the complete architecture blueprint.
 
 This repository includes two workflows:
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Builds the embedded frontend, runs `go vet` / `go test`, and compiles the static Linux binary on pushes and PRs.
-- [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml): Builds and pushes multi-architecture (`linux/amd64`, `linux/arm64`) Docker images to Docker Hub on pushes to `main`, Git version tags (`v*.*.*`), or manual `workflow_dispatch`.
+- [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml): Builds and pushes multi-architecture (`linux/amd64`, `linux/arm64`) Docker images to Docker Hub on pushes to `main`, Git version tags (`v*.*.*`), or manual `workflow_dispatch`, then automatically deploys the pre-built image to Fly.io (`--ha=false`, 1× 256MB machine + 1GB volume) when `FLY_API_TOKEN` is configured.
 
 Configure these GitHub repository **Settings → Secrets and variables → Actions**:
 - **Secret `DOCKERHUB_USERNAME`**: Your Docker Hub username.
 - **Secret `DOCKERHUB_TOKEN`**: A Docker Hub Personal Access Token (with Read & Write permissions).
+- **Secret `FLY_API_TOKEN`** *(optional)*: Scoped Fly.io deploy token (`flyctl tokens create deploy --app tinypass`) for automatic post-push Fly.io deployment.
 - **Variable `DOCKERHUB_IMAGE`** *(optional)*: Custom target image name (defaults to `<DOCKERHUB_USERNAME>/tinypass`).
+- **Variable `FLY_APP_NAME`** *(optional)*: Custom Fly.io app name (defaults to `tinypass`).
