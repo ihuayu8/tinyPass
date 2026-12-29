@@ -135,7 +135,7 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
                 : 'Apps on tinypass-net connect directly over the internal Docker bridge network.'}
             </CardDescription>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" onClick={() => setShowPass((v) => !v)}>
               {showPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
               {showPass ? (lang === 'zh' ? '隐藏密码' : 'Hide') : lang === 'zh' ? '显示密码' : 'Reveal'}

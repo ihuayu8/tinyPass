@@ -150,9 +150,9 @@ export function TemplatesPage() {
           </p>
         </div>
 
-        <form onSubmit={handleLoadRemoteFeed} className="flex items-center gap-2">
+        <form onSubmit={handleLoadRemoteFeed} className="flex w-full items-center gap-2 sm:w-auto">
           <Input
-            className="h-8 w-64 text-xs font-mono"
+            className="h-9 min-w-0 flex-1 font-mono text-xs sm:h-8 sm:w-64 sm:flex-none"
             placeholder={lang === 'zh' ? '导入远程 JSON 模板源 URL（可选）' : 'Import remote JSON feed URL...'}
             value={feedUrl}
             onChange={(e) => setFeedUrl(e.target.value)}
@@ -180,7 +180,7 @@ export function TemplatesPage() {
             </button>
           ))}
         </div>
-        <div className="relative w-60">
+        <div className="relative w-full sm:w-60">
           <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
           <Input
             className="h-8 pl-8 text-xs"
@@ -245,7 +245,7 @@ export function TemplatesPage() {
                 </DialogDescription>
               </DialogHeader>
               <form onSubmit={handleDeploy} className="space-y-3.5">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>{lang === 'zh' ? '所属项目' : 'Project'}</Label>
                     <Select value={projectId} onValueChange={setProjectId}>
@@ -270,7 +270,7 @@ export function TemplatesPage() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>{lang === 'zh' ? '服务名称' : 'Service Name'}</Label>
                     <Input className="font-mono" value={serviceName} onChange={(e) => setServiceName(e.target.value)} required />

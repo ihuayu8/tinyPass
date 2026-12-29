@@ -414,12 +414,12 @@ export function AIAssistant({
       {/* Slide-over Obsidian Panel */}
       <div
         className={cn(
-          'relative z-10 flex h-full flex-col border-l border-border bg-background/95 backdrop-blur-xl shadow-2xl transition-all duration-200',
+          'relative z-10 flex h-[100dvh] flex-col border-l border-border bg-background/95 shadow-2xl backdrop-blur-xl transition-all duration-200',
           wide ? 'w-full max-w-[700px]' : 'w-full max-w-[460px]',
         )}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-border/80 px-4 py-3">
+        <div className="flex items-center justify-between gap-2 border-b border-border/80 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500/20 via-indigo-500/20 to-emerald-500/20 border border-blue-500/30 text-blue-400">
               <Sparkles className="h-4 w-4" />
@@ -441,11 +441,11 @@ export function AIAssistant({
             </div>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
             <Button
               variant="ghost"
               size="icon"
-              className="h-7 w-7"
+              className="h-8 w-8 sm:h-7 sm:w-7"
               title={lang === 'zh' ? 'MCP 外部接入设置' : 'External MCP Settings'}
               onClick={() => {
                 onClose()
@@ -458,7 +458,7 @@ export function AIAssistant({
               <Button
                 variant={configMode ? 'secondary' : 'ghost'}
                 size="icon"
-                className="h-7 w-7"
+                className="h-8 w-8 sm:h-7 sm:w-7"
                 title={lang === 'zh' ? '模型配置' : 'Model Settings'}
                 onClick={() => setConfigMode((v) => !v)}
               >
@@ -468,7 +468,7 @@ export function AIAssistant({
             <Button
               variant="ghost"
               size="icon"
-              className="h-7 w-7"
+              className="hidden h-7 w-7 sm:inline-flex"
               title={wide ? (lang === 'zh' ? '窄屏模式' : 'Compact') : (lang === 'zh' ? '宽屏模式' : 'Expand')}
               onClick={() => setWide((w) => !w)}
             >
@@ -478,14 +478,14 @@ export function AIAssistant({
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                className="h-8 w-8 text-muted-foreground hover:text-destructive sm:h-7 sm:w-7"
                 title={lang === 'zh' ? '清空对话' : 'Clear chat'}
                 onClick={clearChat}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
             )}
-            <Button variant="ghost" size="icon" className="h-7 w-7" onClick={onClose}>
+            <Button variant="ghost" size="icon" className="h-8 w-8 sm:h-7 sm:w-7" onClick={onClose}>
               <X className="h-4 w-4" />
             </Button>
           </div>
@@ -493,7 +493,7 @@ export function AIAssistant({
 
         {/* Inline Model Config View */}
         {(configMode || (aiCfg && !aiCfg.configured)) && (
-          <div className="border-b border-border bg-card/70 p-4 space-y-3 overflow-y-auto max-h-[70vh]">
+          <div className="max-h-[55dvh] space-y-3 overflow-y-auto border-b border-border bg-card/70 p-4 sm:max-h-[70vh]">
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-xs font-semibold">
@@ -518,7 +518,7 @@ export function AIAssistant({
               </div>
             ) : (
               <form onSubmit={handleSaveQuickConfig} className="space-y-3">
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <div className="space-y-1">
                     <Label className="text-[11px]">{lang === 'zh' ? '模型服务商' : 'Provider'}</Label>
                     <Select value={provider} onValueChange={handleSelectProvider}>
@@ -706,7 +706,7 @@ export function AIAssistant({
         </div>
 
         {/* Input Composer */}
-        <div className="border-t border-border/80 bg-card/40 p-3">
+        <div className="border-t border-border/80 bg-card/40 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3">
           <div className="relative flex items-end gap-2 rounded-xl border border-border bg-background/80 p-2 focus-within:border-foreground/30 transition-colors">
             <Textarea
               ref={inputRef}

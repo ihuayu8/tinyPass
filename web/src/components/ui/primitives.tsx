@@ -19,10 +19,10 @@ const buttonVariants = cva(
         link: 'text-foreground underline-offset-4 hover:underline',
       },
       size: {
-        default: 'h-9 px-3.5 py-2',
-        sm: 'h-8 rounded-md px-2.5 text-xs',
-        lg: 'h-10 rounded-md px-5',
-        icon: 'h-8 w-8',
+        default: 'h-10 px-3.5 py-2 sm:h-9',
+        sm: 'h-9 rounded-md px-2.5 text-xs sm:h-8',
+        lg: 'h-11 rounded-md px-5 sm:h-10',
+        icon: 'h-9 w-9 sm:h-8 sm:w-8',
       },
     },
     defaultVariants: {
@@ -52,7 +52,7 @@ export const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDi
     <div
       ref={ref}
       className={cn(
-        'rounded-xl border border-border bg-card text-card-foreground surface-elevated transition-colors',
+        'min-w-0 rounded-xl border border-border bg-card text-card-foreground surface-elevated transition-colors',
         className,
       )}
       {...props}
@@ -63,7 +63,7 @@ Card.displayName = 'Card'
 
 export const CardHeader = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
   ({ className, ...props }, ref) => (
-    <div ref={ref} className={cn('flex flex-col space-y-1 p-5', className)} {...props} />
+    <div ref={ref} className={cn('flex flex-col space-y-1 p-4 sm:p-5', className)} {...props} />
   ),
 )
 CardHeader.displayName = 'CardHeader'
@@ -83,7 +83,7 @@ export const CardDescription = React.forwardRef<HTMLParagraphElement, React.HTML
 CardDescription.displayName = 'CardDescription'
 
 export const CardContent = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
-  ({ className, ...props }, ref) => <div ref={ref} className={cn('p-5 pt-0', className)} {...props} />,
+  ({ className, ...props }, ref) => <div ref={ref} className={cn('p-4 pt-0 sm:p-5 sm:pt-0', className)} {...props} />,
 )
 CardContent.displayName = 'CardContent'
 

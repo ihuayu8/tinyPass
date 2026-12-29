@@ -49,9 +49,9 @@ export function AuthPage({ needsSetup, dbDialect, version, onAuthenticated }: Au
   }
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center bg-background bg-grid-pattern px-4 py-12 overflow-hidden">
+    <div className="relative flex min-h-[100dvh] items-center justify-center overflow-hidden bg-background bg-grid-pattern px-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] pt-[max(2.5rem,env(safe-area-inset-top))]">
       {/* Top-right language switcher */}
-      <div className="absolute right-5 top-5 z-20">
+      <div className="absolute right-4 top-[max(1rem,env(safe-area-inset-top))] z-20 sm:right-5 sm:top-5">
         <Button variant="outline" size="sm" onClick={toggleLang} className="gap-1.5 font-mono text-xs">
           <Languages className="h-3.5 w-3.5" />
           {lang === 'zh' ? 'EN' : '中文'}
@@ -59,7 +59,7 @@ export function AuthPage({ needsSetup, dbDialect, version, onAuthenticated }: Au
       </div>
 
       {/* Subtle radial top vignette */}
-      <div className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[720px] -translate-x-1/2 rounded-full bg-sky-500/8 blur-3xl" />
+      <div className="pointer-events-none absolute -top-40 left-1/2 h-[320px] w-[440px] -translate-x-1/2 rounded-full bg-sky-500/8 blur-3xl sm:h-[420px] sm:w-[720px]" />
 
       <div className="relative z-10 w-full max-w-md space-y-6">
         {/* Brand header */}
@@ -143,18 +143,18 @@ export function AuthPage({ needsSetup, dbDialect, version, onAuthenticated }: Au
         </Card>
 
         {/* Architecture highlights */}
-        <div className="grid grid-cols-3 gap-2 text-center">
-          <div className="rounded-lg border border-border/60 bg-card/40 px-2.5 py-2">
-            <Server className="mx-auto h-3.5 w-3.5 text-sky-400 mb-1" />
-            <div className="text-[11px] font-medium">{t('auth.featMultiServer')}</div>
+        <div className="grid grid-cols-3 gap-1.5 text-center sm:gap-2">
+          <div className="rounded-lg border border-border/60 bg-card/40 px-1.5 py-2 sm:px-2.5">
+            <Server className="mx-auto mb-1 h-3.5 w-3.5 text-sky-400" />
+            <div className="text-[10px] font-medium leading-tight sm:text-[11px]">{t('auth.featMultiServer')}</div>
           </div>
-          <div className="rounded-lg border border-border/60 bg-card/40 px-2.5 py-2">
-            <Lock className="mx-auto h-3.5 w-3.5 text-emerald-400 mb-1" />
-            <div className="text-[11px] font-medium">{t('auth.featAutoHttps')}</div>
+          <div className="rounded-lg border border-border/60 bg-card/40 px-1.5 py-2 sm:px-2.5">
+            <Lock className="mx-auto mb-1 h-3.5 w-3.5 text-emerald-400" />
+            <div className="text-[10px] font-medium leading-tight sm:text-[11px]">{t('auth.featAutoHttps')}</div>
           </div>
-          <div className="rounded-lg border border-border/60 bg-card/40 px-2.5 py-2">
-            <Activity className="mx-auto h-3.5 w-3.5 text-violet-400 mb-1" />
-            <div className="text-[11px] font-medium">{t('auth.featMonitor')}</div>
+          <div className="rounded-lg border border-border/60 bg-card/40 px-1.5 py-2 sm:px-2.5">
+            <Activity className="mx-auto mb-1 h-3.5 w-3.5 text-violet-400" />
+            <div className="text-[10px] font-medium leading-tight sm:text-[11px]">{t('auth.featMonitor')}</div>
           </div>
         </div>
 

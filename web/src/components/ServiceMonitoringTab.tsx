@@ -87,7 +87,7 @@ export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer 
   return (
     <div className="space-y-4">
       {/* Time Range Filter + Retention Notice */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card/70 px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card/70 px-3 py-2.5 sm:px-4">
         <div className="flex items-center gap-2.5 text-xs">
           <Badge variant="success" className="font-mono text-[10px]">
             <StatusDot status="online" /> {range === '15m' || range === '1h' ? (lang === 'zh' ? '5s 实时流' : '5s LIVE') : range}
@@ -100,7 +100,7 @@ export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer 
           </Link>
         </div>
 
-        <div className="inline-flex rounded-lg border border-border bg-secondary/60 p-0.5">
+        <div className="no-scrollbar inline-flex max-w-full overflow-x-auto rounded-lg border border-border bg-secondary/60 p-0.5">
           {ranges.map((r) => (
             <button
               key={r}

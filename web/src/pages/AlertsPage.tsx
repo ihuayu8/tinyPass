@@ -139,7 +139,7 @@ export function AlertsPage() {
                 <Label>{t('alerts.ruleName')}</Label>
                 <Input placeholder={t('alerts.ruleNamePlaceholder')} value={name} onChange={(e) => setName(e.target.value)} required />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>{t('alerts.scope')}</Label>
                   <Select
@@ -170,7 +170,7 @@ export function AlertsPage() {
                   </Select>
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>{t('alerts.threshold')}</Label>
                   <Input type="number" step="0.1" className="font-mono" value={threshold} onChange={(e) => setThreshold(e.target.value)} required />

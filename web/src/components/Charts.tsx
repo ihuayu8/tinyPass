@@ -53,7 +53,7 @@ export function TelemetryAreaChart({
   return (
     <div style={{ width: '100%', height }}>
       <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data} margin={{ top: 8, right: 8, left: -14, bottom: 0 }}>
+        <AreaChart data={data} margin={{ top: 8, right: 16, left: -2, bottom: 0 }}>
           <defs>
             {series.map((s) => (
               <linearGradient key={s.key} id={`grad-${s.key}`} x1="0" y1="0" x2="0" y2="1">
@@ -77,7 +77,7 @@ export function TelemetryAreaChart({
             tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'JetBrains Mono' }}
             axisLine={false}
             tickLine={false}
-            width={54}
+            width={80}
           />
           <Tooltip
             contentStyle={{
@@ -138,7 +138,7 @@ export function StatusStackedChart({
   return (
     <div style={{ width: '100%', height }}>
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={data} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+        <BarChart data={data} margin={{ top: 8, right: 16, left: -6, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="rgba(161,161,170,0.12)" vertical={false} />
           <XAxis
             dataKey="ts_sec"

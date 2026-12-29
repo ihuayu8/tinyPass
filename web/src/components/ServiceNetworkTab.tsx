@@ -124,7 +124,7 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader>
-            <CardTitle className="flex items-center gap-2">
+            <CardTitle className="flex flex-wrap items-center gap-2">
               <Globe className="h-4 w-4 text-sky-400" />
               {t('svc.boundDomains')}
             </CardTitle>
@@ -232,7 +232,7 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
         <Card className="lg:col-span-2">
           <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
             <div>
-              <CardTitle className="flex items-center gap-2">
+              <CardTitle className="flex flex-wrap items-center gap-2">
                 <Network className="h-4 w-4 text-emerald-400" />
                 {lang === 'zh' ? '端口映射配置（Swarm 端口发布）' : 'Port Mappings (Swarm Published Ports)'}
               </CardTitle>
@@ -242,7 +242,7 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
                   : 'Expose container TCP/UDP ports directly via Docker Swarm Ingress Routing Mesh or Host mode.'}
               </CardDescription>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" disabled={savingPorts} onClick={() => handleSavePorts(false)}>
                 <Save className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存端口' : 'Save'}
               </Button>

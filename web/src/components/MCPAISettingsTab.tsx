@@ -228,12 +228,12 @@ export function MCPAISettingsTab({ user }: { user: User }) {
       {/* 1. External MCP Server Card */}
       <Card>
         <CardHeader>
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Plug className="h-4 w-4 text-blue-400" />
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <CardTitle className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <Plug className="h-4 w-4 shrink-0 text-blue-400" />
                 {lang === 'zh' ? '对外 MCP 服务器 (Model Context Protocol)' : 'External MCP Server'}
-                <Badge variant={mcpInfo?.enabled ? 'success' : 'secondary'} className="text-[10px]">
+                <Badge variant={mcpInfo?.enabled ? 'success' : 'secondary'} className="shrink-0 whitespace-nowrap text-[10px]">
                   {mcpInfo?.enabled ? (lang === 'zh' ? '运行中' : 'Active') : lang === 'zh' ? '已关闭' : 'Disabled'}
                 </Badge>
               </CardTitle>
@@ -330,16 +330,18 @@ export function MCPAISettingsTab({ user }: { user: User }) {
               ).map(([tabKey, code]) => (
                 <TabsContent key={tabKey} value={tabKey}>
                   <div className="relative rounded-lg border border-border bg-black/70 p-3.5 font-mono text-[11px] text-zinc-200 overflow-x-auto">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="absolute right-2.5 top-2.5 h-7 px-2.5 text-[11px]"
-                      onClick={() => copyText(tabKey, code)}
-                    >
-                      {copiedKey === tabKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                      {copiedKey === tabKey ? (lang === 'zh' ? '已复制' : 'Copied') : lang === 'zh' ? '复制配置' : 'Copy'}
-                    </Button>
-                    <pre className="pr-24 leading-relaxed">{code}</pre>
+                    <div className="mb-2 flex justify-end sm:absolute sm:right-2.5 sm:top-2.5 sm:mb-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="h-8 px-2.5 text-[11px] sm:h-7"
+                        onClick={() => copyText(tabKey, code)}
+                      >
+                        {copiedKey === tabKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        {copiedKey === tabKey ? (lang === 'zh' ? '已复制' : 'Copied') : lang === 'zh' ? '复制配置' : 'Copy'}
+                      </Button>
+                    </div>
+                    <pre className="leading-relaxed sm:pr-24">{code}</pre>
                   </div>
                 </TabsContent>
               ))}
@@ -507,7 +509,7 @@ export function MCPAISettingsTab({ user }: { user: User }) {
                 />
               </div>
 
-              <div className="flex items-center gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <Button type="submit" disabled={savingAI}>
                   {savingAI ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                   {lang === 'zh' ? '保存 AI 配置' : 'Save AI Config'}

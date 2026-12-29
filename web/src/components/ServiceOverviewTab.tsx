@@ -222,8 +222,8 @@ export function ServiceOverviewTab({
               <Box className="h-4 w-4 text-sky-400" />
               {lang === 'zh' ? 'Docker Swarm 副本任务状态 (Tasks)' : 'Docker Swarm Replica Tasks'}
             </CardTitle>
-            <CardDescription className="font-mono mt-1 flex items-center gap-2">
-              <span>Service: {swarmName || '—'}</span>
+            <CardDescription className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
+              <span className="break-all">Service: {swarmName || '—'}</span>
               {swarmName && (
                 <button
                   onClick={() => {
@@ -300,8 +300,8 @@ export function ServiceOverviewTab({
       {/* Bottom: Networking & Configuration Spec Overview */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle className="flex items-center gap-2">
                 <Globe className="h-4 w-4 text-sky-400" />
                 {lang === 'zh' ? '访问入口（域名与端口）' : 'Access Endpoints (Domains & Ports)'}
@@ -321,13 +321,13 @@ export function ServiceOverviewTab({
                     href={`${d.https_enabled ? 'https' : 'http'}://${d.host}${d.path_prefix}`}
                     target="_blank"
                     rel="noreferrer"
-                    className="flex items-center justify-between rounded-md border border-border/60 bg-secondary/40 px-3 py-2 hover:border-sky-400/50 transition-colors"
+                    className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-secondary/40 px-3 py-2 transition-colors hover:border-sky-400/50"
                   >
-                    <span className="flex items-center gap-2 text-sky-400">
-                      {d.https_enabled ? <Lock className="h-3 w-3 text-emerald-400" /> : <Globe className="h-3 w-3" />}
-                      {d.host}{d.path_prefix !== '/' ? d.path_prefix : ''}
+                    <span className="flex min-w-0 items-center gap-2 text-sky-400">
+                      {d.https_enabled ? <Lock className="h-3 w-3 shrink-0 text-emerald-400" /> : <Globe className="h-3 w-3 shrink-0" />}
+                      <span className="truncate" title={`${d.host}${d.path_prefix !== '/' ? d.path_prefix : ''}`}>{d.host}{d.path_prefix !== '/' ? d.path_prefix : ''}</span>
                     </span>
-                    <span className="flex items-center gap-1.5 text-muted-foreground">
+                    <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
                       :{d.target_port} <ExternalLink className="h-3 w-3" />
                     </span>
                   </a>
@@ -350,8 +350,8 @@ export function ServiceOverviewTab({
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle className="flex items-center gap-2">
                 <HardDrive className="h-4 w-4 text-amber-400" />
                 {lang === 'zh' ? '规格与持久化挂载摘要' : 'Spec & Storage Summary'}
@@ -363,21 +363,21 @@ export function ServiceOverviewTab({
             </Button>
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-xs font-mono">
-            <div className="rounded-md bg-secondary/40 p-2.5">
+            <div className="min-w-0 rounded-md bg-secondary/40 p-2.5">
               <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '部署节点' : 'Node'}</div>
               <div className="mt-1 flex items-center gap-1.5 truncate"><Server className="h-3 w-3" /> {svc.node_name || svc.node_id}</div>
             </div>
-            <div className="rounded-md bg-secondary/40 p-2.5">
+            <div className="min-w-0 rounded-md bg-secondary/40 p-2.5">
               <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '源码 / 镜像' : 'Source'}</div>
               <div className="mt-1 truncate" title={svc.image || svc.git_url}>{svc.image || svc.git_url || 'Compose YAML'}</div>
             </div>
-            <div className="rounded-md bg-secondary/40 p-2.5">
+            <div className="min-w-0 rounded-md bg-secondary/40 p-2.5">
               <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '资源上限' : 'Limits'}</div>
               <div className="mt-1">
                 CPU: {svc.cpu_limit > 0 ? `${svc.cpu_limit}c` : '∞'} · RAM: {svc.mem_limit_mb > 0 ? `${svc.mem_limit_mb}MB` : '∞'}
               </div>
             </div>
-            <div className="rounded-md bg-secondary/40 p-2.5">
+            <div className="min-w-0 rounded-md bg-secondary/40 p-2.5">
               <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '挂载卷 / 配置文件' : 'Mounts'}</div>
               <div className="mt-1">
                 {totalMounts} {lang === 'zh' ? '项持久化挂载' : 'mounts'} ({svc.volumes?.length ?? 0} vol / {svc.file_mounts?.length ?? 0} file)

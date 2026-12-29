@@ -227,7 +227,7 @@ export function ServiceDetailPage() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <Button size="sm" onClick={handleDeploy}>
             <Rocket className="h-3.5 w-3.5" /> {t('project.deploy')}
           </Button>
@@ -253,7 +253,7 @@ export function ServiceDetailPage() {
 
       {/* Main Workbench Tabs */}
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="flex-wrap h-auto">
+        <TabsList className="h-9 flex-nowrap sm:h-auto sm:flex-wrap">
           <TabsTrigger value="overview">
             <LayoutDashboard className="h-3.5 w-3.5" /> {lang === 'zh' ? '概览' : 'Overview'}
           </TabsTrigger>
@@ -365,7 +365,7 @@ export function ServiceDetailPage() {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <div className="h-[420px] overflow-y-auto rounded-lg border border-border bg-[#06070a] p-4 font-mono text-[11px] leading-relaxed text-zinc-200">
+                <div className="h-[300px] overflow-y-auto rounded-lg border border-border bg-[#06070a] p-3 font-mono text-[11px] leading-relaxed text-zinc-200 sm:h-[420px] sm:p-4">
                   {buildLogs.length === 0 ? (
                     <span className="text-zinc-500">{t('svc.noBuildLogs')}</span>
                   ) : (
@@ -397,10 +397,10 @@ export function ServiceDetailPage() {
                 </CardTitle>
                 <CardDescription>{lang === 'zh' ? '实时聚合拉取 Docker Swarm 全部副本的 stdout / stderr 日志流' : t('svc.liveLogsDesc')}</CardDescription>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex w-full items-center gap-2 sm:w-auto">
                 <Input
                   placeholder={t('svc.filterLogs')}
-                  className="h-8 w-52 text-xs font-mono"
+                  className="h-9 min-w-0 flex-1 font-mono text-xs sm:h-8 sm:w-52 sm:flex-none"
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
                 />
@@ -410,7 +410,7 @@ export function ServiceDetailPage() {
               </div>
             </CardHeader>
             <CardContent>
-              <div className="h-[460px] overflow-y-auto rounded-lg border border-border bg-[#06070a] p-4 font-mono text-[11px] leading-relaxed text-zinc-200">
+              <div className="h-[340px] overflow-y-auto rounded-lg border border-border bg-[#06070a] p-3 font-mono text-[11px] leading-relaxed text-zinc-200 sm:h-[460px] sm:p-4">
                 {filteredLogs.length === 0 ? (
                   <span className="text-zinc-500">{t('svc.waitingLogs')}</span>
                 ) : (

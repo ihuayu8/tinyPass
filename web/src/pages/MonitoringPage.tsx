@@ -139,8 +139,8 @@ export function MonitoringPage() {
           <p className="text-xs text-muted-foreground mt-1">{t('mon.subtitle')}</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="w-48">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div className="w-full sm:w-48">
             <Select value={selectedNode} onValueChange={setSelectedNode}>
               <SelectTrigger className="h-8 text-xs">
                 <SelectValue placeholder={t('project.selectServer')} />
@@ -155,7 +155,7 @@ export function MonitoringPage() {
             </Select>
           </div>
 
-          <div className="inline-flex rounded-lg border border-border bg-secondary/60 p-0.5">
+          <div className="no-scrollbar inline-flex max-w-full overflow-x-auto rounded-lg border border-border bg-secondary/60 p-0.5">
             {ranges.map((r) => (
               <button
                 key={r}

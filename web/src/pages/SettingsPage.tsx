@@ -179,7 +179,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
       </div>
 
       <Tabs value={activeTab} onValueChange={(v) => setSearchParams({ tab: v })}>
-        <TabsList className="flex-wrap h-auto">
+        <TabsList className="h-9 flex-nowrap sm:h-auto sm:flex-wrap">
           <TabsTrigger value="gateway">
             <Globe className="h-3.5 w-3.5" /> {lang === 'zh' ? '反代与泛域名证书' : 'Proxy & DNS-01'}
           </TabsTrigger>
@@ -207,7 +207,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
               <Card>
                 <CardContent className="pt-4 font-mono">
                   <div className="text-[10px] text-muted-foreground uppercase">Control Plane</div>
-                  <div className="text-sm font-semibold mt-1">v{sys.version} · {sys.db_dialect}</div>
+                  <div className="mt-1 break-all text-sm font-semibold">v{sys.version} · {sys.db_dialect}</div>
                 </CardContent>
               </Card>
               <Card>
@@ -225,7 +225,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
               <Card>
                 <CardContent className="pt-4 font-mono">
                   <div className="text-[10px] text-muted-foreground uppercase">Proxy Listeners</div>
-                  <div className="text-sm font-semibold mt-1">{sys.http_addr} / {sys.https_addr}</div>
+                  <div className="mt-1 break-all text-sm font-semibold">{sys.http_addr} / {sys.https_addr}</div>
                 </CardContent>
               </Card>
             </div>
@@ -315,8 +315,8 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
 
         <TabsContent value="s3">
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between">
-              <div>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
                 <CardTitle>{lang === 'zh' ? 'S3 兼容对象存储目标' : 'S3-Compatible Backup Destinations'}</CardTitle>
                 <CardDescription>
                   {lang === 'zh' ? '支持 Cloudflare R2、AWS S3、MinIO 与阿里云 OSS，供托管数据库定时备份上传。' : 'Supports Cloudflare R2, AWS S3, MinIO, and Aliyun OSS.'}
@@ -340,7 +340,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                       <Label>Endpoint URL</Label>
                       <Input className="font-mono" placeholder="https://<account>.r2.cloudflarestorage.com" value={s3Endpoint} onChange={(e) => setS3Endpoint(e.target.value)} required />
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       <div className="space-y-1">
                         <Label>Bucket</Label>
                         <Input className="font-mono" value={s3Bucket} onChange={(e) => setS3Bucket(e.target.value)} required />
@@ -354,7 +354,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                         <Input className="font-mono" value={s3Prefix} onChange={(e) => setS3Prefix(e.target.value)} />
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <div className="space-y-1">
                         <Label>Access Key</Label>
                         <Input className="font-mono" value={s3AK} onChange={(e) => setS3AK(e.target.value)} required />
@@ -409,7 +409,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
         <TabsContent value="security">
           <Card className="max-w-lg">
             <CardHeader>
-              <CardTitle className="flex items-center gap-2">
+              <CardTitle className="flex flex-wrap items-center gap-2">
                 <Lock className="h-4 w-4 text-emerald-400" />
                 {lang === 'zh' ? '双因素认证 (TOTP 2FA)' : 'Two-Factor Authentication (TOTP)'}
                 <Badge variant={user.totp_enabled ? 'success' : 'secondary'}>
@@ -441,8 +441,8 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                 <form onSubmit={handleEnable2FA} className="space-y-3.5">
                   <div className="space-y-1.5 rounded-lg border border-border bg-secondary/40 p-3 font-mono text-xs">
                     <div className="text-[10px] text-muted-foreground uppercase">Secret Key (Base32)</div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-emerald-400 font-semibold tracking-wider">{totpSecret}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="break-all font-semibold tracking-wider text-emerald-400">{totpSecret}</span>
                       <Button
                         type="button"
                         size="sm"

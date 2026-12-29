@@ -79,13 +79,13 @@ export function OverviewPage() {
           </div>
           <p className="text-xs text-muted-foreground mt-1">{t('overview.subtitle')}</p>
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" asChild>
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <Button variant="outline" size="sm" asChild className="flex-1 sm:flex-none">
             <Link to="/nodes">
               <Server className="h-3.5 w-3.5" /> {t('overview.addServer')}
             </Link>
           </Button>
-          <Button size="sm" asChild>
+          <Button size="sm" asChild className="flex-1 sm:flex-none">
             <Link to="/projects">
               <Plus className="h-3.5 w-3.5" /> {t('overview.newDeploy')}
             </Link>
@@ -119,7 +119,7 @@ export function OverviewPage() {
             <Box className="h-4 w-4 text-emerald-400" />
           </CardHeader>
           <CardContent>
-            <div className="flex items-baseline gap-2">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <span className="text-2xl font-semibold font-mono tabular-nums">
                 {data?.services_running ?? 0}
                 <span className="text-sm text-muted-foreground font-normal">/{data?.services_total ?? 0}</span>
@@ -176,8 +176,8 @@ export function OverviewPage() {
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>{t('overview.chartTitle')}</CardTitle>
               <CardDescription>{t('overview.chartDesc')}</CardDescription>
             </div>
@@ -226,8 +226,8 @@ export function OverviewPage() {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>{t('overview.topContainers')}</CardTitle>
               <CardDescription>{t('overview.topContainersDesc')}</CardDescription>
             </div>
@@ -266,8 +266,8 @@ export function OverviewPage() {
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>{t('overview.recentDeploys')}</CardTitle>
               <CardDescription>{t('overview.recentDeploysDesc')}</CardDescription>
             </div>
@@ -282,7 +282,7 @@ export function OverviewPage() {
                   <Link
                     key={d.id}
                     to={`/services/${d.service_id}`}
-                    className="flex items-center justify-between py-2.5 text-xs hover:bg-accent/40 -mx-2 px-2 rounded-md transition-colors"
+                    className="-mx-2 flex items-center justify-between gap-2 rounded-md px-2 py-2.5 text-xs transition-colors hover:bg-accent/40"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <StatusDot status={d.status} />
@@ -297,7 +297,7 @@ export function OverviewPage() {
                       <Badge variant={d.status === 'success' ? 'success' : d.status === 'failed' ? 'destructive' : 'warning'}>
                         {statusLabel(d.status)}
                       </Badge>
-                      <span className="text-[11px] font-mono text-muted-foreground">
+                      <span className="hidden text-[11px] font-mono text-muted-foreground sm:inline">
                         {formatRelativeTime(d.started_at, lang)}
                       </span>
                     </div>
@@ -309,8 +309,8 @@ export function OverviewPage() {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>{t('overview.alertTimeline')}</CardTitle>
               <CardDescription>{t('overview.alertTimelineDesc')}</CardDescription>
             </div>
@@ -337,7 +337,7 @@ export function OverviewPage() {
                       </div>
                       <p className="text-[11px] text-muted-foreground">{evt.message}</p>
                     </div>
-                    <span className="text-[11px] font-mono text-muted-foreground shrink-0">
+                    <span className="shrink-0 text-[11px] font-mono text-muted-foreground">
                       {formatRelativeTime(evt.created_at, lang)}
                     </span>
                   </div>

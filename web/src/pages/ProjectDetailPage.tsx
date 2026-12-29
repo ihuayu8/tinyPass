@@ -189,10 +189,10 @@ export function ProjectDetailPage() {
           {project.description && <p className="text-xs text-muted-foreground">{project.description}</p>}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
         <Dialog open={dbOpen} onOpenChange={setDbOpen}>
           <DialogTrigger asChild>
-            <Button size="sm" variant="outline">
+            <Button size="sm" variant="outline" className="flex-1 sm:flex-none">
               <Database className="h-3.5 w-3.5 text-emerald-400" /> {lang === 'zh' ? '一键数据库' : 'New Database'}
             </Button>
           </DialogTrigger>
@@ -206,7 +206,7 @@ export function ProjectDetailPage() {
               </DialogDescription>
             </DialogHeader>
             <form onSubmit={handleCreateDB} className="space-y-3.5">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>{lang === 'zh' ? '实例名称' : 'Instance Name'}</Label>
                   <Input placeholder="main-postgres" value={dbNameInput} onChange={(e) => setDbNameInput(e.target.value)} required />
@@ -223,7 +223,7 @@ export function ProjectDetailPage() {
                   </Select>
                 </div>
               </div>
-              <div className="grid grid-cols-5 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-5">
                 {(['postgres', 'mysql', 'mariadb', 'redis', 'mongo'] as const).map((eng) => (
                   <button
                     type="button"
@@ -238,7 +238,7 @@ export function ProjectDetailPage() {
                 ))}
               </div>
               {dbEngine !== 'redis' && (
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>{lang === 'zh' ? '默认数据库名' : 'Database Name'}</Label>
                     <Input className="font-mono" value={dbDatabase} onChange={(e) => setDbDatabase(e.target.value)} />
@@ -264,7 +264,7 @@ export function ProjectDetailPage() {
 
         <Dialog open={createOpen} onOpenChange={setCreateOpen}>
           <DialogTrigger asChild>
-            <Button size="sm">
+            <Button size="sm" className="flex-1 sm:flex-none">
               <Plus className="h-3.5 w-3.5" /> {t('project.newService')}
             </Button>
           </DialogTrigger>
@@ -274,7 +274,7 @@ export function ProjectDetailPage() {
               <DialogDescription>{t('project.deployDesc')}</DialogDescription>
             </DialogHeader>
             <form onSubmit={handleCreateService} className="space-y-4">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>{t('project.svcName')}</Label>
                   <Input placeholder="api-gateway" value={svcName} onChange={(e) => setSvcName(e.target.value)} required />
@@ -335,7 +335,7 @@ export function ProjectDetailPage() {
                     <Label>{t('project.gitUrl')}</Label>
                     <Input className="font-mono" placeholder="https://github.com/org/repo.git" value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} required />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
                       <Label>{t('project.gitBranch')}</Label>
                       <Input className="font-mono" value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} />
@@ -355,8 +355,8 @@ export function ProjectDetailPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2 space-y-1.5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1.5 sm:col-span-2">
                   <Label>{t('project.envVars')}</Label>
                   <Textarea className="font-mono text-xs min-h-[72px]" placeholder={"NODE_ENV=production\nPORT=3000"} value={envVars} onChange={(e) => setEnvVars(e.target.value)} />
                 </div>
@@ -378,7 +378,7 @@ export function ProjectDetailPage() {
       </div>
 
       <Tabs defaultValue="services">
-        <TabsList>
+        <TabsList className="w-full sm:w-auto">
           <TabsTrigger value="services">
             <Box className="h-3.5 w-3.5" /> {t('project.tabServices')} ({services.length})
           </TabsTrigger>

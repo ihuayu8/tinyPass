@@ -104,7 +104,7 @@ export function RegistriesPage() {
                 <Label>{lang === 'zh' ? '仓库地址 (Server URL)' : 'Registry Server URL'}</Label>
                 <Input className="font-mono" placeholder="ghcr.io / registry.cn-hangzhou.aliyuncs.com" value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} required />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>{lang === 'zh' ? '用户名' : 'Username'}</Label>
                   <Input className="font-mono" value={username} onChange={(e) => setUsername(e.target.value)} required />

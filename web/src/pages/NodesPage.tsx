@@ -207,7 +207,7 @@ export function NodesPage() {
                       {t('nodes.registeredHint')}
                     </div>
                     <div className="relative rounded-lg border border-border bg-black/60 p-3.5 font-mono text-[11px] leading-relaxed text-zinc-200 overflow-x-auto">
-                      <pre className="whitespace-pre-wrap break-all">{installCmd}</pre>
+                      <pre className="whitespace-pre-wrap break-all pr-24">{installCmd}</pre>
                       <Button size="sm" variant="secondary" className="absolute right-2.5 top-2.5 h-7 px-2" onClick={handleCopy}>
                         {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                         {copied ? t('common.copied') : t('common.copy')}
@@ -224,7 +224,7 @@ export function NodesPage() {
 
               <TabsContent value="ssh">
                 <form onSubmit={handleSSHBootstrap} className="space-y-3.5">
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
                       <Label>{t('nodes.serverName')}</Label>
                       <Input placeholder="sg-worker-02" value={sshName} onChange={(e) => setSshName(e.target.value)} required />
@@ -234,7 +234,7 @@ export function NodesPage() {
                       <Input className="font-mono" placeholder="203.0.113.88" value={sshHost} onChange={(e) => setSshHost(e.target.value)} required />
                     </div>
                   </div>
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                     <div className="space-y-1.5">
                       <Label>{lang === 'zh' ? '用户名' : 'Username'}</Label>
                       <Input className="font-mono" value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
@@ -243,7 +243,7 @@ export function NodesPage() {
                       <Label>{lang === 'zh' ? '端口' : 'Port'}</Label>
                       <Input type="number" className="font-mono" value={sshPort} onChange={(e) => setSshPort(e.target.value)} />
                     </div>
-                    <div className="space-y-1.5">
+                    <div className="col-span-2 space-y-1.5 sm:col-span-1">
                       <Label>{lang === 'zh' ? '密码（可选）' : 'Password (opt)'}</Label>
                       <Input type="password" value={sshPassword} onChange={(e) => setSshPassword(e.target.value)} />
                     </div>
@@ -337,14 +337,14 @@ export function NodesPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between pt-2 border-t border-border/60 text-[11px] text-muted-foreground font-mono">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground font-mono">
                   <span>
                     Docker: {node.docker_available ? node.system_info.docker_version || t('nodes.dockerReady') : t('nodes.dockerDisconnected')}
                   </span>
                   <span>{node.running_containers}/{node.container_count} {t('nodes.containers')}</span>
                 </div>
 
-                <div className="flex items-center justify-between pt-1" onClick={(e) => e.stopPropagation()}>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
                   <span className="text-[10px] font-mono text-muted-foreground">
                     {t('nodes.uptime')} {formatUptime(node.system_info.uptime_sec, lang)} · {t('nodes.seen')} {formatRelativeTime(node.last_seen_at, lang)}
                   </span>
@@ -378,7 +378,7 @@ export function NodesPage() {
               </CardDescription>
             </div>
             {selectedNode.live_metrics && (
-              <div className="flex items-center gap-4 text-xs font-mono tabular-nums text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono tabular-nums text-muted-foreground">
                 <span>↓ {formatRate(selectedNode.live_metrics.net_rx_bps)} ↑ {formatRate(selectedNode.live_metrics.net_tx_bps)}</span>
                 <span>I/O {formatRate(selectedNode.live_metrics.disk_read_bps + selectedNode.live_metrics.disk_write_bps)}</span>
               </div>

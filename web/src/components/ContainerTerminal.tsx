@@ -153,7 +153,7 @@ export function ContainerTerminal({ serviceId, isCompose = false }: ContainerTer
             <StatusDot status={connected ? 'online' : 'stopped'} pulse={connected} />
             {connected ? (lang === 'zh' ? '已连接 PTY' : 'PTY Connected') : lang === 'zh' ? '未连接' : 'Disconnected'}
           </Badge>
-          <div className="w-32">
+          <div className="w-32 max-w-full">
             <Select value={shell} onValueChange={setShell}>
               <SelectTrigger className="h-8 text-xs font-mono">
                 <SelectValue />
@@ -205,7 +205,7 @@ export function ContainerTerminal({ serviceId, isCompose = false }: ContainerTer
             </p>
           </div>
         )}
-        <div ref={containerRef} className="h-[460px] w-full p-2" />
+        <div ref={containerRef} className="h-[340px] w-full p-1.5 sm:h-[460px] sm:p-2" />
       </div>
     </div>
   )

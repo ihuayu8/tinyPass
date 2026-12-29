@@ -202,7 +202,7 @@ export function UsersPage() {
                         {u.global_role === 'owner' ? (
                           <Badge variant="info">{t('role.owner')}</Badge>
                         ) : (
-                          <div className="w-40">
+                          <div className="w-32 sm:w-40">
                             <Select value={u.global_role} onValueChange={(v) => handleRoleChange(u, v)}>
                               <SelectTrigger className="h-7 text-xs"><SelectValue /></SelectTrigger>
                               <SelectContent>
@@ -241,14 +241,14 @@ export function UsersPage() {
               <CardDescription>{t('users.tokenDesc')}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <form onSubmit={handleCreateToken} className="flex gap-2 max-w-md">
+              <form onSubmit={handleCreateToken} className="flex max-w-md flex-col gap-2 sm:flex-row">
                 <Input placeholder={t('users.tokenPlaceholder')} value={tokenName} onChange={(e) => setTokenName(e.target.value)} />
                 <Button type="submit" size="sm">
                   <Plus className="h-3.5 w-3.5" /> {t('users.generateToken')}
                 </Button>
               </form>
               {newTokenPlain && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2.5 font-mono text-xs text-emerald-400">
+                <div className="flex flex-col gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2.5 font-mono text-xs text-emerald-400 sm:flex-row sm:items-center sm:justify-between">
                   <span className="break-all">{newTokenPlain}</span>
                   <Button
                     size="sm"

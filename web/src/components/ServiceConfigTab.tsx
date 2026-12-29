@@ -284,11 +284,11 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
               : 'All secrets and file mounts are encrypted with AES-256-GCM and applied to Docker Swarm on deploy.'}
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="outline" disabled={saving} onClick={() => handleSave(false)}>
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <Button size="sm" variant="outline" className="flex-1 sm:flex-none" disabled={saving} onClick={() => handleSave(false)}>
             <Save className="h-3.5 w-3.5" /> {lang === 'zh' ? '仅保存配置' : 'Save Only'}
           </Button>
-          <Button size="sm" disabled={saving} onClick={() => handleSave(true)}>
+          <Button size="sm" className="flex-1 sm:flex-none" disabled={saving} onClick={() => handleSave(true)}>
             <Rocket className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存并立即部署' : 'Save & Deploy'}
           </Button>
         </div>
@@ -296,7 +296,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
 
       {/* Left Sub-Navigation + Main Configuration Area */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-4">
-        <div className="space-y-1">
+        <div className="no-scrollbar -mx-4 flex gap-1.5 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0">
           {sections.map((s) => {
             const Icon = s.icon
             const active = section === s.id
@@ -305,7 +305,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                 key={s.id}
                 type="button"
                 onClick={() => setSection(s.id)}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-xs font-medium transition-all cursor-pointer ${
+                className={`flex shrink-0 items-center justify-between gap-2 whitespace-nowrap rounded-lg px-3 py-2.5 text-xs font-medium transition-all cursor-pointer lg:w-full ${
                   active
                     ? 'bg-accent text-foreground border border-border shadow-xs'
                     : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground border border-transparent'
@@ -457,7 +457,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                     {lang === 'zh' ? '支持可视化逐条编辑或直接粘贴整段 .env 批量导入，落盘全量加密。' : 'Switch seamlessly between visual KV rows and raw .env bulk editing.'}
                   </CardDescription>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Button size="sm" variant="ghost" onClick={() => setRevealEnv((v) => !v)}>
                     {revealEnv ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                     {revealEnv ? (lang === 'zh' ? '隐藏值' : 'Mask') : lang === 'zh' ? '显示值' : 'Reveal'}
@@ -490,9 +490,9 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                     ) : (
                       <div className="space-y-2">
                         {envRows.map((row, idx) => (
-                          <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                          <div key={idx} className="grid grid-cols-[1fr_auto] items-center gap-2 sm:grid-cols-12">
                             <Input
-                              className="col-span-4 font-mono text-xs h-8"
+                              className="order-1 min-w-0 font-mono text-xs h-9 sm:col-span-4 sm:h-8"
                               placeholder="KEY"
                               value={row.key}
                               onChange={(e) => {
@@ -502,7 +502,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                               }}
                             />
                             <Input
-                              className="col-span-7 font-mono text-xs h-8"
+                              className="order-3 col-span-2 min-w-0 font-mono text-xs h-9 sm:order-2 sm:col-span-7 sm:h-8"
                               type={revealEnv ? 'text' : 'password'}
                               placeholder="VALUE"
                               value={row.value}
@@ -512,12 +512,12 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                                 setEnvRows(next)
                               }}
                             />
-                            <div className="col-span-1 flex justify-end">
+                            <div className="order-2 flex justify-end sm:order-3 sm:col-span-1">
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="icon"
-                                className="h-8 w-8 text-rose-400"
+                                className="h-9 w-9 text-rose-400 sm:h-8 sm:w-8"
                                 onClick={() => setEnvRows((prev) => prev.filter((_, i) => i !== idx))}
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -792,8 +792,8 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="flex items-center justify-between rounded-lg border border-border/70 bg-secondary/30 p-3.5">
-                  <div>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-secondary/30 p-3.5">
+                  <div className="min-w-0">
                     <div className="text-xs font-medium">{lang === 'zh' ? '开启零停机滚动更新 (start-first)' : 'Enable Zero-Downtime Rolling Updates'}</div>
                     <div className="text-[11px] text-muted-foreground">
                       {lang === 'zh' ? '关闭后将使用 stop-first（适合有独占数据卷或极小内存 VPS）' : 'Disable for stop-first mode on tight RAM VPS or stateful volumes'}
@@ -872,9 +872,9 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                 </CardHeader>
                 <CardContent className="space-y-3">
                   {labelRows.map((row, idx) => (
-                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                    <div key={idx} className="grid grid-cols-[1fr_auto] items-center gap-2 sm:grid-cols-12">
                       <Input
-                        className="col-span-5 font-mono text-xs h-8"
+                        className="order-1 min-w-0 font-mono text-xs h-9 sm:col-span-5 sm:h-8"
                         placeholder="app.tier"
                         value={row.key}
                         onChange={(e) => {
@@ -884,7 +884,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                         }}
                       />
                       <Input
-                        className="col-span-6 font-mono text-xs h-8"
+                        className="order-3 col-span-2 min-w-0 font-mono text-xs h-9 sm:order-2 sm:col-span-6 sm:h-8"
                         placeholder="backend"
                         value={row.value}
                         onChange={(e) => {
@@ -893,12 +893,12 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                           setLabelRows(next)
                         }}
                       />
-                      <div className="col-span-1 flex justify-end">
+                      <div className="order-2 flex justify-end sm:order-3 sm:col-span-1">
                         <Button
                           type="button"
                           variant="ghost"
                           size="icon"
-                          className="h-8 w-8 text-rose-400"
+                          className="h-9 w-9 text-rose-400 sm:h-8 sm:w-8"
                           onClick={() => setLabelRows((prev) => prev.filter((_, i) => i !== idx))}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
