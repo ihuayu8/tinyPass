@@ -30,7 +30,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      image: ${{ steps.info.outputs.image }}
       pushed: ${{ steps.info.outputs.can_push }}
       version: ${{ steps.info.outputs.version }}
       digest: ${{ steps.build.outputs.digest }}
@@ -144,11 +143,17 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP_NAME: ${{ vars.FLY_APP_NAME }}
-          IMAGE_NAME: ${{ needs.docker.outputs.image }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
           IMAGE_VERSION: ${{ needs.docker.outputs.version }}
         run: |
           APP="${FLY_APP_NAME:-tinypass}"
-          IMAGE_REF="${IMAGE_NAME}:latest"
+          if [ -n "$DOCKERHUB_IMAGE" ]; then
+            IMAGE="$DOCKERHUB_IMAGE"
+          else
+            IMAGE="${DOCKERHUB_USERNAME}/tinypass"
+          fi
+          IMAGE_REF="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]'):latest"
           echo "Deploying ${IMAGE_REF} (version=${IMAGE_VERSION}) to Fly.io app '${APP}' (1x shared-cpu-1x 256MB, no remote build)..."
           flyctl deploy \
             --app "${APP}" \
