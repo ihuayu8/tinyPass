@@ -148,21 +148,37 @@ func (s *CloudflareDNS01Solver) findZoneID(ctx context.Context, fqdn string) (st
 
 // ConfigureACME dynamically updates the ACME contact email and optional DNS-01 solver (e.g. Cloudflare for *.wildcard certs).
 func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) {
+	e.issuerMu.Lock()
+	defer e.issuerMu.Unlock()
+
 	if email != "" {
 		e.acmeEmail = email
 		certmagic.DefaultACME.Email = email
 	}
+
+	// Build from the current default template so CA/email set from env are preserved.
+	template := certmagic.DefaultACME
+	template.Agreed = true
+	if e.acmeStaging {
+		template.CA = certmagic.LetsEncryptStagingCA
+	}
+	if e.acmeEmail != "" {
+		template.Email = e.acmeEmail
+	}
+
 	if dnsProvider == "cloudflare" && strings.TrimSpace(cfToken) != "" {
-		solver := NewCloudflareDNS01Solver(cfToken)
-		certmagic.DefaultACME.DNS01Solver = solver
-		if e.issuer != nil {
-			e.issuer.DNS01Solver = solver
-		}
+		template.DNS01Solver = NewCloudflareDNS01Solver(cfToken)
 		e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "cloudflare")
 	} else {
-		certmagic.DefaultACME.DNS01Solver = nil
-		if e.issuer != nil {
-			e.issuer.DNS01Solver = nil
+		template.DNS01Solver = nil
+		if dnsProvider == "cloudflare" {
+			e.logger.Warn("ACME DNS-01 provider cloudflare selected but API token is empty; DNS-01 disabled")
 		}
 	}
+
+	// certmagic only consults cfg.Issuers; swap in a fresh issuer so the new
+	// email/DNS-01 solver actually applies to subsequent ACME orders.
+	newIssuer := certmagic.NewACMEIssuer(e.magic, template)
+	e.magic.Issuers = []certmagic.Issuer{newIssuer}
+	e.issuer = newIssuer
 }

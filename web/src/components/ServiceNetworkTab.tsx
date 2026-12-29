@@ -48,6 +48,31 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
     setPorts(svc.ports ?? [])
   }, [svc.id, JSON.stringify(svc.ports)])
 
+  // While certificates are still being issued (or failed and retrying in the
+  // background), poll the service so the badge flips to active automatically.
+  const tlsWatchKey = (svc.domains ?? [])
+    .filter((d) => d.https_enabled && (d.tls_status === 'pending' || d.tls_status === 'error'))
+    .map((d) => `${d.id}:${d.tls_status}`)
+    .join(',')
+  useEffect(() => {
+    if (!tlsWatchKey) return
+    const timer = setInterval(() => {
+      void onReload()
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [tlsWatchKey])
+
+  const tlsStatusLabel = (st: string) => {
+    if (lang === 'zh') {
+      if (st === 'active') return '已启用'
+      if (st === 'expiring') return '即将过期'
+      if (st === 'error') return '签发失败'
+      if (st === 'pending') return '签发中'
+      return st
+    }
+    return st === 'pending' ? 'issuing' : st
+  }
+
   const handleAddDomain = async (e: React.FormEvent) => {
     e.preventDefault()
     try {
@@ -157,8 +182,18 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
                       <TableCell>
                         {d.https_enabled ? (
                           <div className="space-y-0.5">
-                            <Badge variant={d.tls_status === 'expiring' ? 'warning' : 'success'}>
-                              <Lock className="h-3 w-3" /> {t('svc.autoHttps')} ({d.tls_status})
+                            <Badge
+                              variant={
+                                d.tls_status === 'active'
+                                  ? 'success'
+                                  : d.tls_status === 'expiring'
+                                    ? 'warning'
+                                    : d.tls_status === 'error'
+                                      ? 'destructive'
+                                      : 'secondary'
+                              }
+                            >
+                              <Lock className="h-3 w-3" /> {t('svc.autoHttps')} ({tlsStatusLabel(d.tls_status)})
                             </Badge>
                             {d.tls_expires_at > 0 && (
                               <div className="text-[10px] font-mono text-muted-foreground">

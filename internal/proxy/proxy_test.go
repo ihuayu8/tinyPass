@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/tinypass/tinypass/internal/hub"
@@ -69,5 +72,32 @@ func TestReverseProxyRoutingAndL7Metrics(t *testing.T) {
 	}
 	if len(samples) != 1 || samples[0].Path != "/fail" || samples[0].Status != 500 {
 		t.Fatalf("expected 5xx sample to be captured, got %+v", samples)
+	}
+}
+
+func TestCertificateStatusLifecycle(t *testing.T) {
+	eng := NewEngine(":0", ":0", "", true, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if status, exp, _ := eng.CertificateStatus("app.example.com"); status != "pending" || exp != 0 {
+		t.Fatalf("expected pending with no expiry, got status=%q exp=%d", status, exp)
+	}
+
+	_ = eng.handleCertEvent(context.Background(), "cert_failed", map[string]any{
+		"identifier": "app.example.com",
+		"error":      errors.New("dns record not pointing to this server"),
+	})
+	status, _, lastErr := eng.CertificateStatus("app.example.com")
+	if status != "error" || !strings.Contains(lastErr, "dns record") {
+		t.Fatalf("expected error state with reason, got status=%q err=%q", status, lastErr)
+	}
+
+	_ = eng.handleCertEvent(context.Background(), "cert_obtained", map[string]any{"identifier": "app.example.com"})
+	if status, _, _ := eng.CertificateStatus("app.example.com"); status == "error" {
+		t.Fatalf("expected failure state to be cleared after cert_obtained, got %q", status)
+	}
+
+	eng.RecordCertError("192.168.1.10", "automatic HTTPS requires a public domain name")
+	if status, _, _ := eng.CertificateStatus("192.168.1.10"); status != "error" {
+		t.Fatalf("expected IP host to be marked as error, got %q", status)
 	}
 }

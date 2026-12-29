@@ -29,6 +29,12 @@ type ProxyTelemetrySource interface {
 	DrainMetrics(nodeID string) ([]store.AppMetric, []store.RequestSample)
 }
 
+// CertificateStatusSource is optionally implemented by the local reverse proxy so
+// TLS status can be read straight from certmagic instead of dialing the public host.
+type CertificateStatusSource interface {
+	CertificateStatus(host string) (status string, expiresAt int64, lastErr string)
+}
+
 // LiveSnapshot is pushed over SSE and returned by the overview/monitoring APIs.
 type LiveSnapshot struct {
 	Timestamp  int64                            `json:"ts_sec"`
@@ -88,7 +94,7 @@ func (s *Service) Start(ctx context.Context) {
 	rollup5mTicker := time.NewTicker(5 * time.Minute)
 	rollup1hTicker := time.NewTicker(1 * time.Hour)
 	uptimeTicker := time.NewTicker(30 * time.Second)
-	tlsTicker := time.NewTicker(30 * time.Minute)
+	tlsTicker := time.NewTicker(30 * time.Second)
 
 	// Real-time local Docker Events watcher for instant OOM / crash / unhealthy alerting
 	if s.collector != nil && s.collector.docker != nil {
@@ -202,25 +208,56 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	certSrc, _ := s.proxySrc.(CertificateStatusSource)
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
 	for _, d := range domains {
 		if !d.HTTPSEnabled {
 			continue
 		}
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", d.Host+":443", &tls.Config{ServerName: d.Host})
-		if err != nil {
+		// Local domains: read certmagic state directly. This is instant and does not
+		// depend on NAT hairpin / public DNS from inside the container.
+		if certSrc != nil && d.NodeID == s.localNodeID {
+			status, exp, _ := certSrc.CertificateStatus(d.Host)
+			if status == "" {
+				status = "pending"
+			}
+			if status != d.TLSStatus || exp != d.TLSExpiresAt {
+				_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
+			}
 			continue
 		}
-		certs := conn.ConnectionState().PeerCertificates
-		_ = conn.Close()
-		if len(certs) > 0 {
-			exp := certs[0].NotAfter.Unix()
-			status := "active"
-			if time.Until(certs[0].NotAfter) < 7*24*time.Hour {
-				status = "expiring"
+		// Remote node: probe the public TLS endpoint.
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(d store.Domain) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			status, exp, ok := probeDomainTLS(d.Host)
+			if ok && (status != d.TLSStatus || exp != d.TLSExpiresAt) {
+				_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
 			}
-			_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
-		}
+		}(d)
 	}
+	wg.Wait()
+}
+
+func probeDomainTLS(host string) (string, int64, bool) {
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 4 * time.Second}, "tcp", net.JoinHostPort(host, "443"), &tls.Config{ServerName: host})
+	if err != nil {
+		return "", 0, false
+	}
+	certs := conn.ConnectionState().PeerCertificates
+	_ = conn.Close()
+	if len(certs) == 0 {
+		return "", 0, false
+	}
+	exp := certs[0].NotAfter.Unix()
+	if time.Until(certs[0].NotAfter) < 7*24*time.Hour {
+		return "expiring", exp, true
+	}
+	return "active", exp, true
 }
 
 func (s *Service) collectLocal(ctx context.Context) {

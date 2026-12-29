@@ -52,6 +52,11 @@ type domainStats struct {
 	windowStart time.Time
 }
 
+type certHostState struct {
+	lastErr   string
+	updatedAt time.Time
+}
+
 // Engine is tinyPass's built-in Go reverse proxy with zero-downtime route swaps,
 // automatic HTTPS via CertMagic (Let's Encrypt), and native L7 application telemetry.
 type Engine struct {
@@ -65,6 +70,18 @@ type Engine struct {
 	table  atomic.Pointer[routeTable]
 	magic  *certmagic.Config
 	issuer *certmagic.ACMEIssuer
+
+	// issuerMu guards issuer/magic.Issuers so runtime ACME settings changes are safe-ish.
+	issuerMu sync.RWMutex
+	// manageMu guards managed (hosts handed to certmagic) and the long-lived
+	// management context used for ManageAsync.
+	manageMu     sync.Mutex
+	managed      map[string]struct{}
+	manageCtx    context.Context
+	manageCancel context.CancelFunc
+	// certMu guards certStates, the last known issuance outcome per host.
+	certMu     sync.Mutex
+	certStates map[string]certHostState
 
 	statsMu    sync.Mutex
 	stats      map[string]*domainStats // domainID -> accumulator
@@ -87,6 +104,10 @@ func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir 
 	}
 	magic := certmagic.NewDefault()
 	issuer := certmagic.NewACMEIssuer(magic, certmagic.DefaultACME)
+	// Keep a single issuer instance: certmagic reads cfg.Issuers while the HTTP-01
+	// challenge handler and runtime settings updates use e.issuer. If they are
+	// different instances, settings such as the DNS-01 solver never take effect.
+	magic.Issuers = []certmagic.Issuer{issuer}
 
 	e := &Engine{
 		httpAddr:    httpAddr,
@@ -97,10 +118,87 @@ func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir 
 		logger:      logger,
 		magic:       magic,
 		issuer:      issuer,
+		managed:     make(map[string]struct{}),
+		certStates:  make(map[string]certHostState),
 		stats:       make(map[string]*domainStats),
 	}
+	magic.OnEvent = e.handleCertEvent
 	e.table.Store(&routeTable{byHost: map[string][]*compiledRoute{}})
 	return e
+}
+
+// handleCertEvent records certificate issuance outcomes so the UI can show an
+// accurate status (pending / active / expiring / error) without waiting for a
+// slow external TLS probe.
+func (e *Engine) handleCertEvent(_ context.Context, event string, data map[string]any) error {
+	host, _ := data["identifier"].(string)
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return nil
+	}
+	switch event {
+	case "cert_obtaining":
+		e.logger.Info("requesting TLS certificate", "host", host)
+	case "cert_obtained":
+		e.setCertState(host, "")
+		e.logger.Info("TLS certificate obtained", "host", host)
+	case "cert_failed":
+		msg := "certificate issuance failed"
+		if err, ok := data["error"].(error); ok && err != nil {
+			msg = err.Error()
+		} else if s, ok := data["error"].(string); ok && s != "" {
+			msg = s
+		}
+		e.setCertState(host, msg)
+		e.logger.Warn("TLS certificate issuance failed", "host", host, "err", msg)
+	}
+	return nil
+}
+
+func (e *Engine) setCertState(host, lastErr string) {
+	e.certMu.Lock()
+	e.certStates[host] = certHostState{lastErr: lastErr, updatedAt: time.Now()}
+	e.certMu.Unlock()
+}
+
+// RecordCertError marks a host as failed (used when automatic HTTPS cannot work,
+// e.g. for IP/localhost hosts that ACME cannot issue for).
+func (e *Engine) RecordCertError(host, reason string) {
+	e.setCertState(strings.ToLower(strings.TrimSpace(host)), reason)
+}
+
+// CertificateStatus reports the managed certificate state for host.
+// Status is one of: active, expiring, error, pending.
+func (e *Engine) CertificateStatus(host string) (status string, expiresAt int64, lastErr string) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return "pending", 0, ""
+	}
+	if e.magic != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		cert, err := e.magic.CacheManagedCertificate(ctx, host)
+		cancel()
+		if err == nil && cert.Leaf != nil {
+			exp := cert.Leaf.NotAfter.Unix()
+			if time.Until(cert.Leaf.NotAfter) < 7*24*time.Hour {
+				return "expiring", exp, ""
+			}
+			return "active", exp, ""
+		}
+	}
+	e.certMu.Lock()
+	st := e.certStates[host]
+	e.certMu.Unlock()
+	if st.lastErr != "" {
+		return "error", 0, st.lastErr
+	}
+	return "pending", 0, ""
+}
+
+func (e *Engine) currentIssuer() *certmagic.ACMEIssuer {
+	e.issuerMu.RLock()
+	defer e.issuerMu.RUnlock()
+	return e.issuer
 }
 
 // UpdateRoutes atomically swaps the live routing table and asynchronously provisions HTTPS certificates.
@@ -132,8 +230,11 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 			proxy:      rp,
 			pathPrefix: prefix,
 		})
-		if sp.HTTPSEnabled && !isLocalOrIPHost(host) {
-			if _, ok := seenHTTPS[host]; !ok {
+		if sp.HTTPSEnabled {
+			if isLocalOrIPHost(host) {
+				// ACME cannot issue certificates for IP addresses or localhost.
+				e.RecordCertError(host, "automatic HTTPS requires a public domain name (IP/localhost is not supported)")
+			} else if _, ok := seenHTTPS[host]; !ok {
 				seenHTTPS[host] = struct{}{}
 				httpsHosts = append(httpsHosts, host)
 			}
@@ -149,15 +250,68 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 
 	e.table.Store(&routeTable{byHost: byHost, hosts: httpsHosts})
 
-	if len(httpsHosts) > 0 && e.magic != nil && (e.httpsAddr == ":443" || strings.HasSuffix(e.httpsAddr, ":443")) {
-		go func(hosts []string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if err := e.magic.ManageAsync(ctx, hosts); err != nil {
-				e.logger.Warn("certmagic manage async warning", "hosts", hosts, "err", err)
-			}
-		}(httpsHosts)
+	// Reconcile the set of hosts handed to certmagic. Hosts removed from the
+	// routing table are forgotten so re-adding them triggers a fresh attempt.
+	e.manageMu.Lock()
+	for host := range e.managed {
+		if _, ok := seenHTTPS[host]; !ok {
+			delete(e.managed, host)
+		}
 	}
+	toManage := make([]string, 0, len(httpsHosts))
+	for _, host := range httpsHosts {
+		if _, ok := e.managed[host]; !ok {
+			e.managed[host] = struct{}{}
+			toManage = append(toManage, host)
+		}
+	}
+	e.manageMu.Unlock()
+
+	e.submitCertManagement(toManage)
+}
+
+// submitCertManagement hands hosts to certmagic in the background. ManageAsync
+// keeps acquiring/renewing certificates (and retrying failures) until its
+// context is canceled, so the context must outlive this call. The previous
+// implementation canceled it immediately after ManageAsync returned, which
+// aborted every ACME order and left automatic HTTPS stuck in "pending".
+func (e *Engine) submitCertManagement(hosts []string) {
+	if len(hosts) == 0 || e.magic == nil {
+		return
+	}
+	e.manageMu.Lock()
+	if e.manageCtx == nil {
+		e.manageCtx, e.manageCancel = context.WithCancel(context.Background())
+	}
+	ctx := e.manageCtx
+	e.manageMu.Unlock()
+	go func() {
+		if err := e.magic.ManageAsync(ctx, hosts); err != nil {
+			e.logger.Warn("certmagic manage async failed", "hosts", hosts, "err", err)
+		}
+	}()
+}
+
+// RetryCertificateManagement re-arms certificate acquisition for every HTTPS
+// host in the current routing table (e.g. after ACME/DNS-01 settings changed).
+func (e *Engine) RetryCertificateManagement() {
+	rt := e.table.Load()
+	if rt == nil || e.magic == nil {
+		return
+	}
+	hosts := append([]string(nil), rt.hosts...)
+	e.manageMu.Lock()
+	if e.manageCancel != nil {
+		e.manageCancel()
+		e.manageCancel = nil
+		e.manageCtx = nil
+	}
+	e.managed = make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		e.managed[h] = struct{}{}
+	}
+	e.manageMu.Unlock()
+	e.submitCertManagement(hosts)
 }
 
 func newReverseProxy(target *url.URL, customHeaders map[string]string) *httputil.ReverseProxy {
@@ -202,7 +356,12 @@ func newReverseProxy(target *url.URL, customHeaders map[string]string) *httputil
 // Start launches both HTTP (with ACME HTTP-01 challenge handler) and HTTPS listeners.
 func (e *Engine) Start(ctx context.Context) error {
 	baseHandler := http.HandlerFunc(e.serveHTTP)
-	httpHandler := e.issuer.HTTPChallengeHandler(baseHandler)
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if iss := e.currentIssuer(); iss != nil && iss.HandleHTTPChallenge(w, r) {
+			return
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
 
 	e.httpSrv = &http.Server{
 		Addr:              e.httpAddr,

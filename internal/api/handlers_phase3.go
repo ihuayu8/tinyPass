@@ -549,6 +549,8 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	all := s.store.GetAllSettings(r.Context())
 	if s.proxyEngine != nil {
 		s.proxyEngine.ConfigureACME(all["acme_email"], all["dns01_provider"], all["cf_api_token"])
+		// Re-attempt issuance for existing HTTPS domains with the new ACME config.
+		s.proxyEngine.RetryCertificateManagement()
 	}
 	s.audit(r, "system.settings.update", "system", "global", map[string]any{
 		"dns01_provider":         all["dns01_provider"],
