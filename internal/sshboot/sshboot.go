@@ -41,7 +41,7 @@ func InstallAgent(ctx context.Context, req Request) (*Result, error) {
 		req.Username = "root"
 	}
 	if req.Image == "" {
-		req.Image = "tinypass:latest"
+		req.Image = "huayu8/tinypass:latest"
 	}
 
 	var authMethods []ssh.AuthMethod
@@ -104,7 +104,7 @@ func InstallAgent(ctx context.Context, req Request) (*Result, error) {
 	// Safely single-quote dynamic parameters
 	sq := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 	installCmd := fmt.Sprintf(
-		"docker rm -f tinypass-agent >/dev/null 2>&1 || true && "+
+		"docker pull %s && (docker rm -f tinypass-agent >/dev/null 2>&1 || true) && "+
 			"docker run -d --name tinypass-agent --restart unless-stopped "+
 			"-p 80:80 -p 443:443 "+
 			"-v /var/run/docker.sock:/var/run/docker.sock "+
@@ -113,7 +113,7 @@ func InstallAgent(ctx context.Context, req Request) (*Result, error) {
 			"-e TINYPASS_SERVER_URL=%s "+
 			"-e TINYPASS_NODE_TOKEN=%s "+
 			"%s",
-		sq(req.ServerURL), sq(req.NodeToken), sq(req.Image),
+		sq(req.Image), sq(req.ServerURL), sq(req.NodeToken), sq(req.Image),
 	)
 
 	out2, err := runCmd(installCmd)

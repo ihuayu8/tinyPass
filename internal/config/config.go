@@ -35,6 +35,7 @@ type Config struct {
 	NetworkName  string
 	BuildWorkers int
 	PublicURL    string
+	AgentImage   string
 
 	// Agent-specific settings
 	ServerURL string
@@ -83,6 +84,7 @@ func Load() (*Config, error) {
 		NetworkName:  getEnv("TINYPASS_NETWORK", "tinypass-net"),
 		BuildWorkers: getEnvInt("TINYPASS_BUILD_WORKERS", 1),
 		PublicURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("TINYPASS_PUBLIC_URL")), "/"),
+		AgentImage:   getEnv("TINYPASS_AGENT_IMAGE", "huayu8/tinypass:latest"),
 		ServerURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("TINYPASS_SERVER_URL")), "/"),
 		NodeToken:    strings.TrimSpace(os.Getenv("TINYPASS_NODE_TOKEN")),
 		NodeName:     getEnv("TINYPASS_NODE_NAME", hostname),

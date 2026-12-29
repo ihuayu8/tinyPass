@@ -430,8 +430,8 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	installCmd := fmt.Sprintf(
-		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n  tinypass:latest",
-		serverURL, plainToken,
+		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n  %s",
+		serverURL, plainToken, s.cfg.AgentImage,
 	)
 
 	s.audit(r, "node.create", "node", node.ID, map[string]any{"name": node.Name, "host_ip": node.HostIP})

@@ -1,6 +1,6 @@
 services:
   tinypass-agent:
-    image: tinypass:latest
+    image: huayu8/tinypass:latest
     container_name: tinypass-agent
     restart: unless-stopped
     ports:

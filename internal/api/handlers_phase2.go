@@ -407,13 +407,18 @@ func (s *Server) handleSSHBootstrapNode(w http.ResponseWriter, r *http.Request) 
 	sshCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
+	agentImg := strings.TrimSpace(req.Image)
+	if agentImg == "" {
+		agentImg = s.cfg.AgentImage
+	}
+
 	res, err := sshboot.InstallAgent(sshCtx, sshboot.Request{
 		Host:       req.Host,
 		Port:       req.Port,
 		Username:   req.Username,
 		Password:   req.Password,
 		PrivateKey: req.PrivateKey,
-		Image:      req.Image,
+		Image:      agentImg,
 		ServerURL:  serverURL,
 		NodeToken:  plainToken,
 	})

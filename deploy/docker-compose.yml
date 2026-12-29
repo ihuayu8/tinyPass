@@ -1,6 +1,6 @@
 services:
   tinypass:
-    image: tinypass:latest
+    image: huayu8/tinypass:latest
     build:
       context: ..
       dockerfile: deploy/Dockerfile
