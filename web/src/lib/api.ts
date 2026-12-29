@@ -427,6 +427,48 @@ export interface OverviewResponse {
   live: LiveSnapshot
 }
 
+export interface MCPToolSummary {
+  name: string
+  description: string
+  mutating: boolean
+}
+
+export interface MCPResourceDef {
+  uri: string
+  name: string
+  description: string
+  mimeType: string
+}
+
+export interface MCPInfo {
+  enabled: boolean
+  protocol_version: string
+  streamable_http_url: string
+  sse_url: string
+  tools: MCPToolSummary[]
+  resources: MCPResourceDef[]
+}
+
+export interface AIConfig {
+  provider: string
+  base_url: string
+  api_key_set: boolean
+  configured: boolean
+  model: string
+  system_prompt: string
+}
+
+export interface AIStreamEvent {
+  type: 'delta' | 'thinking' | 'tool_start' | 'tool_result' | 'done' | 'error'
+  content?: string
+  tool_id?: string
+  tool_name?: string
+  arguments?: Record<string, any>
+  result?: string
+  is_error?: boolean
+  duration_ms?: number
+}
+
 class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -650,4 +692,68 @@ export const api = {
     request<{ token: APIToken; plaintext: string }>('/api/v1/tokens', { method: 'POST', body: JSON.stringify(body) }),
   deleteToken: (id: string) => request<{ status: string }>(`/api/v1/tokens/${id}`, { method: 'DELETE' }),
   listAuditLogs: () => request<AuditLog[]>('/api/v1/audit'),
+
+  // External MCP & In-page AI Assistant
+  getMCPInfo: () => request<MCPInfo>('/api/v1/mcp/info'),
+  updateMCPSettings: (enabled: boolean) =>
+    request<{ enabled: boolean }>('/api/v1/mcp/settings', { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  getAIConfig: () => request<AIConfig>('/api/v1/ai/config'),
+  updateAIConfig: (body: {
+    provider?: string
+    base_url?: string
+    api_key?: string
+    model?: string
+    system_prompt?: string
+  }) => request<AIConfig>('/api/v1/ai/config', { method: 'PATCH', body: JSON.stringify(body) }),
+  testAIConfig: (body: { provider?: string; base_url?: string; api_key?: string; model?: string }) =>
+    request<{ ok: boolean; message?: string; error?: string }>('/api/v1/ai/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+}
+
+export async function streamAIChat(
+  body: {
+    messages: { role: 'user' | 'assistant'; content: string }[]
+    context: { path?: string; service_id?: string; project_id?: string; node_id?: string; lang?: string }
+  },
+  onEvent: (evt: AIStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch('/api/v1/ai/chat', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(body),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    let msg = res.statusText
+    try {
+      const data = await res.json()
+      if (data?.error) msg = data.error
+    } catch {}
+    throw new Error(msg || 'AI chat request failed')
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() || ''
+    for (const part of parts) {
+      for (const line of part.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('data:')) continue
+        const raw = trimmed.slice(5).trim()
+        if (!raw) continue
+        try {
+          onEvent(JSON.parse(raw) as AIStreamEvent)
+        } catch {}
+      }
+    }
+  }
 }

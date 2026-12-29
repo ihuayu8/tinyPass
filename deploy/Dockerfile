@@ -18,7 +18,7 @@ COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /src/web/dist ./web/dist
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.4.0
+ARG VERSION=0.5.0
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/tinypass ./cmd/tinypass
 
 # Stage 3: Minimal single-container runtime (~35MB) supporting both server & agent modes

@@ -13,17 +13,19 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 
+	"github.com/tinypass/tinypass/internal/ai"
 	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/backup"
 	"github.com/tinypass/tinypass/internal/config"
 	"github.com/tinypass/tinypass/internal/hub"
+	"github.com/tinypass/tinypass/internal/mcp"
 	"github.com/tinypass/tinypass/internal/monitor"
 	"github.com/tinypass/tinypass/internal/proxy"
 	"github.com/tinypass/tinypass/internal/queue"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
-// Server serves the tinyPass REST API, SSE/WS streams, Agent endpoint, and embedded React SPA.
+// Server serves the tinyPass REST API, SSE/WS streams, Agent endpoint, external MCP server, AI Assistant, and embedded React SPA.
 type Server struct {
 	cfg         *config.Config
 	version     string
@@ -34,6 +36,9 @@ type Server struct {
 	monitor     *monitor.Service
 	backup      *backup.Service
 	proxyEngine *proxy.Engine
+	mcpEngine   *mcp.Engine
+	mcpHTTP     *mcp.HTTPServer
+	aiSvc       *ai.Service
 	webFS       fs.FS
 	logger      *slog.Logger
 }
@@ -51,6 +56,7 @@ func NewServer(
 	webFS fs.FS,
 	logger *slog.Logger,
 ) *Server {
+	mcpEng := mcp.NewEngine(cfg, version, st, h, q, mon, logger)
 	return &Server{
 		cfg:         cfg,
 		version:     version,
@@ -61,6 +67,9 @@ func NewServer(
 		monitor:     mon,
 		backup:      bkp,
 		proxyEngine: proxyEng,
+		mcpEngine:   mcpEng,
+		mcpHTTP:     mcp.NewHTTPServer(mcpEng),
+		aiSvc:       ai.NewService(st, mcpEng),
 		webFS:       webFS,
 		logger:      logger,
 	}
@@ -73,10 +82,19 @@ func (s *Server) Router() http.Handler {
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8080"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"},
+		ExposedHeaders:   []string{"Mcp-Session-Id"},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
+
+	// External MCP Server endpoints (Streamable HTTP + Legacy SSE) authenticated via Personal API Token (Bearer tp_...) or JWT
+	r.Group(func(r chi.Router) {
+		r.Use(s.auth.Middleware)
+		r.HandleFunc("/mcp", s.mcpHTTP.HandleStreamableHTTP)
+		r.Get("/mcp/sse", s.mcpHTTP.HandleLegacySSE)
+		r.Post("/mcp/messages", s.mcpHTTP.HandleLegacyMessages)
+	})
 
 	// Public & Agent endpoints
 	r.Route("/api/v1", func(r chi.Router) {
@@ -188,6 +206,14 @@ func (s *Server) Router() http.Handler {
 			r.Patch("/alerts/rules/{id}", s.handleToggleAlertRule)
 			r.Delete("/alerts/rules/{id}", s.handleDeleteAlertRule)
 			r.Get("/alerts/events", s.handleListAlertEvents)
+
+			// External MCP metadata & In-page AI Assistant
+			r.Get("/mcp/info", s.handleGetMCPInfo)
+			r.Patch("/mcp/settings", s.handleUpdateMCPSettings)
+			r.Get("/ai/config", s.handleGetAIConfig)
+			r.Patch("/ai/config", s.handleUpdateAIConfig)
+			r.Post("/ai/test", s.handleTestAIConfig)
+			r.Post("/ai/chat", s.handleAIChat)
 		})
 	})
 
@@ -199,8 +225,8 @@ func (s *Server) Router() http.Handler {
 }
 
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeErr(w, http.StatusNotFound, "api endpoint not found")
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/mcp") {
+		writeErr(w, http.StatusNotFound, "endpoint not found")
 		return
 	}
 	clean := strings.TrimPrefix(r.URL.Path, "/")

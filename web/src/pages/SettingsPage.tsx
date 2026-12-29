@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Cloud, Copy, Download, Globe, HardDrive, Lock, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
+import { Cloud, Copy, Download, Globe, HardDrive, Lock, Plus, Save, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { api, type BackupStorage, type SystemSettings, type User } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label } from '@/components/ui/primitives'
+import { MCPAISettingsTab } from '@/components/MCPAISettingsTab'
 import {
   Dialog,
   DialogContent,
@@ -31,6 +33,8 @@ import {
 
 export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate: () => void }) {
   const { lang } = useI18n()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeTab = searchParams.get('tab') || 'gateway'
   const [sys, setSys] = useState<SystemSettings | null>(null)
   const [storages, setStorages] = useState<BackupStorage[]>([])
 
@@ -174,10 +178,13 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
         </p>
       </div>
 
-      <Tabs defaultValue="gateway">
+      <Tabs value={activeTab} onValueChange={(v) => setSearchParams({ tab: v })}>
         <TabsList className="flex-wrap h-auto">
           <TabsTrigger value="gateway">
             <Globe className="h-3.5 w-3.5" /> {lang === 'zh' ? '反代与泛域名证书' : 'Proxy & DNS-01'}
+          </TabsTrigger>
+          <TabsTrigger value="mcp-ai">
+            <Sparkles className="h-3.5 w-3.5 text-blue-400" /> {lang === 'zh' ? 'MCP 与 AI 助手' : 'MCP & AI'}
           </TabsTrigger>
           <TabsTrigger value="s3">
             <Cloud className="h-3.5 w-3.5" /> {lang === 'zh' ? 'S3 备份存储' : 'S3 Backups'} ({storages.length})
@@ -189,6 +196,10 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
             <HardDrive className="h-3.5 w-3.5" /> {lang === 'zh' ? '平台自备份迁移' : 'Platform Backup'}
           </TabsTrigger>
         </TabsList>
+
+        <TabsContent value="mcp-ai">
+          <MCPAISettingsTab user={user} />
+        </TabsContent>
 
         <TabsContent value="gateway" className="space-y-4">
           {sys && (

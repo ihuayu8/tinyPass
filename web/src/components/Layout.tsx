@@ -4,6 +4,7 @@ import { Command } from 'cmdk'
 import {
   Activity,
   Bell,
+  Bot,
   Boxes,
   Command as CommandIcon,
   Container,
@@ -26,6 +27,7 @@ import { cn } from '@/lib/utils'
 import { api, type NodeItem, type Project, type User } from '@/lib/api'
 import { useI18n, type TranslationKey } from '@/lib/i18n'
 import { Badge, Button, StatusDot } from '@/components/ui/primitives'
+import { AIAssistant } from '@/components/AIAssistant'
 
 interface LayoutProps {
   user: User
@@ -51,6 +53,7 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
   const { lang, toggleLang, t } = useI18n()
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
   const [cmdOpen, setCmdOpen] = useState(false)
+  const [aiOpen, setAiOpen] = useState(false)
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [projects, setProjects] = useState<Project[]>([])
 
@@ -59,6 +62,10 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setCmdOpen((o) => !o)
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        setAiOpen((o) => !o)
       }
     }
     document.addEventListener('keydown', down)
@@ -98,8 +105,8 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
           </Badge>
         </div>
 
-        {/* Command Palette Trigger */}
-        <div className="px-3 pt-3 pb-2">
+        {/* Command Palette & AI Assistant Triggers */}
+        <div className="px-3 pt-3 pb-2 space-y-1.5">
           <button
             onClick={() => setCmdOpen(true)}
             className="flex w-full items-center justify-between rounded-lg border border-border bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground cursor-pointer"
@@ -110,6 +117,19 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
             </span>
             <kbd className="inline-flex items-center gap-0.5 rounded border border-border bg-secondary px-1.5 py-0.5 font-mono text-[10px]">
               <CommandIcon className="h-2.5 w-2.5" />K
+            </kbd>
+          </button>
+
+          <button
+            onClick={() => setAiOpen(true)}
+            className="flex w-full items-center justify-between rounded-lg border border-blue-500/30 bg-gradient-to-r from-blue-500/10 via-indigo-500/10 to-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-foreground transition-all hover:border-blue-500/50 hover:from-blue-500/15 hover:to-emerald-500/15 cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 text-blue-400" />
+              {lang === 'zh' ? 'AI 运维助手' : 'AI Assistant'}
+            </span>
+            <kbd className="inline-flex items-center gap-0.5 rounded border border-blue-500/30 bg-background/60 px-1.5 py-0.5 font-mono text-[10px] text-blue-300">
+              <CommandIcon className="h-2.5 w-2.5" />J
             </kbd>
           </button>
         </div>
@@ -214,6 +234,16 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
                   ))}
                   <Command.Item
                     onSelect={() => {
+                      setCmdOpen(false)
+                      setAiOpen(true)
+                    }}
+                    className="flex items-center gap-2.5 rounded-md px-2.5 py-2 text-xs text-foreground cursor-pointer aria-selected:bg-accent"
+                  >
+                    <Bot className="h-3.5 w-3.5 text-blue-400" />
+                    {lang === 'zh' ? '打开 AI 运维助手 (⌘J)' : 'Open AI Assistant (⌘J)'}
+                  </Command.Item>
+                  <Command.Item
+                    onSelect={() => {
                       toggleLang()
                       setCmdOpen(false)
                     }}
@@ -269,6 +299,22 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
           </div>
         </div>
       )}
+
+      {/* Floating quick AI Assistant button when drawer is closed */}
+      {!aiOpen && (
+        <button
+          type="button"
+          onClick={() => setAiOpen(true)}
+          title={lang === 'zh' ? '打开 tinyPass AI 助手 (⌘J)' : 'Open tinyPass AI Assistant (⌘J)'}
+          className="fixed bottom-5 right-5 z-40 flex items-center gap-2 rounded-full border border-blue-500/40 bg-background/90 backdrop-blur-md px-3.5 py-2 text-xs font-medium text-foreground shadow-lg shadow-blue-500/10 transition-all hover:scale-105 hover:border-blue-400/70 hover:shadow-blue-500/20 cursor-pointer"
+        >
+          <Sparkles className="h-3.5 w-3.5 text-blue-400" />
+          <span>{lang === 'zh' ? 'AI 助手' : 'AI Copilot'}</span>
+        </button>
+      )}
+
+      {/* Global In-page AI Assistant Drawer */}
+      <AIAssistant open={aiOpen} onClose={() => setAiOpen(false)} user={user} />
     </div>
   )
 }
