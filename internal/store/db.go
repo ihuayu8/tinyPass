@@ -452,6 +452,29 @@ func (s *Store) migrate(ctx context.Context) error {
 			value_enc TEXT NOT NULL DEFAULT '',
 			updated_at BIGINT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS ai_sessions (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			title TEXT NOT NULL DEFAULT '',
+			context_json TEXT NOT NULL DEFAULT '{}',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_ai_sessions_user ON ai_sessions(user_id, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS ai_messages (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL REFERENCES ai_sessions(id) ON DELETE CASCADE,
+			seq BIGINT NOT NULL,
+			role TEXT NOT NULL,
+			content TEXT NOT NULL DEFAULT '',
+			thinking TEXT NOT NULL DEFAULT '',
+			tools_json TEXT NOT NULL DEFAULT '[]',
+			error TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'done',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_ai_messages_session ON ai_messages(session_id, seq)`,
 	}
 
 	for _, stmt := range stmts {

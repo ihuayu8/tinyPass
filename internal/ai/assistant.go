@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinypass/tinypass/internal/mcp"
@@ -19,8 +20,8 @@ import (
 
 // Config holds persisted LLM configuration for the in-page tinyPass AI Assistant.
 type Config struct {
-	Provider     string `json:"provider"`      // openai | deepseek | openrouter | gemini | anthropic | ollama | custom
-	BaseURL      string `json:"base_url"`      // e.g. https://api.openai.com/v1
+	Provider     string `json:"provider"` // openai | deepseek | openrouter | gemini | anthropic | ollama | custom
+	BaseURL      string `json:"base_url"` // e.g. https://api.openai.com/v1
 	APIKey       string `json:"api_key,omitempty"`
 	Model        string `json:"model"`
 	SystemPrompt string `json:"system_prompt,omitempty"`
@@ -38,7 +39,7 @@ type PublicConfig struct {
 
 // ChatMessage represents a single turn in user-assistant history sent by the frontend.
 type ChatMessage struct {
-	Role    string `json:"role"`    // user | assistant
+	Role    string `json:"role"` // user | assistant
 	Content string `json:"content"`
 }
 
@@ -67,6 +68,10 @@ type StreamEvent struct {
 	Result     string         `json:"result,omitempty"`
 	IsError    bool           `json:"is_error,omitempty"`
 	DurationMs int64          `json:"duration_ms,omitempty"`
+	// Seq is a monotonically increasing per-run sequence number used for SSE reconnects.
+	Seq int64 `json:"seq,omitempty"`
+	// MessageID links the event to the assistant message it belongs to.
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // Service powers the in-page AI Assistant using the shared MCP tool registry.
@@ -74,6 +79,9 @@ type Service struct {
 	store      *store.Store
 	mcpEngine  *mcp.Engine
 	httpClient *http.Client
+
+	mu   sync.Mutex
+	runs map[string]*activeRun // sessionID -> currently running background task
 }
 
 func NewService(st *store.Store, mcpEngine *mcp.Engine) *Service {
@@ -83,6 +91,7 @@ func NewService(st *store.Store, mcpEngine *mcp.Engine) *Service {
 		httpClient: &http.Client{
 			Timeout: 0, // streaming requests controlled by request context
 		},
+		runs: make(map[string]*activeRun),
 	}
 }
 
@@ -312,17 +321,19 @@ func (s *Service) StreamChat(ctx context.Context, u *store.User, req ChatRequest
 
 	sysPrompt := s.buildSystemPrompt(u, cfg, req.Context)
 
-	var err error
-	if strings.EqualFold(cfg.Provider, "anthropic") {
-		err = s.runAnthropicLoop(ctx, u, cfg, sysPrompt, req.Messages, emit)
-	} else {
-		err = s.runOpenAILoop(ctx, u, cfg, sysPrompt, req.Messages, emit)
-	}
+	err := s.runChatLoop(ctx, u, cfg, sysPrompt, req.Messages, emit)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		emit(StreamEvent{Type: "error", Content: err.Error()})
 		return
 	}
 	emit(StreamEvent{Type: "done"})
+}
+
+func (s *Service) runChatLoop(ctx context.Context, u *store.User, cfg Config, sysPrompt string, history []ChatMessage, emit func(StreamEvent)) error {
+	if strings.EqualFold(cfg.Provider, "anthropic") {
+		return s.runAnthropicLoop(ctx, u, cfg, sysPrompt, history, emit)
+	}
+	return s.runOpenAILoop(ctx, u, cfg, sysPrompt, history, emit)
 }
 
 // ---- OpenAI-Compatible Streaming + Tool-Calling Loop ----
@@ -552,8 +563,14 @@ func (s *Service) streamOpenAITurn(
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return textBuf.String(), nil, context.Canceled
+		}
 		return textBuf.String(), nil, err
+	}
+	if ctx.Err() != nil {
+		return textBuf.String(), nil, ctx.Err()
 	}
 
 	var idxs []int
@@ -779,8 +796,14 @@ func (s *Service) streamAnthropicTurn(
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return textBuf.String(), nil, context.Canceled
+		}
 		return textBuf.String(), nil, err
+	}
+	if ctx.Err() != nil {
+		return textBuf.String(), nil, ctx.Err()
 	}
 
 	var idxs []int

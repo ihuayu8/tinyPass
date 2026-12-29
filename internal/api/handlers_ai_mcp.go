@@ -1,10 +1,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/tinypass/tinypass/internal/ai"
 	"github.com/tinypass/tinypass/internal/auth"
@@ -33,12 +39,12 @@ func (s *Server) handleGetMCPInfo(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":              s.mcpHTTP.IsEnabled(r.Context()),
-		"protocol_version":     "2025-03-26",
-		"streamable_http_url":  base + "/mcp",
-		"sse_url":              base + "/mcp/sse",
-		"tools":                toolSummaries,
-		"resources":            s.mcpEngine.Resources(),
+		"enabled":             s.mcpHTTP.IsEnabled(r.Context()),
+		"protocol_version":    "2025-03-26",
+		"streamable_http_url": base + "/mcp",
+		"sse_url":             base + "/mcp/sse",
+		"tools":               toolSummaries,
+		"resources":           s.mcpEngine.Resources(),
 	})
 }
 
@@ -132,6 +138,143 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fmt.Fprintf(w, "data: %s\n\n", raw)
+		flusher.Flush()
+	})
+}
+
+// ---- Persistent AI Assistant Sessions (server-side background tasks) ----
+
+func (s *Server) handleListAISessions(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	list, err := s.aiSvc.ListSessions(r.Context(), u)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateAISession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	var req struct {
+		Context ai.PageContext `json:"context"`
+	}
+	_ = decodeJSON(r, &req)
+	sess, err := s.aiSvc.CreateSession(r.Context(), u, req.Context)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleGetAISession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	detail, err := s.aiSvc.GetSession(r.Context(), u, chi.URLParam(r, "id"))
+	if err != nil {
+		if errors.Is(err, ai.ErrSessionNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleDeleteAISession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	if err := s.aiSvc.DeleteSession(r.Context(), u, chi.URLParam(r, "id")); err != nil {
+		if errors.Is(err, ai.ErrSessionNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleSendAISessionMessage(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	var req struct {
+		Content string         `json:"content"`
+		Context ai.PageContext `json:"context"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	// Start the task with a detached context so a client disconnect during the
+	// POST does not prevent the background task from being accepted.
+	startCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := s.aiSvc.StartSessionMessage(startCtx, u, chi.URLParam(r, "id"), req.Content, req.Context)
+	if err != nil {
+		switch {
+		case errors.Is(err, ai.ErrSessionNotFound):
+			writeErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, ai.ErrSessionBusy):
+			writeErr(w, http.StatusConflict, err.Error())
+		case errors.Is(err, ai.ErrAIConfigMissing):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		default:
+			writeErr(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleStopAISession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	if err := s.aiSvc.StopSession(r.Context(), u, chi.URLParam(r, "id")); err != nil {
+		if errors.Is(err, ai.ErrSessionNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+}
+
+func (s *Server) handleStreamAISession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	// Validate ownership before switching to SSE so 404s stay HTTP errors.
+	if _, err := s.aiSvc.GetSession(r.Context(), u, id); err != nil {
+		if errors.Is(err, ai.ErrSessionNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher.Flush()
+
+	_ = s.aiSvc.SubscribeSession(r.Context(), u, id, after, func(evt ai.StreamEvent) {
+		raw, err := json.Marshal(evt)
+		if err != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+			return
+		}
+		flusher.Flush()
+	}, func() {
+		_, _ = fmt.Fprint(w, ": ping\n\n")
 		flusher.Flush()
 	})
 }

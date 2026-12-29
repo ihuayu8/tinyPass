@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -485,6 +486,27 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "node.delete", "node", id, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleUpdateNodeAgent(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	lines, err := s.hub.UpdateNodeAgent(ctx, id, s.cfg.AgentImage)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.audit(r, "node.agent_update", "node", id, map[string]any{"image": s.cfg.AgentImage})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "updating",
+		"image":  s.cfg.AgentImage,
+		"lines":  lines,
+	})
 }
 
 func (s *Server) handlePruneNode(w http.ResponseWriter, r *http.Request) {

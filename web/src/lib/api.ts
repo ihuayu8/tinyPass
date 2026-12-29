@@ -467,6 +467,47 @@ export interface AIStreamEvent {
   result?: string
   is_error?: boolean
   duration_ms?: number
+  seq?: number
+  message_id?: string
+}
+
+export interface AIToolTrace {
+  id: string
+  name: string
+  arguments?: Record<string, any>
+  result?: string
+  status: 'running' | 'success' | 'error'
+  duration_ms?: number
+}
+
+export interface AIMessage {
+  id: string
+  session_id?: string
+  seq: number
+  role: 'user' | 'assistant'
+  content: string
+  thinking?: string
+  tools?: AIToolTrace[]
+  error?: string
+  status: 'running' | 'done' | 'error' | 'stopped'
+  created_at: number
+  updated_at: number
+}
+
+export interface AISession {
+  id: string
+  title: string
+  running?: boolean
+  message_count?: number
+  created_at: number
+  updated_at: number
+}
+
+export interface AISessionDetail {
+  session: AISession
+  messages: AIMessage[]
+  running: boolean
+  cursor: number
 }
 
 class ApiError extends Error {
@@ -587,6 +628,10 @@ export const api = {
   deleteNode: (id: string) => request<{ status: string }>(`/api/v1/nodes/${id}`, { method: 'DELETE' }),
   pruneNode: (id: string) =>
     request<{ containers_deleted: number; images_deleted: number; space_reclaimed: number }>(`/api/v1/nodes/${id}/prune`, {
+      method: 'POST',
+    }),
+  updateNodeAgent: (id: string) =>
+    request<{ status: string; image: string; lines: string[] }>(`/api/v1/nodes/${id}/update-agent`, {
       method: 'POST',
     }),
 
@@ -710,6 +755,83 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  // Persistent AI sessions (server-side background tasks)
+  listAISessions: () => request<AISession[]>('/api/v1/ai/sessions'),
+  createAISession: (body: { context?: Record<string, any> }) =>
+    request<AISession>('/api/v1/ai/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getAISession: (id: string) => request<AISessionDetail>(`/api/v1/ai/sessions/${id}`),
+  deleteAISession: (id: string) =>
+    request<{ status: string }>(`/api/v1/ai/sessions/${id}`, { method: 'DELETE' }),
+  sendAISessionMessage: (
+    id: string,
+    body: { content: string; context?: Record<string, any> },
+  ) =>
+    request<{
+      session: AISession
+      user_message: AIMessage
+      assistant_message: AIMessage
+      running: boolean
+      cursor: number
+    }>(`/api/v1/ai/sessions/${id}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  stopAISession: (id: string) =>
+    request<{ status: string }>(`/api/v1/ai/sessions/${id}/stop`, { method: 'POST' }),
+}
+
+async function consumeSSE(
+  res: Response,
+  onEvent: (evt: AIStreamEvent) => void,
+): Promise<void> {
+  if (!res.ok || !res.body) {
+    let msg = res.statusText
+    try {
+      const data = await res.json()
+      if (data?.error) msg = data.error
+    } catch {}
+    throw new Error(msg || 'AI chat request failed')
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() || ''
+    for (const part of parts) {
+      for (const line of part.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('data:')) continue
+        const raw = trimmed.slice(5).trim()
+        if (!raw) continue
+        try {
+          onEvent(JSON.parse(raw) as AIStreamEvent)
+        } catch {}
+      }
+    }
+  }
+}
+
+export async function streamAISession(
+  id: string,
+  after: number,
+  onEvent: (evt: AIStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(`/api/v1/ai/sessions/${id}/stream?after=${after}`, {
+    method: 'GET',
+    credentials: 'include',
+    headers: { Accept: 'text/event-stream' },
+    signal,
+  })
+  await consumeSSE(res, onEvent)
 }
 
 export async function streamAIChat(

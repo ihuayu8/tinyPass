@@ -36,9 +36,9 @@ func NewClient(socketPath string) *Client {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", socketPath)
 		},
-		MaxIdleConns:        16,
-		IdleConnTimeout:     60 * time.Second,
-		DisableCompression:  false,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		DisableCompression:    false,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	return &Client{
@@ -219,6 +219,60 @@ func (c *Client) ResolveContainerIP(ctx context.Context, idOrName, networkName s
 	return "", errors.New("container has no IP address")
 }
 
+// ContainerFullInspect captures the subset of container config needed to recreate
+// an existing container (used by the remote Agent self-update mechanism).
+type ContainerFullInspect struct {
+	ID     string `json:"Id"`
+	Name   string `json:"Name"`
+	Config struct {
+		Image        string              `json:"Image"`
+		Env          []string            `json:"Env"`
+		Labels       map[string]string   `json:"Labels"`
+		User         string              `json:"User"`
+		Hostname     string              `json:"Hostname"`
+		ExposedPorts map[string]struct{} `json:"ExposedPorts"`
+	} `json:"Config"`
+	HostConfig struct {
+		Binds        []string `json:"Binds"`
+		PortBindings map[string][]struct {
+			HostIP   string `json:"HostIp"`
+			HostPort string `json:"HostPort"`
+		} `json:"PortBindings"`
+		RestartPolicy struct {
+			Name              string `json:"Name"`
+			MaximumRetryCount int    `json:"MaximumRetryCount"`
+		} `json:"RestartPolicy"`
+		NetworkMode string   `json:"NetworkMode"`
+		ExtraHosts  []string `json:"ExtraHosts"`
+		Privileged  bool     `json:"Privileged"`
+		CapAdd      []string `json:"CapAdd"`
+		SecurityOpt []string `json:"SecurityOpt"`
+		Memory      int64    `json:"Memory"`
+		NanoCpus    int64    `json:"NanoCpus"`
+	} `json:"HostConfig"`
+	Mounts []struct {
+		Type        string `json:"Type"`
+		Name        string `json:"Name"`
+		Source      string `json:"Source"`
+		Destination string `json:"Destination"`
+		RW          bool   `json:"RW"`
+	} `json:"Mounts"`
+	NetworkSettings struct {
+		Networks map[string]struct {
+			Aliases []string `json:"Aliases"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
+}
+
+// InspectContainerFull fetches detailed container configuration for recreation.
+func (c *Client) InspectContainerFull(ctx context.Context, idOrName string) (*ContainerFullInspect, error) {
+	var out ContainerFullInspect
+	if err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // RegistryAuth holds optional credentials for pulling from private container registries.
 type RegistryAuth struct {
 	Username      string `json:"username"`
@@ -288,6 +342,8 @@ type RunSpec struct {
 	Name          string
 	Image         string
 	Env           []string
+	Entrypoint    []string
+	Cmd           []string
 	Labels        map[string]string
 	Binds         []string
 	PortBindings  map[string][]map[string]string // "80/tcp": [{"HostPort":"8080"}]
@@ -297,6 +353,7 @@ type RunSpec struct {
 	CPULimit      float64 // cores, e.g. 0.5 or 2
 	MemLimitBytes int64
 	RestartPolicy string
+	AutoRemove    bool
 }
 
 // CreateAndStartContainer creates, attaches to network, and starts a container.
@@ -314,6 +371,9 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, spec RunSpec) (str
 			"Name": restartName,
 		},
 	}
+	if spec.AutoRemove {
+		hostCfg["AutoRemove"] = true
+	}
 	if len(spec.PortBindings) > 0 {
 		hostCfg["PortBindings"] = spec.PortBindings
 	}
@@ -330,6 +390,12 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, spec RunSpec) (str
 		"Labels":       spec.Labels,
 		"ExposedPorts": spec.ExposedPorts,
 		"HostConfig":   hostCfg,
+	}
+	if len(spec.Entrypoint) > 0 {
+		payload["Entrypoint"] = spec.Entrypoint
+	}
+	if len(spec.Cmd) > 0 {
+		payload["Cmd"] = spec.Cmd
 	}
 	if spec.Network != "" {
 		aliases := []string{spec.Name}

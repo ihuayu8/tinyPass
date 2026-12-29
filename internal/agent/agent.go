@@ -297,6 +297,24 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true, Lines: lines})
 
+	case hub.MsgUpdateAgent:
+		var p hub.UpdateAgentPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		lines := make([]string, 0, 64)
+		logf := func(line string) {
+			if len(lines) < 100 {
+				lines = append(lines, line)
+			}
+		}
+		if err := r.updateSelf(ctx, p.Image, logf); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error(), Lines: lines})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true, Lines: lines, ImageTag: p.Image})
+
 	case hub.MsgPruneNode:
 		res, err := r.exec.Client().SystemPrune(ctx)
 		if err != nil {

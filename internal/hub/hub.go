@@ -395,6 +395,31 @@ func (h *Hub) OpenTerminal(ctx context.Context, svc *store.Service, subService, 
 	return tb, nil
 }
 
+// UpdateNodeAgent asks a remote Agent to pull the target image and recreate its
+// own container with the same configuration (remote nodes only).
+func (h *Hub) UpdateNodeAgent(ctx context.Context, nodeID, image string) ([]string, error) {
+	if nodeID == h.localNodeID || nodeID == "" {
+		return nil, errors.New("the local control-plane node is upgraded together with the panel")
+	}
+	if _, err := h.store.GetNodeByID(ctx, nodeID); err != nil {
+		return nil, errors.New("node not found")
+	}
+	h.mu.RLock()
+	_, online := h.agents[nodeID]
+	h.mu.RUnlock()
+	if !online {
+		return nil, fmt.Errorf("node %s is offline", nodeID)
+	}
+	if strings.TrimSpace(image) == "" {
+		return nil, errors.New("agent image is not configured")
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgUpdateAgent, UpdateAgentPayload{Image: strings.TrimSpace(image)})
+	if err != nil {
+		return nil, err
+	}
+	return res.Lines, nil
+}
+
 // PruneNode runs Docker cleanup on local or remote node.
 func (h *Hub) PruneNode(ctx context.Context, nodeID string) (*docker.PruneResult, error) {
 	if nodeID == h.localNodeID || nodeID == "" {

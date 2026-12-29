@@ -380,3 +380,37 @@ type BackupRecord struct {
 	CreatedAt  int64  `json:"created_at"`
 	FinishedAt int64  `json:"finished_at"`
 }
+
+type AISession struct {
+	ID           string `json:"id"`
+	UserID       string `json:"-"`
+	Title        string `json:"title"`
+	ContextJSON  string `json:"-"`
+	Running      bool   `json:"running,omitempty"`
+	MessageCount int    `json:"message_count,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type AIToolTrace struct {
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Arguments  map[string]any `json:"arguments,omitempty"`
+	Result     string         `json:"result,omitempty"`
+	Status     string         `json:"status"` // running | success | error
+	DurationMs int64          `json:"duration_ms,omitempty"`
+}
+
+type AIMessage struct {
+	ID        string        `json:"id"`
+	SessionID string        `json:"session_id,omitempty"`
+	Seq       int64         `json:"seq"`
+	Role      string        `json:"role"` // user | assistant
+	Content   string        `json:"content"`
+	Thinking  string        `json:"thinking,omitempty"`
+	Tools     []AIToolTrace `json:"tools,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	Status    string        `json:"status"` // running | done | error | stopped
+	CreatedAt int64         `json:"created_at"`
+	UpdatedAt int64         `json:"updated_at"`
+}

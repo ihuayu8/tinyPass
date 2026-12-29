@@ -25,6 +25,7 @@ const (
 	MsgListTasks      = "list_tasks"
 	MsgPruneNode      = "prune_node"
 	MsgFetchLogs      = "fetch_logs"
+	MsgUpdateAgent    = "update_agent"
 	MsgCommandResult  = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
@@ -109,6 +110,10 @@ type TerminalResizePayload struct {
 type TerminalClosePayload struct {
 	SessionID string `json:"session_id"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+type UpdateAgentPayload struct {
+	Image string `json:"image"`
 }
 
 type CommandResultPayload struct {

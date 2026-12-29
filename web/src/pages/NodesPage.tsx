@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { Check, Copy, Cpu, Plus, Server, Terminal, Trash2, Wrench } from 'lucide-react'
+import { Check, Copy, Cpu, Loader2, Plus, RefreshCw, Server, Terminal, Trash2, Wrench } from 'lucide-react'
 import { api, type HostMetric, type NodeItem } from '@/lib/api'
 import { formatBytes, formatRate, formatRelativeTime, formatUptime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
@@ -34,6 +34,7 @@ export function NodesPage() {
   const [installCmd, setInstallCmd] = useState('')
   const [copied, setCopied] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [updatingNodeId, setUpdatingNodeId] = useState('')
 
   // SSH one-click install form
   const [sshName, setSshName] = useState('')
@@ -112,6 +113,22 @@ export function NodesPage() {
     setCopied(true)
     toast.success(t('nodes.toastCopied'))
     setTimeout(() => setCopied(false), 2000)
+  }
+
+  const handleUpdateAgent = async (node: NodeItem) => {
+    if (!confirm(`${t('nodes.confirmUpdateAgent')} (${node.name})`)) return
+    setUpdatingNodeId(node.id)
+    try {
+      await api.updateNodeAgent(node.id)
+      toast.success(t('nodes.agentUpdateSent'))
+      // Agent restarts its own container; refresh soon and rely on polling to pick up the new version.
+      setTimeout(() => { loadNodes() }, 4000)
+      setTimeout(() => { loadNodes() }, 10000)
+    } catch (err: any) {
+      toast.error(`${t('nodes.agentUpdateFailed')}: ${err?.message || ''}`)
+    } finally {
+      setUpdatingNodeId('')
+    }
   }
 
   const handlePrune = async (node: NodeItem) => {
@@ -290,23 +307,26 @@ export function NodesPage() {
             >
               <CardHeader className="pb-3">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-secondary border border-border">
                       <Server className="h-4 w-4 text-sky-400" />
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="font-semibold text-sm truncate">{node.name}</span>
-                        <Badge variant={node.mode === 'local' ? 'info' : 'secondary'} className="text-[10px]">
+                        <Badge variant={node.mode === 'local' ? 'info' : 'secondary'} className="shrink-0 whitespace-nowrap text-[10px]">
                           {statusLabel(node.mode)}
                         </Badge>
                       </div>
-                      <div className="text-[11px] font-mono text-muted-foreground mt-0.5">
+                      <div className="mt-0.5 truncate text-[11px] font-mono text-muted-foreground">
                         {node.host_ip || '—'} · {node.system_info.arch || 'linux'}
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground/80">
+                        Agent v{node.agent_version || '—'}
                       </div>
                     </div>
                   </div>
-                  <Badge variant={node.status === 'online' ? 'success' : 'destructive'}>
+                  <Badge variant={node.status === 'online' ? 'success' : 'destructive'} className="shrink-0 whitespace-nowrap">
                     <StatusDot status={node.status} />
                     {statusLabel(node.status)}
                   </Badge>
@@ -349,6 +369,23 @@ export function NodesPage() {
                     {t('nodes.uptime')} {formatUptime(node.system_info.uptime_sec, lang)} · {t('nodes.seen')} {formatRelativeTime(node.last_seen_at, lang)}
                   </span>
                   <div className="flex items-center gap-1">
+                    {node.mode !== 'local' && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        disabled={updatingNodeId === node.id || node.status !== 'online'}
+                        title={node.status !== 'online' ? (lang === 'zh' ? '节点离线，无法更新' : 'Node is offline') : undefined}
+                        onClick={() => handleUpdateAgent(node)}
+                      >
+                        {updatingNodeId === node.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" />
+                        )}
+                        {updatingNodeId === node.id ? t('nodes.updatingAgent') : t('nodes.updateAgent')}
+                      </Button>
+                    )}
                     <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px]" onClick={() => handlePrune(node)}>
                       <Wrench className="h-3 w-3" /> {t('nodes.prune')}
                     </Button>

@@ -5,15 +5,16 @@ import {
   AlertCircle,
   Bot,
   Brain,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Copy,
+  History,
   Loader2,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Plug,
+  Plus,
   Send,
   Settings2,
   Sparkles,
@@ -22,11 +23,20 @@ import {
   Wrench,
   X,
 } from 'lucide-react'
-import { api, streamAIChat, type AIConfig, type AIStreamEvent, type User } from '@/lib/api'
+import {
+  api,
+  streamAISession,
+  type AIConfig,
+  type AIMessage,
+  type AISession,
+  type AIStreamEvent,
+  type User,
+} from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
-import { cn } from '@/lib/utils'
+import { cn, formatRelativeTime } from '@/lib/utils'
 import { Badge, Button, Input, Label, Textarea } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/overlays'
+import { Markdown } from '@/components/Markdown'
 
 interface ToolTrace {
   id: string
@@ -44,6 +54,7 @@ interface UIMessage {
   thinking?: string
   tools?: ToolTrace[]
   error?: string
+  status?: 'running' | 'done' | 'error' | 'stopped'
   ts: number
 }
 
@@ -105,7 +116,7 @@ export const AI_PROVIDER_PRESETS: {
   },
 ]
 
-const STORAGE_KEY = 'tinypass_ai_messages_v1'
+const SESSION_KEY = 'tinypass_ai_session_v1'
 
 function detectPageContext(pathname: string) {
   const svcMatch = pathname.match(/^\/services\/([^/]+)/)
@@ -115,6 +126,77 @@ function detectPageContext(pathname: string) {
     service_id: svcMatch?.[1] || '',
     project_id: projMatch?.[1] || '',
   }
+}
+
+function toUIMessage(m: AIMessage): UIMessage {
+  return {
+    id: m.id,
+    role: m.role,
+    content: m.content || '',
+    thinking: m.thinking || '',
+    tools: (m.tools || []).map((t) => ({
+      id: t.id,
+      name: t.name,
+      arguments: t.arguments,
+      result: t.result,
+      status: t.status,
+      durationMs: t.duration_ms,
+    })),
+    error: m.error || undefined,
+    status: m.status,
+    ts: (m.created_at || 0) * 1000,
+  }
+}
+
+function applyEventToMessages(prev: UIMessage[], evt: AIStreamEvent): UIMessage[] {
+  let idx = evt.message_id ? prev.findIndex((m) => m.id === evt.message_id) : -1
+  if (idx === -1) {
+    for (let i = prev.length - 1; i >= 0; i--) {
+      if (prev[i].role === 'assistant') {
+        idx = i
+        break
+      }
+    }
+  }
+  if (idx === -1) return prev
+  return prev.map((m, i) => {
+    if (i !== idx) return m
+    switch (evt.type) {
+      case 'delta':
+        return { ...m, content: m.content + (evt.content || ''), status: 'running' as const }
+      case 'thinking':
+        return { ...m, thinking: (m.thinking || '') + (evt.content || '') }
+      case 'tool_start': {
+        const tools = [...(m.tools || [])]
+        tools.push({
+          id: evt.tool_id || `t-${tools.length}`,
+          name: evt.tool_name || 'tool',
+          arguments: evt.arguments,
+          status: 'running' as const,
+        })
+        return { ...m, tools }
+      }
+      case 'tool_result': {
+        const tools = (m.tools || []).map((t) =>
+          t.id === evt.tool_id
+            ? {
+                ...t,
+                result: evt.result,
+                status: evt.is_error ? ('error' as const) : ('success' as const),
+                durationMs: evt.duration_ms,
+              }
+            : t,
+        )
+        return { ...m, tools }
+      }
+      case 'error':
+        return { ...m, error: evt.content || 'Unknown AI error', status: 'error' as const }
+      case 'done':
+        return { ...m, status: m.status === 'running' ? ('done' as const) : m.status }
+      default:
+        return m
+    }
+  })
 }
 
 export function AIAssistant({
@@ -143,17 +225,19 @@ export function AIAssistant({
   const [testing, setTesting] = useState(false)
   const [saving, setSaving] = useState(false)
 
-  // Chat state
-  const [messages, setMessages] = useState<UIMessage[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY)
-      if (raw) return JSON.parse(raw)
-    } catch {}
-    return []
-  })
-  const [input, setInput] = useState('')
+  // Chat state (sessions live on the server so tasks keep running when the drawer/page closes)
+  const [messages, setMessages] = useState<UIMessage[]>([])
+  const [sessions, setSessions] = useState<AISession[]>([])
+  const [sessionId, setSessionId] = useState('')
   const [streaming, setStreaming] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [input, setInput] = useState('')
   const abortRef = useRef<AbortController | null>(null)
+  const retryTimerRef = useRef<number | null>(null)
+  const cursorRef = useRef(0)
+  const sessionIdRef = useRef('')
+  const openRef = useRef(open)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
 
@@ -168,19 +252,6 @@ export function AIAssistant({
       setModel(cfg.model || 'deepseek-chat')
     } catch {}
   }
-
-  useEffect(() => {
-    if (open) {
-      loadConfig()
-      setTimeout(() => inputRef.current?.focus(), 120)
-    }
-  }, [open])
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-30)))
-    } catch {}
-  }, [messages])
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -299,107 +370,272 @@ export function AIAssistant({
     }
   }
 
-  const sendMessage = async (textOverride?: string) => {
-    const prompt = (textOverride ?? input).trim()
-    if (!prompt || streaming) return
+  const setActiveSession = (id: string) => {
+    sessionIdRef.current = id
+    setSessionId(id)
+    try {
+      if (id) localStorage.setItem(SESSION_KEY, id)
+      else localStorage.removeItem(SESSION_KEY)
+    } catch {}
+  }
 
-    const userMsg: UIMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: prompt,
-      ts: Date.now(),
+  const stopConnection = () => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
     }
-    const asstID = `a-${Date.now() + 1}`
-    const asstMsg: UIMessage = {
-      id: asstID,
-      role: 'assistant',
-      content: '',
-      thinking: '',
-      tools: [],
-      ts: Date.now(),
-    }
+  }
 
-    const historyForAPI = [...messages, userMsg]
-      .filter((m) => m.content.trim() !== '')
-      .slice(-16)
-      .map((m) => ({ role: m.role, content: m.content }))
+  const refreshSessions = async () => {
+    try {
+      const list = await api.listAISessions()
+      setSessions(list)
+    } catch {}
+  }
 
-    setMessages((prev) => [...prev, userMsg, asstMsg])
-    if (!textOverride) setInput('')
-    setStreaming(true)
-
+  const startStream = (sid: string, after: number) => {
+    if (!openRef.current || sessionIdRef.current !== sid) return
+    stopConnection()
     const ctrl = new AbortController()
     abortRef.current = ctrl
+    setStreaming(true)
+    let cursor = after
+    let finished = false
+    cursorRef.current = after
 
-    const handleEvent = (evt: AIStreamEvent) => {
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== asstID) return m
-          switch (evt.type) {
-            case 'delta':
-              return { ...m, content: m.content + (evt.content || '') }
-            case 'thinking':
-              return { ...m, thinking: (m.thinking || '') + (evt.content || '') }
-            case 'tool_start': {
-              const tools = [...(m.tools || [])]
-              tools.push({
-                id: evt.tool_id || `t-${tools.length}`,
-                name: evt.tool_name || 'tool',
-                arguments: evt.arguments,
-                status: 'running',
-              })
-              return { ...m, tools }
-            }
-            case 'tool_result': {
-              const tools = (m.tools || []).map((t) =>
-                t.id === evt.tool_id
-                  ? {
-                      ...t,
-                      result: evt.result,
-                      status: evt.is_error ? ('error' as const) : ('success' as const),
-                      durationMs: evt.duration_ms,
-                    }
-                  : t,
-              )
-              return { ...m, tools }
-            }
-            case 'error':
-              return { ...m, error: evt.content || 'Unknown AI error' }
-            default:
-              return m
+    const scheduleRetry = (from: number, attempt: number) => {
+      if (abortRef.current !== ctrl) return
+      if (!openRef.current || sessionIdRef.current !== sid) return
+      if (attempt > 8) {
+        setStreaming(false)
+        return
+      }
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current)
+      const delay = Math.min(1500 * Math.pow(1.6, Math.min(attempt, 5)), 10000)
+      retryTimerRef.current = window.setTimeout(async () => {
+        if (abortRef.current !== ctrl || !openRef.current || sessionIdRef.current !== sid) return
+        try {
+          const detail = await api.getAISession(sid)
+          if (abortRef.current !== ctrl || sessionIdRef.current !== sid) return
+          setMessages(detail.messages.map(toUIMessage))
+          cursor = detail.cursor || 0
+          cursorRef.current = cursor
+          if (detail.running) {
+            connect(cursor, attempt)
+          } else {
+            setStreaming(false)
+            void refreshSessions()
           }
-        }),
-      )
+        } catch {
+          scheduleRetry(from, attempt + 1)
+        }
+      }, delay)
     }
 
-    try {
-      await streamAIChat(
-        {
-          messages: historyForAPI,
-          context: { ...pageCtx, lang },
+    const connect = (from: number, attempt: number) => {
+      if (!openRef.current || sessionIdRef.current !== sid) return
+      streamAISession(
+        sid,
+        from,
+        (evt) => {
+          if (abortRef.current !== ctrl) return
+          if (evt.seq && evt.seq > cursor) {
+            cursor = evt.seq
+            cursorRef.current = cursor
+          }
+          if (evt.type === 'done') {
+            finished = true
+            setStreaming(false)
+            api
+              .getAISession(sid)
+              .then((detail) => {
+                if (sessionIdRef.current !== sid) return
+                setMessages(detail.messages.map(toUIMessage))
+                cursorRef.current = detail.cursor || cursor
+                setStreaming(detail.running)
+                if (detail.running && openRef.current) {
+                  connect(detail.cursor || cursor, attempt + 1)
+                } else {
+                  void refreshSessions()
+                }
+              })
+              .catch(() => {})
+            return
+          }
+          setMessages((prev) => applyEventToMessages(prev, evt))
         },
-        handleEvent,
         ctrl.signal,
       )
-    } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        handleEvent({ type: 'error', content: err?.message || 'Request failed' })
+        .then(() => {
+          if (abortRef.current !== ctrl || finished) return
+          if (openRef.current && sessionIdRef.current === sid) {
+            scheduleRetry(cursor, attempt + 1)
+          }
+        })
+        .catch((err: any) => {
+          if (err?.name === 'AbortError' || abortRef.current !== ctrl) return
+          scheduleRetry(cursor, attempt + 1)
+        })
+    }
+
+    connect(after, 0)
+  }
+
+  const loadSessionDetail = async (id: string, autoSubscribe = true) => {
+    try {
+      const detail = await api.getAISession(id)
+      if (sessionIdRef.current !== id) return
+      setMessages(detail.messages.map(toUIMessage))
+      cursorRef.current = detail.cursor || 0
+      if (detail.running && autoSubscribe && openRef.current) {
+        startStream(id, detail.cursor || 0)
+      } else {
+        setStreaming(false)
+        if (!detail.running) void refreshSessions()
       }
-    } finally {
-      setStreaming(false)
-      abortRef.current = null
+    } catch {
+      if (sessionIdRef.current === id) {
+        setActiveSession('')
+        setMessages([])
+      }
     }
   }
 
-  const stopStreaming = () => {
-    abortRef.current?.abort()
-    setStreaming(false)
+  const syncActiveSession = async () => {
+    stopConnection()
+    try {
+      const list = await api.listAISessions()
+      setSessions(list)
+      if (!openRef.current) return
+      let target = ''
+      try {
+        target = localStorage.getItem(SESSION_KEY) || ''
+      } catch {}
+      if (target && !list.some((s) => s.id === target)) target = ''
+      if (!target && list.length > 0) target = list[0].id
+      if (target) {
+        setActiveSession(target)
+        await loadSessionDetail(target)
+      } else {
+        setActiveSession('')
+        setMessages([])
+        setStreaming(false)
+      }
+    } catch {}
   }
 
-  const clearChat = () => {
-    if (streaming) stopStreaming()
+  useEffect(() => {
+    openRef.current = open
+    if (open) {
+      loadConfig()
+      void syncActiveSession()
+      setTimeout(() => inputRef.current?.focus(), 120)
+    } else {
+      // Closing the drawer only detaches the SSE connection; the server task keeps running.
+      stopConnection()
+      setStreaming(false)
+      setHistoryOpen(false)
+    }
+  }, [open])
+
+  const sendMessage = async (textOverride?: string) => {
+    const prompt = (textOverride ?? input).trim()
+    if (!prompt || sending || streaming) return
+    if (!aiCfg?.configured) {
+      toast.error(lang === 'zh' ? '请先配置 AI 模型' : 'Configure an AI model first')
+      return
+    }
+
+    setInput('')
+    setSending(true)
+    const tempId = `temp-u-${Date.now()}`
+    const tempUser: UIMessage = { id: tempId, role: 'user', content: prompt, ts: Date.now(), status: 'done' }
+    setMessages((prev) => [...prev, tempUser])
+
+    try {
+      let sid = sessionIdRef.current
+      if (!sid) {
+        const created = await api.createAISession({ context: { ...pageCtx, lang } })
+        sid = created.id
+        setActiveSession(sid)
+        setSessions((prev) => [created, ...prev])
+      }
+      const res = await api.sendAISessionMessage(sid, {
+        content: prompt,
+        context: { ...pageCtx, lang },
+      })
+      if (sessionIdRef.current !== sid) return
+      setMessages((prev) => {
+        const cleaned = prev.filter((m) => m.id !== tempId)
+        return [...cleaned, toUIMessage(res.user_message), toUIMessage(res.assistant_message)]
+      })
+      cursorRef.current = res.cursor || 0
+      void refreshSessions()
+      startStream(sid, res.cursor || 0)
+    } catch (err: any) {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setInput(prompt)
+      toast.error(err?.message || 'Failed to send')
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const stopStreaming = async () => {
+    const sid = sessionIdRef.current
+    stopConnection()
+    setStreaming(false)
+    if (!sid) return
+    try {
+      await api.stopAISession(sid)
+    } catch {}
+    if (sessionIdRef.current === sid) {
+      await loadSessionDetail(sid, false)
+      void refreshSessions()
+    }
+  }
+
+  const newChat = () => {
+    stopConnection()
+    setActiveSession('')
     setMessages([])
-    localStorage.removeItem(STORAGE_KEY)
+    setStreaming(false)
+    setHistoryOpen(false)
+    cursorRef.current = 0
+    if (openRef.current) setTimeout(() => inputRef.current?.focus(), 80)
+  }
+
+  const selectSession = (id: string) => {
+    if (id === sessionIdRef.current) {
+      setHistoryOpen(false)
+      return
+    }
+    stopConnection()
+    setStreaming(false)
+    setActiveSession(id)
+    setMessages([])
+    setHistoryOpen(false)
+    void loadSessionDetail(id)
+  }
+
+  const deleteSession = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (!confirm(lang === 'zh' ? '确定删除该会话及其全部记录吗？' : 'Delete this conversation and all its messages?')) return
+    try {
+      await api.deleteAISession(id)
+      if (sessionIdRef.current === id) {
+        stopConnection()
+        setActiveSession('')
+        setMessages([])
+        setStreaming(false)
+      }
+      await refreshSessions()
+      toast.success(lang === 'zh' ? '会话已删除' : 'Conversation deleted')
+    } catch (err: any) {
+      toast.error(err?.message || 'Delete failed')
+    }
   }
 
   if (!open) return null
@@ -432,8 +668,18 @@ export function AIAssistant({
                 </Badge>
               </div>
               <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-muted-foreground truncate">
-                <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span
+                  className={cn(
+                    'inline-block h-1.5 w-1.5 rounded-full',
+                    streaming ? 'animate-pulse bg-blue-400' : 'bg-emerald-400',
+                  )}
+                />
                 <span className="truncate">{contextLabel}</span>
+                {streaming && (
+                  <span className="shrink-0 text-[10px] text-blue-400">
+                    · {lang === 'zh' ? '任务运行中' : 'Running'}
+                  </span>
+                )}
                 {aiCfg?.configured && (
                   <span className="font-mono text-[10px] text-muted-foreground/70">· {aiCfg.model}</span>
                 )}
@@ -442,6 +688,27 @@ export function AIAssistant({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+            <Button
+              variant={historyOpen ? 'secondary' : 'ghost'}
+              size="icon"
+              className="h-8 w-8 sm:h-7 sm:w-7"
+              title={lang === 'zh' ? '历史会话' : 'Conversation history'}
+              onClick={() => {
+                setHistoryOpen((v) => !v)
+                if (!historyOpen) void refreshSessions()
+              }}
+            >
+              <History className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 sm:h-7 sm:w-7"
+              title={lang === 'zh' ? '新建对话' : 'New chat'}
+              onClick={newChat}
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
             <Button
               variant="ghost"
               size="icon"
@@ -474,22 +741,66 @@ export function AIAssistant({
             >
               {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             </Button>
-            {messages.length > 0 && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-muted-foreground hover:text-destructive sm:h-7 sm:w-7"
-                title={lang === 'zh' ? '清空对话' : 'Clear chat'}
-                onClick={clearChat}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            )}
             <Button variant="ghost" size="icon" className="h-8 w-8 sm:h-7 sm:w-7" onClick={onClose}>
               <X className="h-4 w-4" />
             </Button>
           </div>
         </div>
+
+        {/* Conversation History Panel */}
+        {historyOpen && (
+          <div className="max-h-[42dvh] space-y-1 overflow-y-auto border-b border-border/80 bg-card/60 p-2">
+            <div className="flex items-center justify-between px-1.5 pb-1">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                {lang === 'zh' ? '历史会话' : 'Conversations'}
+              </span>
+              <button
+                type="button"
+                onClick={newChat}
+                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-blue-400 hover:bg-accent cursor-pointer"
+              >
+                <Plus className="h-3 w-3" /> {lang === 'zh' ? '新对话' : 'New'}
+              </button>
+            </div>
+            {sessions.length === 0 ? (
+              <div className="px-2 py-3 text-center text-[11px] text-muted-foreground">
+                {lang === 'zh' ? '暂无历史会话' : 'No conversations yet'}
+              </div>
+            ) : (
+              sessions.map((s) => (
+                <div
+                  key={s.id}
+                  onClick={() => selectSession(s.id)}
+                  className={cn(
+                    'group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors',
+                    s.id === sessionId ? 'bg-accent text-foreground' : 'text-foreground/85 hover:bg-accent/60',
+                  )}
+                >
+                  {s.running ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-400" />
+                  ) : (
+                    <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11px] font-medium">{s.title || (lang === 'zh' ? '新对话' : 'New chat')}</div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+                      {formatRelativeTime(s.updated_at, lang)}
+                      {s.running ? (lang === 'zh' ? ' · 任务运行中' : ' · Running') : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    title={lang === 'zh' ? '删除会话' : 'Delete conversation'}
+                    onClick={(e) => deleteSession(s.id, e)}
+                    className="shrink-0 rounded p-1 text-muted-foreground opacity-100 transition-colors hover:bg-destructive/15 hover:text-rose-400 sm:opacity-0 sm:group-hover:opacity-100"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
 
         {/* Inline Model Config View */}
         {(configMode || (aiCfg && !aiCfg.configured)) && (
@@ -678,18 +989,18 @@ export function AIAssistant({
                     {/* Assistant Markdown Response */}
                     {m.content ? (
                       <div className="rounded-xl border border-border/70 bg-card/60 px-3.5 py-3 text-xs leading-relaxed text-foreground">
-                        <SimpleMarkdown content={m.content} />
+                        <Markdown content={m.content} />
                       </div>
-                    ) : (
-                      !m.error &&
-                      streaming &&
-                      m.id === messages[messages.length - 1]?.id && (
-                        <div className="flex items-center gap-2 text-xs text-muted-foreground px-1">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
-                          <span>{lang === 'zh' ? '正在思考并调用工具...' : 'Thinking...'}</span>
-                        </div>
-                      )
-                    )}
+                    ) : !m.error && (streaming || m.status === 'running') && m.id === messages[messages.length - 1]?.id ? (
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground px-1">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                        <span>{lang === 'zh' ? 'AI 正在思考并调用工具...' : 'Thinking and calling tools...'}</span>
+                      </div>
+                    ) : m.status === 'stopped' ? (
+                      <div className="px-1 text-[11px] text-muted-foreground">
+                        {lang === 'zh' ? '已停止生成' : 'Generation stopped'}
+                      </div>
+                    ) : null}
 
                     {/* Error banner */}
                     {m.error && (
@@ -740,9 +1051,9 @@ export function AIAssistant({
                 size="icon"
                 className="h-8 w-8 shrink-0 rounded-lg"
                 onClick={() => sendMessage()}
-                disabled={!input.trim() || !aiCfg?.configured}
+                disabled={!input.trim() || !aiCfg?.configured || sending}
               >
-                <Send className="h-3.5 w-3.5" />
+                {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
               </Button>
             )}
           </div>
@@ -842,112 +1153,4 @@ function formatMaybeJSON(raw: string): string {
   } catch {
     return raw
   }
-}
-
-/** Lightweight zero-dependency Markdown renderer (code blocks, inline code, bold, headings, lists) */
-function SimpleMarkdown({ content }: { content: string }) {
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
-  const segments = useMemo(() => {
-    const out: { type: 'text' | 'code'; lang?: string; body: string }[] = []
-    const regex = /```(\w*)\n?([\s\S]*?)```/g
-    let last = 0
-    let m: RegExpExecArray | null
-    while ((m = regex.exec(content)) !== null) {
-      if (m.index > last) out.push({ type: 'text', body: content.slice(last, m.index) })
-      out.push({ type: 'code', lang: m[1] || '', body: m[2].replace(/\n$/, '') })
-      last = regex.lastIndex
-    }
-    if (last < content.length) out.push({ type: 'text', body: content.slice(last) })
-    return out
-  }, [content])
-
-  const copyCode = (idx: number, code: string) => {
-    navigator.clipboard.writeText(code)
-    setCopiedIdx(idx)
-    setTimeout(() => setCopiedIdx(null), 1500)
-  }
-
-  return (
-    <div className="space-y-2 break-words">
-      {segments.map((seg, idx) =>
-        seg.type === 'code' ? (
-          <div key={idx} className="relative rounded-lg border border-border bg-black/70 overflow-hidden my-1.5">
-            <div className="flex items-center justify-between border-b border-border/60 px-2.5 py-1 text-[10px] text-muted-foreground font-mono">
-              <span>{seg.lang || 'code'}</span>
-              <button
-                type="button"
-                onClick={() => copyCode(idx, seg.body)}
-                className="flex items-center gap-1 hover:text-foreground cursor-pointer"
-              >
-                {copiedIdx === idx ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                {copiedIdx === idx ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-            <pre className="p-2.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-zinc-200">{seg.body}</pre>
-          </div>
-        ) : (
-          <div key={idx} className="space-y-1.5">
-            {seg.body.split('\n').map((line, lIdx) => {
-              if (line.trim() === '') return <div key={lIdx} className="h-1" />
-              if (line.startsWith('### ')) {
-                return (
-                  <div key={lIdx} className="font-semibold text-foreground text-xs pt-1">
-                    {renderInline(line.slice(4))}
-                  </div>
-                )
-              }
-              if (line.startsWith('## ')) {
-                return (
-                  <div key={lIdx} className="font-semibold text-foreground text-[13px] pt-1">
-                    {renderInline(line.slice(3))}
-                  </div>
-                )
-              }
-              if (/^[-*]\s+/.test(line)) {
-                return (
-                  <div key={lIdx} className="flex gap-1.5 pl-1">
-                    <span className="text-muted-foreground select-none">•</span>
-                    <span className="flex-1">{renderInline(line.replace(/^[-*]\s+/, ''))}</span>
-                  </div>
-                )
-              }
-              if (/^\d+\.\s+/.test(line)) {
-                const match = line.match(/^(\d+\.)\s+(.*)$/)
-                if (match) {
-                  return (
-                    <div key={lIdx} className="flex gap-1.5 pl-1">
-                      <span className="font-mono text-muted-foreground select-none">{match[1]}</span>
-                      <span className="flex-1">{renderInline(match[2])}</span>
-                    </div>
-                  )
-                }
-              }
-              return <p key={lIdx}>{renderInline(line)}</p>
-            })}
-          </div>
-        ),
-      )}
-    </div>
-  )
-}
-
-function renderInline(text: string): React.ReactNode[] {
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g)
-  return parts.map((part, i) => {
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
-        <code key={i} className="rounded bg-secondary/80 px-1 py-0.5 font-mono text-[11px] text-blue-300">
-          {part.slice(1, -1)}
-        </code>
-      )
-    }
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return (
-        <strong key={i} className="font-semibold text-foreground">
-          {part.slice(2, -2)}
-        </strong>
-      )
-    }
-    return <React.Fragment key={i}>{part}</React.Fragment>
-  })
 }

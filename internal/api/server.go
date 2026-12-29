@@ -159,6 +159,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/nodes/{id}", s.handleGetNode)
 			r.Delete("/nodes/{id}", s.handleDeleteNode)
 			r.Post("/nodes/{id}/prune", s.handlePruneNode)
+			r.Post("/nodes/{id}/update-agent", s.handleUpdateNodeAgent)
 
 			// Projects & Members
 			r.Get("/projects", s.handleListProjects)
@@ -214,6 +215,13 @@ func (s *Server) Router() http.Handler {
 			r.Patch("/ai/config", s.handleUpdateAIConfig)
 			r.Post("/ai/test", s.handleTestAIConfig)
 			r.Post("/ai/chat", s.handleAIChat)
+			r.Get("/ai/sessions", s.handleListAISessions)
+			r.Post("/ai/sessions", s.handleCreateAISession)
+			r.Get("/ai/sessions/{id}", s.handleGetAISession)
+			r.Delete("/ai/sessions/{id}", s.handleDeleteAISession)
+			r.Post("/ai/sessions/{id}/messages", s.handleSendAISessionMessage)
+			r.Post("/ai/sessions/{id}/stop", s.handleStopAISession)
+			r.Get("/ai/sessions/{id}/stream", s.handleStreamAISession)
 		})
 	})
 
