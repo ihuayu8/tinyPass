@@ -1,0 +1,168 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/caddyserver/certmagic"
+	"github.com/mholt/acmez/v3/acme"
+)
+
+// CloudflareDNS01Solver implements acmez.Solver using the Cloudflare v4 REST API
+// with zero external DNS provider SDK dependencies, enabling wildcard (*.example.com) TLS.
+type CloudflareDNS01Solver struct {
+	apiToken   string
+	httpClient *http.Client
+
+	mu      sync.Mutex
+	records map[string]cfRecordRef // challenge token -> (zoneID, recordID)
+}
+
+type cfRecordRef struct {
+	zoneID   string
+	recordID string
+}
+
+func NewCloudflareDNS01Solver(apiToken string) *CloudflareDNS01Solver {
+	return &CloudflareDNS01Solver{
+		apiToken:   strings.TrimSpace(apiToken),
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+		records:    make(map[string]cfRecordRef),
+	}
+}
+
+func (s *CloudflareDNS01Solver) Present(ctx context.Context, ch acme.Challenge) error {
+	fqdn := strings.TrimSuffix(ch.DNS01TXTRecordName(), ".")
+	val := ch.DNS01KeyAuthorization()
+
+	zoneID, err := s.findZoneID(ctx, fqdn)
+	if err != nil {
+		return fmt.Errorf("cloudflare find zone for %s: %w", fqdn, err)
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"type":    "TXT",
+		"name":    fqdn,
+		"content": val,
+		"ttl":     120,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records", zoneID),
+		bytes.NewReader(payload),
+	)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.apiToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	var res struct {
+		Success bool `json:"success"`
+		Result  struct {
+			ID string `json:"id"`
+		} `json:"result"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&res); err != nil {
+		return err
+	}
+	if !res.Success {
+		msg := "unknown error"
+		if len(res.Errors) > 0 {
+			msg = res.Errors[0].Message
+		}
+		return fmt.Errorf("cloudflare create TXT record failed: %s", msg)
+	}
+
+	s.mu.Lock()
+	s.records[ch.Token] = cfRecordRef{zoneID: zoneID, recordID: res.Result.ID}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *CloudflareDNS01Solver) CleanUp(ctx context.Context, ch acme.Challenge) error {
+	s.mu.Lock()
+	ref, ok := s.records[ch.Token]
+	delete(s.records, ch.Token)
+	s.mu.Unlock()
+	if !ok || ref.recordID == "" {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
+		fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records/%s", ref.zoneID, ref.recordID), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.apiToken)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
+func (s *CloudflareDNS01Solver) findZoneID(ctx context.Context, fqdn string) (string, error) {
+	parts := strings.Split(strings.TrimSuffix(fqdn, "."), ".")
+	for i := 0; i <= len(parts)-2; i++ {
+		candidate := strings.Join(parts[i:], ".")
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			"https://api.cloudflare.com/client/v4/zones?name="+candidate, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+s.apiToken)
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		var out struct {
+			Success bool `json:"success"`
+			Result  []struct {
+				ID string `json:"id"`
+			} `json:"result"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out)
+		_ = resp.Body.Close()
+		if out.Success && len(out.Result) > 0 {
+			return out.Result[0].ID, nil
+		}
+	}
+	return "", fmt.Errorf("no matching cloudflare zone found")
+}
+
+// ConfigureACME dynamically updates the ACME contact email and optional DNS-01 solver (e.g. Cloudflare for *.wildcard certs).
+func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) {
+	if email != "" {
+		e.acmeEmail = email
+		certmagic.DefaultACME.Email = email
+	}
+	if dnsProvider == "cloudflare" && strings.TrimSpace(cfToken) != "" {
+		solver := NewCloudflareDNS01Solver(cfToken)
+		certmagic.DefaultACME.DNS01Solver = solver
+		if e.issuer != nil {
+			e.issuer.DNS01Solver = solver
+		}
+		e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "cloudflare")
+	} else {
+		certmagic.DefaultACME.DNS01Solver = nil
+		if e.issuer != nil {
+			e.issuer.DNS01Solver = nil
+		}
+	}
+}

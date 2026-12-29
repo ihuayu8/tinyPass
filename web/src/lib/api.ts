@@ -1,0 +1,653 @@
+export interface User {
+  id: string
+  email: string
+  name: string
+  global_role: 'owner' | 'admin' | 'member'
+  disabled: boolean
+  totp_enabled: boolean
+  created_at: number
+}
+
+export interface APIToken {
+  id: string
+  user_id: string
+  name: string
+  prefix: string
+  scope: string
+  expires_at: number
+  last_used_at: number
+  created_at: number
+}
+
+export interface AuditLog {
+  id: string
+  user_id: string
+  user_email: string
+  action: string
+  resource_type: string
+  resource_id: string
+  detail_json: string
+  ip: string
+  created_at: number
+}
+
+export interface NodeSystemInfo {
+  os: string
+  platform: string
+  kernel: string
+  arch: string
+  cpu_cores: number
+  mem_total_bytes: number
+  docker_version: string
+  uptime_sec: number
+}
+
+export interface HostMetric {
+  node_id: string
+  ts_sec: number
+  granularity: string
+  cpu_pct: number
+  cpu_user: number
+  cpu_sys: number
+  cpu_iowait: number
+  load1: number
+  load5: number
+  load15: number
+  mem_used_bytes: number
+  mem_total_bytes: number
+  mem_pct: number
+  swap_pct: number
+  disk_used_bytes: number
+  disk_total_bytes: number
+  disk_pct: number
+  net_rx_bps: number
+  net_tx_bps: number
+  disk_read_bps: number
+  disk_write_bps: number
+}
+
+export interface ContainerMetric {
+  node_id: string
+  service_id: string
+  container_id: string
+  container_name: string
+  image?: string
+  ts_sec: number
+  granularity: string
+  cpu_pct: number
+  mem_bytes: number
+  mem_limit_bytes: number
+  mem_pct: number
+  net_rx_bps: number
+  net_tx_bps: number
+  block_read_bps: number
+  block_write_bps: number
+  pids: number
+  status: string
+  health?: string
+  restart_count: number
+}
+
+export interface AppMetric {
+  service_id: string
+  domain_id: string
+  node_id: string
+  host: string
+  ts_sec: number
+  granularity: string
+  req_count: number
+  rps: number
+  status_2xx: number
+  status_3xx: number
+  status_4xx: number
+  status_5xx: number
+  latency_avg_ms: number
+  latency_p50_ms: number
+  latency_p95_ms: number
+  latency_p99_ms: number
+  bytes_in: number
+  bytes_out: number
+  active_conns: number
+}
+
+export interface RequestSample {
+  service_id: string
+  domain_id: string
+  host: string
+  method: string
+  path: string
+  status: number
+  latency_ms: number
+  bytes_out: number
+  ts_sec: number
+}
+
+export interface UptimeCheck {
+  service_id: string
+  domain_id: string
+  host?: string
+  ts_sec: number
+  ok: boolean
+  status_code: number
+  latency_ms: number
+  error_msg: string
+}
+
+export interface LiveSnapshot {
+  ts_sec: number
+  hosts: Record<string, HostMetric>
+  containers: ContainerMetric[]
+  apps: AppMetric[]
+  samples: RequestSample[]
+}
+
+export interface NodeItem {
+  id: string
+  name: string
+  mode: 'local' | 'remote'
+  host_ip: string
+  labels: string[]
+  status: 'online' | 'offline' | 'degraded'
+  agent_version: string
+  system_info: NodeSystemInfo
+  docker_available: boolean
+  last_seen_at: number
+  created_at: number
+  live_metrics?: HostMetric
+  container_count: number
+  running_containers: number
+}
+
+export interface Project {
+  id: string
+  name: string
+  slug: string
+  description: string
+  created_by: string
+  service_count: number
+  running_count: number
+  created_at: number
+  updated_at: number
+}
+
+export interface ProjectMember {
+  id: string
+  project_id: string
+  user_id: string
+  user_email: string
+  user_name: string
+  role: 'developer' | 'viewer'
+  created_at: number
+}
+
+export interface Domain {
+  id: string
+  service_id: string
+  node_id: string
+  target_service: string
+  target_port: number
+  host: string
+  path_prefix: string
+  https_enabled: boolean
+  force_https: boolean
+  tls_status: string
+  tls_expires_at: number
+  custom_headers: Record<string, string>
+  created_at: number
+}
+
+export interface VolumeMount {
+  type: 'volume' | 'bind'
+  source: string
+  target: string
+  read_only: boolean
+}
+
+export interface PortMapping {
+  host_port: number
+  container_port: number
+  protocol: string
+  publish_mode?: 'ingress' | 'host'
+}
+
+export interface FileMount {
+  mount_path: string
+  content: string
+}
+
+export interface SwarmTask {
+  id: string
+  slot: number
+  node_id: string
+  container_id: string
+  image: string
+  desired_state: string
+  state: string
+  message: string
+  err?: string
+  updated_at: string
+}
+
+export interface Registry {
+  id: string
+  name: string
+  server_url: string
+  username: string
+  password?: string
+  created_by: string
+  created_at: number
+}
+
+export interface Service {
+  id: string
+  environment_id: string
+  project_id: string
+  node_id: string
+  node_name?: string
+  registry_id: string
+  name: string
+  type: 'app' | 'compose' | 'database'
+  source_type: 'image' | 'git' | 'raw_compose'
+  image: string
+  git_url: string
+  git_branch: string
+  git_token?: string
+  dockerfile_path: string
+  build_context: string
+  compose_yaml: string
+  env_vars: string
+  volumes: VolumeMount[]
+  file_mounts: FileMount[]
+  ports: PortMapping[]
+  command: string
+  workdir: string
+  replicas: number
+  update_order: 'start-first' | 'stop-first'
+  cpu_limit: number
+  cpu_reservation: number
+  mem_limit_mb: number
+  mem_reservation_mb: number
+  restart_policy: string
+  healthcheck_path: string
+  healthcheck_port: number
+  healthcheck_interval: number
+  custom_labels: Record<string, string>
+  webhook_token: string
+  auto_deploy: boolean
+  zero_downtime: boolean
+  db_engine?: string
+  db_name?: string
+  db_user?: string
+  db_password?: string
+  status: 'idle' | 'deploying' | 'running' | 'stopped' | 'error'
+  container_id: string
+  current_deployment_id: string
+  domains?: Domain[]
+  created_at: number
+  updated_at: number
+}
+
+export interface Deployment {
+  id: string
+  service_id: string
+  service_name?: string
+  node_id: string
+  status: 'queued' | 'building' | 'running' | 'success' | 'failed' | 'cancelled'
+  trigger_type: string
+  triggered_by: string
+  image_tag: string
+  commit_sha: string
+  error_msg: string
+  started_at: number
+  finished_at: number
+}
+
+export interface AlertRule {
+  id: string
+  name: string
+  scope: 'node' | 'container' | 'app'
+  target_id: string
+  metric_type: string
+  operator: 'gt' | 'lt' | 'eq'
+  threshold: number
+  duration_sec: number
+  cooldown_sec: number
+  channel_type: 'webhook' | 'feishu' | 'dingtalk' | 'discord' | 'telegram'
+  webhook_url: string
+  enabled: boolean
+  last_fired_at: number
+  created_at: number
+}
+
+export interface AlertEvent {
+  id: string
+  rule_id: string
+  rule_name: string
+  scope: string
+  target_id: string
+  severity: string
+  state: string
+  message: string
+  value: number
+  created_at: number
+  resolved_at: number
+}
+
+export interface BackupStorage {
+  id: string
+  name: string
+  type: string
+  endpoint: string
+  region: string
+  bucket: string
+  prefix: string
+  access_key: string
+  secret_key?: string
+  created_at: number
+}
+
+export interface BackupPolicy {
+  id: string
+  service_id: string
+  service_name?: string
+  storage_id: string
+  storage_name?: string
+  interval_hours: number
+  retention_count: number
+  enabled: boolean
+  last_run_at: number
+  created_at: number
+}
+
+export interface BackupRecord {
+  id: string
+  policy_id: string
+  service_id: string
+  storage_id: string
+  filename: string
+  local_path: string
+  remote_key: string
+  size_bytes: number
+  status: string
+  error_msg: string
+  created_at: number
+  finished_at: number
+}
+
+export interface AppTemplate {
+  id: string
+  name: string
+  category: string
+  tag: string
+  description: string
+  description_zh: string
+  service_type: 'app' | 'compose'
+  image?: string
+  compose_yaml?: string
+  default_port: number
+  target_service?: string
+  volumes?: string[]
+  env_fields?: { key: string; label: string; label_zh: string; default: string; secret?: boolean }[]
+}
+
+export interface SystemSettings {
+  version: string
+  db_dialect: string
+  data_dir: string
+  proxy_enabled: boolean
+  http_addr: string
+  https_addr: string
+  go_version: string
+  goroutines: number
+  heap_alloc_mb: number
+  sys_mem_mb: number
+  acme_email: string
+  dns01_provider: string
+  cf_token_set: boolean
+  template_feed: string
+  metrics_retention_days: number
+}
+
+export interface OverviewResponse {
+  nodes_total: number
+  nodes_online: number
+  projects_total: number
+  services_total: number
+  services_running: number
+  containers_total: number
+  containers_running: number
+  fleet_cpu_pct: number
+  fleet_mem_pct: number
+  fleet_disk_pct: number
+  global_rps: number
+  global_err_rate: number
+  global_p95_ms: number
+  recent_deployments: Deployment[]
+  recent_alerts: AlertEvent[]
+  live: LiveSnapshot
+}
+
+class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  })
+  if (!res.ok) {
+    let msg = res.statusText
+    try {
+      const data = await res.json()
+      if (data?.error) msg = data.error
+    } catch {
+      // ignore parse failure
+    }
+    throw new ApiError(res.status, msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  // Auth
+  setupStatus: () => request<{ needs_setup: boolean; db_dialect: string; version: string }>('/api/v1/auth/setup-status'),
+  setup: (body: { email: string; name: string; password: string }) =>
+    request<{ user: User; token: string }>('/api/v1/auth/setup', { method: 'POST', body: JSON.stringify(body) }),
+  login: (body: { email: string; password: string; totp_code?: string }) =>
+    request<{ user?: User; token?: string; requires_2fa?: boolean }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  logout: () => request<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
+  me: () => request<{ user: User; db_dialect: string; version: string }>('/api/v1/auth/me'),
+  setup2FA: () => request<{ secret: string; uri: string }>('/api/v1/auth/2fa/setup', { method: 'POST' }),
+  enable2FA: (code: string) => request<{ totp_enabled: boolean }>('/api/v1/auth/2fa/enable', { method: 'POST', body: JSON.stringify({ code }) }),
+  disable2FA: (code: string) => request<{ totp_enabled: boolean }>('/api/v1/auth/2fa/disable', { method: 'POST', body: JSON.stringify({ code }) }),
+
+  // System Settings & Templates
+  getSystemSettings: () => request<SystemSettings>('/api/v1/system/settings'),
+  updateSystemSettings: (body: {
+    acme_email?: string
+    dns01_provider?: string
+    cf_api_token?: string
+    metrics_retention_days?: number
+  }) =>
+    request<{ status: string }>('/api/v1/system/settings', { method: 'PATCH', body: JSON.stringify(body) }),
+  listTemplates: (feedUrl?: string) =>
+    request<AppTemplate[]>(feedUrl ? `/api/v1/templates?feed_url=${encodeURIComponent(feedUrl)}` : '/api/v1/templates'),
+  deployTemplate: (body: Record<string, any>) =>
+    request<{ service: Service; deployment: Deployment }>('/api/v1/templates/deploy', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Managed Databases & Backups
+  createDatabase: (projectId: string, body: Record<string, any>) =>
+    request<{ service: Service; deployment?: Deployment }>(`/api/v1/projects/${projectId}/databases`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listBackupStorages: () => request<BackupStorage[]>('/api/v1/backups/storages'),
+  createBackupStorage: (body: Partial<BackupStorage>) =>
+    request<BackupStorage>('/api/v1/backups/storages', { method: 'POST', body: JSON.stringify(body) }),
+  deleteBackupStorage: (id: string) => request<{ status: string }>(`/api/v1/backups/storages/${id}`, { method: 'DELETE' }),
+  listBackupPolicies: (serviceId?: string) =>
+    request<BackupPolicy[]>(serviceId ? `/api/v1/backups/policies?service_id=${serviceId}` : '/api/v1/backups/policies'),
+  createBackupPolicy: (body: Partial<BackupPolicy>) =>
+    request<BackupPolicy>('/api/v1/backups/policies', { method: 'POST', body: JSON.stringify(body) }),
+  toggleBackupPolicy: (id: string, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/api/v1/backups/policies/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  deleteBackupPolicy: (id: string) => request<{ status: string }>(`/api/v1/backups/policies/${id}`, { method: 'DELETE' }),
+  listBackupRecords: (serviceId?: string) =>
+    request<BackupRecord[]>(serviceId ? `/api/v1/backups/records?service_id=${serviceId}` : '/api/v1/backups/records'),
+  runBackupNow: (serviceId: string, storageId = '') =>
+    request<BackupRecord>(`/api/v1/services/${serviceId}/backups/run`, {
+      method: 'POST',
+      body: JSON.stringify({ storage_id: storageId }),
+    }),
+  restoreBackup: (recordId: string) =>
+    request<{ status: string }>(`/api/v1/backups/records/${recordId}/restore`, { method: 'POST' }),
+
+  // Overview
+  overview: () => request<OverviewResponse>('/api/v1/overview'),
+
+  // Nodes
+  listNodes: () => request<NodeItem[]>('/api/v1/nodes'),
+  getNode: (id: string) => request<NodeItem>(`/api/v1/nodes/${id}`),
+  createNode: (body: { name: string; host_ip: string; labels: string[] }) =>
+    request<{ node: NodeItem; agent_token: string; install_command: string }>('/api/v1/nodes', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  sshBootstrapNode: (body: {
+    name: string
+    host: string
+    port: number
+    username: string
+    password?: string
+    private_key?: string
+    image?: string
+    labels: string[]
+  }) =>
+    request<{ node: NodeItem; output: string }>('/api/v1/nodes/ssh-bootstrap', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteNode: (id: string) => request<{ status: string }>(`/api/v1/nodes/${id}`, { method: 'DELETE' }),
+  pruneNode: (id: string) =>
+    request<{ containers_deleted: number; images_deleted: number; space_reclaimed: number }>(`/api/v1/nodes/${id}/prune`, {
+      method: 'POST',
+    }),
+
+  // Registries
+  listRegistries: () => request<Registry[]>('/api/v1/registries'),
+  createRegistry: (body: { name: string; server_url: string; username: string; password: string }) =>
+    request<Registry>('/api/v1/registries', { method: 'POST', body: JSON.stringify(body) }),
+  deleteRegistry: (id: string) => request<{ status: string }>(`/api/v1/registries/${id}`, { method: 'DELETE' }),
+
+  // Projects
+  listProjects: () => request<Project[]>('/api/v1/projects'),
+  createProject: (body: { name: string; description: string }) =>
+    request<{ project: Project }>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
+  getProject: (id: string) =>
+    request<{ project: Project; services: Service[]; members: ProjectMember[] }>(`/api/v1/projects/${id}`),
+  deleteProject: (id: string) => request<{ status: string }>(`/api/v1/projects/${id}`, { method: 'DELETE' }),
+  upsertProjectMember: (projectId: string, body: { user_id: string; role: string }) =>
+    request<{ status: string }>(`/api/v1/projects/${projectId}/members`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  removeProjectMember: (projectId: string, userId: string) =>
+    request<{ status: string }>(`/api/v1/projects/${projectId}/members/${userId}`, { method: 'DELETE' }),
+
+  // Services
+  listServices: (params?: { project_id?: string; node_id?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.project_id) qs.set('project_id', params.project_id)
+    if (params?.node_id) qs.set('node_id', params.node_id)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<Service[]>(`/api/v1/services${suffix}`)
+  },
+  createService: (projectId: string, body: Partial<Service>) =>
+    request<Service>(`/api/v1/projects/${projectId}/services`, { method: 'POST', body: JSON.stringify(body) }),
+  getService: (id: string) => request<Service>(`/api/v1/services/${id}`),
+  updateService: (id: string, body: Partial<Service>) =>
+    request<Service>(`/api/v1/services/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteService: (id: string) => request<{ status: string }>(`/api/v1/services/${id}`, { method: 'DELETE' }),
+  deployService: (id: string) => request<Deployment>(`/api/v1/services/${id}/deploy`, { method: 'POST' }),
+  rollbackService: (id: string, deploymentId?: string) =>
+    request<Deployment>(`/api/v1/services/${id}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ deployment_id: deploymentId ?? '' }),
+    }),
+  listServiceTasks: (id: string) =>
+    request<{ swarm_service_name: string; replicas: number; tasks: SwarmTask[] }>(`/api/v1/services/${id}/tasks`),
+  scaleService: (id: string, replicas: number) =>
+    request<{ replicas: number; status: string }>(`/api/v1/services/${id}/scale`, {
+      method: 'POST',
+      body: JSON.stringify({ replicas }),
+    }),
+  regenerateWebhook: (id: string) =>
+    request<{ webhook_token: string }>(`/api/v1/services/${id}/webhook/regenerate`, { method: 'POST' }),
+  serviceAction: (id: string, action: 'start' | 'stop' | 'restart') =>
+    request<{ status: string }>(`/api/v1/services/${id}/actions/${action}`, { method: 'POST' }),
+  listServiceDeployments: (id: string) => request<Deployment[]>(`/api/v1/services/${id}/deployments`),
+  createDomain: (serviceId: string, body: Partial<Domain>) =>
+    request<Domain>(`/api/v1/services/${serviceId}/domains`, { method: 'POST', body: JSON.stringify(body) }),
+  deleteDomain: (id: string) => request<{ status: string }>(`/api/v1/domains/${id}`, { method: 'DELETE' }),
+
+  // Monitoring
+  monitoringLive: () => request<LiveSnapshot>('/api/v1/monitoring/live'),
+  hostMetrics: (nodeId: string, range = '1h') =>
+    request<{ node_id: string; points: HostMetric[] }>(`/api/v1/monitoring/hosts/${nodeId}?range=${range}`),
+  containerMetrics: (params?: { node_id?: string; service_id?: string; container_id?: string; range?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.node_id) qs.set('node_id', params.node_id)
+    if (params?.service_id) qs.set('service_id', params.service_id)
+    if (params?.container_id) qs.set('container_id', params.container_id)
+    if (params?.range) qs.set('range', params.range)
+    return request<{ containers: ContainerMetric[]; series: ContainerMetric[] }>(`/api/v1/monitoring/containers?${qs.toString()}`)
+  },
+  appMetrics: (params?: { service_id?: string; range?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.service_id) qs.set('service_id', params.service_id)
+    if (params?.range) qs.set('range', params.range)
+    return request<{
+      series: AppMetric[]
+      uptime: UptimeCheck[]
+      samples: RequestSample[]
+      domains: Domain[]
+    }>(`/api/v1/monitoring/apps?${qs.toString()}`)
+  },
+
+  // Alerts
+  listAlertRules: () => request<AlertRule[]>('/api/v1/alerts/rules'),
+  createAlertRule: (body: Partial<AlertRule>) =>
+    request<AlertRule>('/api/v1/alerts/rules', { method: 'POST', body: JSON.stringify(body) }),
+  toggleAlertRule: (id: string, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/api/v1/alerts/rules/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  deleteAlertRule: (id: string) => request<{ status: string }>(`/api/v1/alerts/rules/${id}`, { method: 'DELETE' }),
+  listAlertEvents: () => request<AlertEvent[]>('/api/v1/alerts/events'),
+
+  // Users, Tokens & Audit
+  listUsers: () => request<User[]>('/api/v1/users'),
+  createUser: (body: { email: string; name: string; password: string; global_role: string }) =>
+    request<User>('/api/v1/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateUser: (id: string, body: { global_role: string; disabled: boolean }) =>
+    request<{ status: string }>(`/api/v1/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteUser: (id: string) => request<{ status: string }>(`/api/v1/users/${id}`, { method: 'DELETE' }),
+  listTokens: () => request<APIToken[]>('/api/v1/tokens'),
+  createToken: (body: { name: string; expires_in_days?: number }) =>
+    request<{ token: APIToken; plaintext: string }>('/api/v1/tokens', { method: 'POST', body: JSON.stringify(body) }),
+  deleteToken: (id: string) => request<{ status: string }>(`/api/v1/tokens/${id}`, { method: 'DELETE' }),
+  listAuditLogs: () => request<AuditLog[]>('/api/v1/audit'),
+}

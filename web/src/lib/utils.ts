@@ -1,0 +1,69 @@
+import { clsx, type ClassValue } from 'clsx'
+import { twMerge } from 'tailwind-merge'
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs))
+}
+
+export function formatBytes(bytes: number | undefined | null, decimals = 1): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const k = 1024
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
+  return `${(bytes / Math.pow(k, i)).toFixed(decimals)} ${sizes[i]}`
+}
+
+export function formatRate(bps: number | undefined | null): string {
+  if (!bps || bps <= 0) return '0 B/s'
+  return `${formatBytes(bps, 1)}/s`
+}
+
+export function formatUptime(sec: number | undefined | null, lang: 'zh' | 'en' = 'zh'): string {
+  if (!sec || sec <= 0) return '—'
+  const d = Math.floor(sec / 86400)
+  const h = Math.floor((sec % 86400) / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  if (lang === 'zh') {
+    if (d > 0) return `${d}天 ${h}时`
+    if (h > 0) return `${h}时 ${m}分`
+    return `${m}分钟`
+  }
+  if (d > 0) return `${d}d ${h}h`
+  if (h > 0) return `${h}h ${m}m`
+  return `${m}m`
+}
+
+export function formatTimeShort(tsSec: number): string {
+  if (!tsSec) return '—'
+  const d = new Date(tsSec * 1000)
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+}
+
+export function formatRelativeTime(tsSec: number, lang: 'zh' | 'en' = 'zh'): string {
+  if (!tsSec) return lang === 'zh' ? '从未' : 'never'
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - tsSec)
+  if (lang === 'zh') {
+    if (diff < 5) return '刚刚'
+    if (diff < 60) return `${diff}秒前`
+    if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`
+    if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`
+    return `${Math.floor(diff / 86400)}天前`
+  }
+  if (diff < 5) return 'just now'
+  if (diff < 60) return `${diff}s ago`
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`
+  return `${Math.floor(diff / 86400)}d ago`
+}
+
+export function formatDateTime(tsSec: number, lang: 'zh' | 'en' = 'zh'): string {
+  if (!tsSec) return '—'
+  return new Date(tsSec * 1000).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+}

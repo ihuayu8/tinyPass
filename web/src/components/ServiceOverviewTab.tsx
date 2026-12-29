@@ -1,0 +1,391 @@
+import React, { useEffect, useState } from 'react'
+import { toast } from 'sonner'
+import {
+  Box,
+  Copy,
+  Cpu,
+  ExternalLink,
+  Globe,
+  HardDrive,
+  Layers,
+  Lock,
+  Minus,
+  Network,
+  Plus,
+  RefreshCw,
+  Rocket,
+  Server,
+} from 'lucide-react'
+import { api, type ContainerMetric, type Deployment, type Service, type SwarmTask } from '@/lib/api'
+import { formatBytes, formatRate, formatRelativeTime } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n'
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, MetricBar, StatusDot } from '@/components/ui/primitives'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/overlays'
+
+interface ServiceOverviewTabProps {
+  svc: Service
+  deployments: Deployment[]
+  latestContainer?: ContainerMetric
+  onRefresh: () => void
+  onSwitchTab: (tab: string) => void
+  onDeploy: () => void
+}
+
+export function ServiceOverviewTab({
+  svc,
+  deployments,
+  latestContainer,
+  onRefresh,
+  onSwitchTab,
+  onDeploy,
+}: ServiceOverviewTabProps) {
+  const { lang, statusLabel } = useI18n()
+  const [swarmName, setSwarmName] = useState('')
+  const [tasks, setTasks] = useState<SwarmTask[]>([])
+  const [replicas, setReplicas] = useState(svc.replicas || 1)
+  const [scaling, setScaling] = useState(false)
+  const [loadingTasks, setLoadingTasks] = useState(false)
+
+  const loadTasks = async () => {
+    setLoadingTasks(true)
+    try {
+      const res = await api.listServiceTasks(svc.id)
+      setSwarmName(res.swarm_service_name)
+      setTasks(res.tasks ?? [])
+      setReplicas(res.replicas || svc.replicas || 1)
+    } catch {
+      setTasks([])
+    } finally {
+      setLoadingTasks(false)
+    }
+  }
+
+  useEffect(() => {
+    loadTasks()
+    const timer = setInterval(loadTasks, 8000)
+    return () => clearInterval(timer)
+  }, [svc.id, svc.status, svc.replicas])
+
+  const handleScale = async (next: number) => {
+    if (next < 0 || next > 50 || scaling) return
+    setScaling(true)
+    try {
+      await api.scaleService(svc.id, next)
+      setReplicas(next)
+      toast.success(lang === 'zh' ? `Swarm 副本数已调整为 ${next}` : `Scaled Swarm replicas to ${next}`)
+      await loadTasks()
+      onRefresh()
+    } catch (err: any) {
+      toast.error(err?.message || 'Scale failed')
+    } finally {
+      setScaling(false)
+    }
+  }
+
+  const runningTasks = tasks.filter((t) => t.state === 'running').length
+  const latestDep = deployments[0]
+  const totalMounts = (svc.volumes?.length ?? 0) + (svc.file_mounts?.length ?? 0)
+
+  return (
+    <div className="space-y-4">
+      {/* Top 4-Card Bento Summary */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
+            <CardTitle className="text-xs text-muted-foreground">
+              {svc.type === 'compose' ? 'Compose Stack' : lang === 'zh' ? 'Docker Swarm 副本' : 'Swarm Replicas'}
+            </CardTitle>
+            <Layers className="h-4 w-4 text-sky-400" />
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-baseline gap-1.5 font-mono">
+                <span className="text-2xl font-semibold tabular-nums">{runningTasks}</span>
+                <span className="text-sm text-muted-foreground">/ {svc.type === 'compose' ? tasks.length : replicas}</span>
+              </div>
+              {svc.type !== 'compose' && (
+                <div className="inline-flex items-center rounded-md border border-border bg-secondary/50">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7"
+                    disabled={scaling || replicas <= 0}
+                    onClick={() => handleScale(replicas - 1)}
+                  >
+                    <Minus className="h-3 w-3" />
+                  </Button>
+                  <span className="px-2 font-mono text-xs tabular-nums">{replicas}</span>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7"
+                    disabled={scaling || replicas >= 50}
+                    onClick={() => handleScale(replicas + 1)}
+                  >
+                    <Plus className="h-3 w-3" />
+                  </Button>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
+              <span>{lang === 'zh' ? '更新策略：' : 'Order: '}{svc.update_order || 'start-first'}</span>
+              <Badge variant={svc.status === 'running' ? 'success' : 'secondary'} className="text-[10px]">
+                {statusLabel(svc.status)}
+              </Badge>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="cursor-pointer hover:border-foreground/25" onClick={() => onSwitchTab('monitoring')}>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
+            <CardTitle className="text-xs text-muted-foreground">{lang === 'zh' ? '实时算力占用' : 'Live Compute'}</CardTitle>
+            <Cpu className="h-4 w-4 text-violet-400" />
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs font-mono tabular-nums">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">CPU</span>
+              <span className="text-sky-400">{(latestContainer?.cpu_pct ?? 0).toFixed(1)}%</span>
+            </div>
+            <MetricBar value={latestContainer?.cpu_pct ?? 0} color="sky" />
+            <div className="flex justify-between pt-0.5">
+              <span className="text-muted-foreground">{lang === 'zh' ? '内存' : 'RAM'}</span>
+              <span>
+                {formatBytes(latestContainer?.mem_bytes)}
+                {svc.mem_limit_mb > 0 ? ` / ${svc.mem_limit_mb} MB` : ''}
+              </span>
+            </div>
+            <MetricBar value={latestContainer?.mem_pct ?? 0} color="violet" />
+          </CardContent>
+        </Card>
+
+        <Card className="cursor-pointer hover:border-foreground/25" onClick={() => onSwitchTab('monitoring')}>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
+            <CardTitle className="text-xs text-muted-foreground">{lang === 'zh' ? '网络与磁盘 I/O' : 'Network & Disk I/O'}</CardTitle>
+            <Network className="h-4 w-4 text-emerald-400" />
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs font-mono tabular-nums">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">{lang === 'zh' ? '网络 Rx / Tx' : 'Net Rx / Tx'}</span>
+              <span>↓ {formatRate(latestContainer?.net_rx_bps)}</span>
+            </div>
+            <div className="flex justify-between text-muted-foreground">
+              <span>{lang === 'zh' ? '出站发送' : 'Outbound'}</span>
+              <span className="text-foreground">↑ {formatRate(latestContainer?.net_tx_bps)}</span>
+            </div>
+            <div className="flex justify-between pt-1 border-t border-border/60">
+              <span className="text-muted-foreground">{lang === 'zh' ? '磁盘读 / 写' : 'Disk R / W'}</span>
+              <span>{formatRate((latestContainer?.block_read_bps ?? 0) + (latestContainer?.block_write_bps ?? 0))}</span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
+            <CardTitle className="text-xs text-muted-foreground">{lang === 'zh' ? '最近部署版本' : 'Latest Deployment'}</CardTitle>
+            <Rocket className="h-4 w-4 text-amber-400" />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {latestDep ? (
+              <>
+                <div className="flex items-center justify-between">
+                  <Badge variant={latestDep.status === 'success' ? 'success' : latestDep.status === 'failed' ? 'destructive' : 'warning'}>
+                    <StatusDot status={latestDep.status} /> {statusLabel(latestDep.status)}
+                  </Badge>
+                  <span className="text-[11px] font-mono text-muted-foreground">
+                    {formatRelativeTime(latestDep.started_at, lang)}
+                  </span>
+                </div>
+                <div className="truncate font-mono text-[11px] text-muted-foreground" title={latestDep.image_tag}>
+                  {latestDep.commit_sha || latestDep.image_tag || latestDep.trigger_type}
+                </div>
+                <Button size="sm" variant="outline" className="h-7 w-full text-[11px]" onClick={() => onSwitchTab('deployments')}>
+                  {lang === 'zh' ? '查看构建日志' : 'View Build Logs'}
+                </Button>
+              </>
+            ) : (
+              <div className="space-y-2">
+                <div className="text-xs text-muted-foreground">{lang === 'zh' ? '尚未部署过该服务' : 'Not deployed yet'}</div>
+                <Button size="sm" className="h-7 w-full text-[11px]" onClick={onDeploy}>
+                  <Rocket className="h-3 w-3" /> {lang === 'zh' ? '立即首次部署' : 'Deploy Now'}
+                </Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Swarm Replicas / Tasks Table */}
+      <Card>
+        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <Box className="h-4 w-4 text-sky-400" />
+              {lang === 'zh' ? 'Docker Swarm 副本任务状态 (Tasks)' : 'Docker Swarm Replica Tasks'}
+            </CardTitle>
+            <CardDescription className="font-mono mt-1 flex items-center gap-2">
+              <span>Service: {swarmName || '—'}</span>
+              {swarmName && (
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(swarmName)
+                    toast.success(lang === 'zh' ? 'Swarm 服务名已复制' : 'Swarm service name copied')
+                  }}
+                  className="inline-flex items-center text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
+              )}
+              <span>·</span>
+              <span>{lang === 'zh' ? '内网 DNS 别名：' : 'Internal DNS: '}{svc.name.toLowerCase()}</span>
+            </CardDescription>
+          </div>
+          <Button size="sm" variant="outline" onClick={loadTasks} disabled={loadingTasks}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingTasks ? 'animate-spin' : ''}`} />
+            {lang === 'zh' ? '刷新状态' : 'Refresh'}
+          </Button>
+        </CardHeader>
+        <CardContent>
+          {tasks.length === 0 ? (
+            <div className="py-10 text-center text-xs font-mono text-muted-foreground">
+              {lang === 'zh' ? '暂无 Swarm 任务实例，点击右上角「部署」创建 Docker Swarm 服务。' : 'No Swarm tasks scheduled yet. Click Deploy to start.'}
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{lang === 'zh' ? '槽位' : 'Slot'}</TableHead>
+                  <TableHead>Task / Container ID</TableHead>
+                  <TableHead>{lang === 'zh' ? '镜像' : 'Image'}</TableHead>
+                  <TableHead>{lang === 'zh' ? '当前状态' : 'State'}</TableHead>
+                  <TableHead>{lang === 'zh' ? '期望状态' : 'Desired'}</TableHead>
+                  <TableHead>{lang === 'zh' ? '调度信息 / 错误' : 'Message'}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {tasks.slice(0, 12).map((t) => (
+                  <TableRow key={t.id} className="font-mono">
+                    <TableCell>#{t.slot || 1}</TableCell>
+                    <TableCell>
+                      <div className="text-foreground">{t.id.slice(0, 12)}</div>
+                      {t.container_id && (
+                        <div className="text-[10px] text-muted-foreground">ctn:{t.container_id.slice(0, 12)}</div>
+                      )}
+                    </TableCell>
+                    <TableCell className="max-w-[200px] truncate text-muted-foreground">{t.image}</TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          t.state === 'running'
+                            ? 'success'
+                            : t.state === 'failed' || t.state === 'rejected'
+                              ? 'destructive'
+                              : 'secondary'
+                        }
+                      >
+                        <StatusDot status={t.state} pulse={t.state === 'running'} /> {t.state}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground">{t.desired_state}</TableCell>
+                    <TableCell className="max-w-[240px] truncate">
+                      {t.err ? <span className="text-rose-400">{t.err}</span> : <span className="text-muted-foreground">{t.message || '—'}</span>}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Bottom: Networking & Configuration Spec Overview */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <Globe className="h-4 w-4 text-sky-400" />
+                {lang === 'zh' ? '访问入口（域名与端口）' : 'Access Endpoints (Domains & Ports)'}
+              </CardTitle>
+              <CardDescription>{lang === 'zh' ? '已绑定的反代域名与 Swarm 端口映射' : 'Bound reverse-proxy domains and published ports'}</CardDescription>
+            </div>
+            <Button size="sm" variant="ghost" onClick={() => onSwitchTab('network')}>
+              {lang === 'zh' ? '管理' : 'Manage'}
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs font-mono">
+            {svc.domains && svc.domains.length > 0 ? (
+              <div className="space-y-1.5">
+                {svc.domains.map((d) => (
+                  <a
+                    key={d.id}
+                    href={`${d.https_enabled ? 'https' : 'http'}://${d.host}${d.path_prefix}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center justify-between rounded-md border border-border/60 bg-secondary/40 px-3 py-2 hover:border-sky-400/50 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 text-sky-400">
+                      {d.https_enabled ? <Lock className="h-3 w-3 text-emerald-400" /> : <Globe className="h-3 w-3" />}
+                      {d.host}{d.path_prefix !== '/' ? d.path_prefix : ''}
+                    </span>
+                    <span className="flex items-center gap-1.5 text-muted-foreground">
+                      :{d.target_port} <ExternalLink className="h-3 w-3" />
+                    </span>
+                  </a>
+                ))}
+              </div>
+            ) : (
+              <div className="text-muted-foreground">{lang === 'zh' ? '未配置域名路由' : 'No domains configured'}</div>
+            )}
+
+            {svc.ports && svc.ports.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-2 border-t border-border/60">
+                {svc.ports.map((p, i) => (
+                  <Badge key={i} variant="secondary" className="font-mono text-[11px]">
+                    {p.host_port || 'auto'} → {p.container_port}/{p.protocol || 'tcp'} ({p.publish_mode || 'ingress'})
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <HardDrive className="h-4 w-4 text-amber-400" />
+                {lang === 'zh' ? '规格与持久化挂载摘要' : 'Spec & Storage Summary'}
+              </CardTitle>
+              <CardDescription>{lang === 'zh' ? '节点调度、镜像来源、资源配额与数据卷' : 'Placement, source, limits, and volumes'}</CardDescription>
+            </div>
+            <Button size="sm" variant="ghost" onClick={() => onSwitchTab('config')}>
+              {lang === 'zh' ? '编辑配置' : 'Edit Config'}
+            </Button>
+          </CardHeader>
+          <CardContent className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="rounded-md bg-secondary/40 p-2.5">
+              <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '部署节点' : 'Node'}</div>
+              <div className="mt-1 flex items-center gap-1.5 truncate"><Server className="h-3 w-3" /> {svc.node_name || svc.node_id}</div>
+            </div>
+            <div className="rounded-md bg-secondary/40 p-2.5">
+              <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '源码 / 镜像' : 'Source'}</div>
+              <div className="mt-1 truncate" title={svc.image || svc.git_url}>{svc.image || svc.git_url || 'Compose YAML'}</div>
+            </div>
+            <div className="rounded-md bg-secondary/40 p-2.5">
+              <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '资源上限' : 'Limits'}</div>
+              <div className="mt-1">
+                CPU: {svc.cpu_limit > 0 ? `${svc.cpu_limit}c` : '∞'} · RAM: {svc.mem_limit_mb > 0 ? `${svc.mem_limit_mb}MB` : '∞'}
+              </div>
+            </div>
+            <div className="rounded-md bg-secondary/40 p-2.5">
+              <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '挂载卷 / 配置文件' : 'Mounts'}</div>
+              <div className="mt-1">
+                {totalMounts} {lang === 'zh' ? '项持久化挂载' : 'mounts'} ({svc.volumes?.length ?? 0} vol / {svc.file_mounts?.length ?? 0} file)
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  )
+}

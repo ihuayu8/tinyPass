@@ -1,0 +1,578 @@
+package docker
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const apiVersion = "v1.45"
+
+// Client talks directly to the Docker Engine API over Unix socket with zero heavy SDK bloat.
+type Client struct {
+	socketPath string
+	httpClient *http.Client
+}
+
+// NewClient initializes a lightweight Docker Engine REST client.
+func NewClient(socketPath string) *Client {
+	if socketPath == "" {
+		socketPath = "/var/run/docker.sock"
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		},
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  false,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	return &Client{
+		socketPath: socketPath,
+		httpClient: &http.Client{Transport: transport},
+	}
+}
+
+func (c *Client) streamClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", c.socketPath)
+			},
+		},
+	}
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) error {
+	var bodyReader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://docker/"+apiVersion+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("docker %s %s (%d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	if out != nil && resp.StatusCode != http.StatusNoContent {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+// Ping verifies whether Docker Engine is reachable.
+func (c *Client) Ping(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/_ping", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("docker ping status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+type SystemInfo struct {
+	ServerVersion string `json:"ServerVersion"`
+	Containers    int    `json:"Containers"`
+	Running       int    `json:"ContainersRunning"`
+	Images        int    `json:"Images"`
+	OSType        string `json:"OSType"`
+	Architecture  string `json:"Architecture"`
+}
+
+func (c *Client) Info(ctx context.Context) (*SystemInfo, error) {
+	var info SystemInfo
+	if err := c.doJSON(ctx, http.MethodGet, "/info", nil, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// EnsureNetwork creates the managed bridge network if it does not already exist.
+func (c *Client) EnsureNetwork(ctx context.Context, name string) error {
+	if name == "" {
+		return nil
+	}
+	var existing map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil, &existing); err == nil {
+		return nil
+	}
+	payload := map[string]any{
+		"Name":           name,
+		"CheckDuplicate": true,
+		"Driver":         "bridge",
+		"Labels": map[string]string{
+			"tinypass.managed": "true",
+		},
+	}
+	return c.doJSON(ctx, http.MethodPost, "/networks/create", payload, nil)
+}
+
+type ContainerSummary struct {
+	ID      string            `json:"Id"`
+	Names   []string          `json:"Names"`
+	Image   string            `json:"Image"`
+	State   string            `json:"State"`
+	Status  string            `json:"Status"`
+	Created int64             `json:"Created"`
+	Labels  map[string]string `json:"Labels"`
+}
+
+func (c *Client) ListContainers(ctx context.Context, all bool) ([]ContainerSummary, error) {
+	path := "/containers/json"
+	if all {
+		path += "?all=true"
+	}
+	var list []ContainerSummary
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+type ContainerInspect struct {
+	ID           string `json:"Id"`
+	Name         string `json:"Name"`
+	RestartCount int    `json:"RestartCount"`
+	State        struct {
+		Status    string `json:"Status"`
+		Running   bool   `json:"Running"`
+		OOMKilled bool   `json:"OOMKilled"`
+		ExitCode  int    `json:"ExitCode"`
+		Health    *struct {
+			Status string `json:"Status"`
+		} `json:"Health"`
+	} `json:"State"`
+	Config struct {
+		Image  string            `json:"Image"`
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	NetworkSettings struct {
+		IPAddress string `json:"IPAddress"`
+		Networks  map[string]struct {
+			IPAddress string `json:"IPAddress"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
+}
+
+func (c *Client) InspectContainer(ctx context.Context, idOrName string) (*ContainerInspect, error) {
+	var out ContainerInspect
+	if err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ResolveContainerIP finds the container's IP on the managed network (or any attached network).
+func (c *Client) ResolveContainerIP(ctx context.Context, idOrName, networkName string) (string, error) {
+	info, err := c.InspectContainer(ctx, idOrName)
+	if err != nil {
+		return "", err
+	}
+	if netCfg, ok := info.NetworkSettings.Networks[networkName]; ok && netCfg.IPAddress != "" {
+		return netCfg.IPAddress, nil
+	}
+	for _, netCfg := range info.NetworkSettings.Networks {
+		if netCfg.IPAddress != "" {
+			return netCfg.IPAddress, nil
+		}
+	}
+	if info.NetworkSettings.IPAddress != "" {
+		return info.NetworkSettings.IPAddress, nil
+	}
+	return "", errors.New("container has no IP address")
+}
+
+// RegistryAuth holds optional credentials for pulling from private container registries.
+type RegistryAuth struct {
+	Username      string `json:"username"`
+	Password      string `json:"password"`
+	ServerAddress string `json:"serveraddress"`
+}
+
+// PullImage pulls a public Docker image and streams progress messages to logFn.
+func (c *Client) PullImage(ctx context.Context, imageRef string, logFn func(string)) error {
+	return c.PullImageWithAuth(ctx, imageRef, nil, logFn)
+}
+
+// PullImageWithAuth pulls a Docker image using optional X-Registry-Auth credentials.
+func (c *Client) PullImageWithAuth(ctx context.Context, imageRef string, auth *RegistryAuth, logFn func(string)) error {
+	if imageRef == "" {
+		return errors.New("empty image reference")
+	}
+	reqURL := "http://docker/" + apiVersion + "/images/create?fromImage=" + url.QueryEscape(imageRef)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+	if err != nil {
+		return err
+	}
+	if auth != nil && (auth.Username != "" || auth.Password != "") {
+		rawAuth, _ := json.Marshal(auth)
+		req.Header.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString(rawAuth))
+	}
+	resp, err := c.streamClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("pull image %s failed (%d): %s", imageRef, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for scanner.Scan() {
+		var evt struct {
+			Status   string `json:"status"`
+			ID       string `json:"id"`
+			Progress string `json:"progress"`
+			Error    string `json:"error"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &evt); err == nil {
+			if evt.Error != "" {
+				return errors.New(evt.Error)
+			}
+			if logFn != nil && evt.Status != "" {
+				line := evt.Status
+				if evt.ID != "" {
+					line = evt.ID + ": " + line
+				}
+				if evt.Progress != "" {
+					line += " " + evt.Progress
+				}
+				logFn(line)
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+type RunSpec struct {
+	Name          string
+	Image         string
+	Env           []string
+	Labels        map[string]string
+	Binds         []string
+	PortBindings  map[string][]map[string]string // "80/tcp": [{"HostPort":"8080"}]
+	ExposedPorts  map[string]struct{}
+	Network       string
+	NetworkAlias  string
+	CPULimit      float64 // cores, e.g. 0.5 or 2
+	MemLimitBytes int64
+	RestartPolicy string
+}
+
+// CreateAndStartContainer creates, attaches to network, and starts a container.
+func (c *Client) CreateAndStartContainer(ctx context.Context, spec RunSpec) (string, error) {
+	if spec.Network != "" {
+		_ = c.EnsureNetwork(ctx, spec.Network)
+	}
+	restartName := spec.RestartPolicy
+	if restartName == "" {
+		restartName = "unless-stopped"
+	}
+	hostCfg := map[string]any{
+		"Binds": spec.Binds,
+		"RestartPolicy": map[string]any{
+			"Name": restartName,
+		},
+	}
+	if len(spec.PortBindings) > 0 {
+		hostCfg["PortBindings"] = spec.PortBindings
+	}
+	if spec.CPULimit > 0 {
+		hostCfg["NanoCpus"] = int64(spec.CPULimit * 1e9)
+	}
+	if spec.MemLimitBytes > 0 {
+		hostCfg["Memory"] = spec.MemLimitBytes
+	}
+
+	payload := map[string]any{
+		"Image":        spec.Image,
+		"Env":          spec.Env,
+		"Labels":       spec.Labels,
+		"ExposedPorts": spec.ExposedPorts,
+		"HostConfig":   hostCfg,
+	}
+	if spec.Network != "" {
+		aliases := []string{spec.Name}
+		if spec.NetworkAlias != "" && spec.NetworkAlias != spec.Name {
+			aliases = append(aliases, spec.NetworkAlias)
+		}
+		payload["NetworkingConfig"] = map[string]any{
+			"EndpointsConfig": map[string]any{
+				spec.Network: map[string]any{
+					"Aliases": aliases,
+				},
+			},
+		}
+	}
+
+	var created struct {
+		ID string `json:"Id"`
+	}
+	createPath := "/containers/create"
+	if spec.Name != "" {
+		createPath += "?name=" + url.QueryEscape(spec.Name)
+	}
+	if err := c.doJSON(ctx, http.MethodPost, createPath, payload, &created); err != nil {
+		return "", err
+	}
+	if err := c.StartContainer(ctx, created.ID); err != nil {
+		_ = c.RemoveContainer(ctx, created.ID, true)
+		return "", err
+	}
+	return created.ID, nil
+}
+
+func (c *Client) StartContainer(ctx context.Context, idOrName string) error {
+	return c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/start", nil, nil)
+}
+
+func (c *Client) StopContainer(ctx context.Context, idOrName string, timeoutSec int) error {
+	if timeoutSec <= 0 {
+		timeoutSec = 10
+	}
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/containers/%s/stop?t=%d", url.PathEscape(idOrName), timeoutSec), nil, nil)
+}
+
+func (c *Client) RestartContainer(ctx context.Context, idOrName string, timeoutSec int) error {
+	if timeoutSec <= 0 {
+		timeoutSec = 10
+	}
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/containers/%s/restart?t=%d", url.PathEscape(idOrName), timeoutSec), nil, nil)
+}
+
+func (c *Client) RemoveContainer(ctx context.Context, idOrName string, force bool) error {
+	q := ""
+	if force {
+		q = "?force=true"
+	}
+	return c.doJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(idOrName)+q, nil, nil)
+}
+
+// RawStats matches Docker's /containers/{id}/stats?stream=false payload.
+type RawStats struct {
+	CPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+		OnlineCPUs     uint64 `json:"online_cpus"`
+	} `json:"cpu_stats"`
+	PreCPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+	} `json:"precpu_stats"`
+	MemoryStats struct {
+		Usage uint64            `json:"usage"`
+		Limit uint64            `json:"limit"`
+		Stats map[string]uint64 `json:"stats"`
+	} `json:"memory_stats"`
+	Networks map[string]struct {
+		RxBytes uint64 `json:"rx_bytes"`
+		TxBytes uint64 `json:"tx_bytes"`
+	} `json:"networks"`
+	BlkioStats struct {
+		IoServiceBytesRecursive []struct {
+			Op    string `json:"op"`
+			Value uint64 `json:"value"`
+		} `json:"io_service_bytes_recursive"`
+	} `json:"blkio_stats"`
+	PidsStats struct {
+		Current uint64 `json:"current"`
+	} `json:"pids_stats"`
+}
+
+// ContainerStatsSnapshot contains normalized single-sample container metrics.
+type ContainerStatsSnapshot struct {
+	CPUPct        float64
+	MemBytes      uint64
+	MemLimitBytes uint64
+	MemPct        float64
+	NetRxBytes    uint64
+	NetTxBytes    uint64
+	BlockRead     uint64
+	BlockWrite    uint64
+	PIDs          uint64
+}
+
+func (c *Client) ContainerStats(ctx context.Context, idOrName string) (*ContainerStatsSnapshot, error) {
+	var raw RawStats
+	if err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/stats?stream=false", nil, &raw); err != nil {
+		return nil, err
+	}
+	snap := &ContainerStatsSnapshot{
+		MemLimitBytes: raw.MemoryStats.Limit,
+		PIDs:          raw.PidsStats.Current,
+	}
+
+	// CPU % calculation following Docker CLI algorithm
+	cpuDelta := float64(raw.CPUStats.CPUUsage.TotalUsage) - float64(raw.PreCPUStats.CPUUsage.TotalUsage)
+	sysDelta := float64(raw.CPUStats.SystemCPUUsage) - float64(raw.PreCPUStats.SystemCPUUsage)
+	onlineCPUs := float64(raw.CPUStats.OnlineCPUs)
+	if onlineCPUs == 0 {
+		onlineCPUs = 1
+	}
+	if sysDelta > 0 && cpuDelta > 0 {
+		snap.CPUPct = (cpuDelta / sysDelta) * onlineCPUs * 100.0
+	}
+
+	// Working set memory (subtract inactive_file / cache)
+	cache := raw.MemoryStats.Stats["inactive_file"]
+	if cache == 0 {
+		cache = raw.MemoryStats.Stats["cache"]
+	}
+	if raw.MemoryStats.Usage > cache {
+		snap.MemBytes = raw.MemoryStats.Usage - cache
+	} else {
+		snap.MemBytes = raw.MemoryStats.Usage
+	}
+	if snap.MemLimitBytes > 0 {
+		snap.MemPct = float64(snap.MemBytes) / float64(snap.MemLimitBytes) * 100.0
+	}
+
+	for _, n := range raw.Networks {
+		snap.NetRxBytes += n.RxBytes
+		snap.NetTxBytes += n.TxBytes
+	}
+	for _, b := range raw.BlkioStats.IoServiceBytesRecursive {
+		switch strings.ToLower(b.Op) {
+		case "read":
+			snap.BlockRead += b.Value
+		case "write":
+			snap.BlockWrite += b.Value
+		}
+	}
+	return snap, nil
+}
+
+// StreamContainerLogs follows stdout/stderr logs and invokes onLine for each line.
+func (c *Client) StreamContainerLogs(ctx context.Context, idOrName string, tail int, follow bool, onLine func(string)) error {
+	if tail <= 0 {
+		tail = 200
+	}
+	path := fmt.Sprintf("http://docker/%s/containers/%s/logs?stdout=true&stderr=true&timestamps=true&tail=%s&follow=%t",
+		apiVersion, url.PathEscape(idOrName), strconv.Itoa(tail), follow)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.streamClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("container logs (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+
+	// Detect Docker multiplexed stream (8-byte header) vs raw TTY stream.
+	br := bufio.NewReaderSize(resp.Body, 32*1024)
+	hdr, err := br.Peek(8)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+
+	multiplexed := (hdr[0] == 1 || hdr[0] == 2) && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0
+	if !multiplexed {
+		scanner := bufio.NewScanner(br)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			onLine(scanner.Text())
+		}
+		return scanner.Err()
+	}
+
+	header := make([]byte, 8)
+	for {
+		if _, err := io.ReadFull(br, header); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil
+			}
+			return err
+		}
+		size := binary.BigEndian.Uint32(header[4:8])
+		if size == 0 {
+			continue
+		}
+		payload := make([]byte, size)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return err
+		}
+		for _, line := range strings.Split(strings.TrimRight(string(payload), "\r\n"), "\n") {
+			onLine(line)
+		}
+	}
+}
+
+type PruneResult struct {
+	ContainersDeleted int    `json:"containers_deleted"`
+	ImagesDeleted     int    `json:"images_deleted"`
+	SpaceReclaimed    uint64 `json:"space_reclaimed"`
+}
+
+func (c *Client) SystemPrune(ctx context.Context) (*PruneResult, error) {
+	res := &PruneResult{}
+	var cPrune struct {
+		ContainersDeleted []string `json:"ContainersDeleted"`
+		SpaceReclaimed    uint64   `json:"SpaceReclaimed"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/containers/prune", nil, &cPrune); err == nil {
+		res.ContainersDeleted = len(cPrune.ContainersDeleted)
+		res.SpaceReclaimed += cPrune.SpaceReclaimed
+	}
+	var iPrune struct {
+		ImagesDeleted  []any  `json:"ImagesDeleted"`
+		SpaceReclaimed uint64 `json:"SpaceReclaimed"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/images/prune", nil, &iPrune); err == nil {
+		res.ImagesDeleted = len(iPrune.ImagesDeleted)
+		res.SpaceReclaimed += iPrune.SpaceReclaimed
+	}
+	return res, nil
+}

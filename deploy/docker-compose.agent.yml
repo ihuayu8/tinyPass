@@ -1,0 +1,24 @@
+services:
+  tinypass-agent:
+    image: tinypass:latest
+    container_name: tinypass-agent
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/tinypass:/var/lib/tinypass
+    environment:
+      TINYPASS_MODE: agent
+      TINYPASS_DATA_DIR: /var/lib/tinypass
+      TINYPASS_SERVER_URL: "${TINYPASS_SERVER_URL:?Set control plane URL, e.g. https://panel.example.com}"
+      TINYPASS_NODE_TOKEN: "${TINYPASS_NODE_TOKEN:?Set node token generated in tinyPass UI}"
+      TINYPASS_ACME_EMAIL: "${TINYPASS_ACME_EMAIL:-}"
+    networks:
+      - tinypass-net
+
+networks:
+  tinypass-net:
+    name: tinypass-net
+    driver: bridge

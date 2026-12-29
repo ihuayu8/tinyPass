@@ -1,0 +1,122 @@
+package hub
+
+import (
+	"encoding/json"
+
+	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/store"
+)
+
+// Envelope is the JSON frame exchanged between Control Plane (Hub) and Remote Agents over WebSocket.
+type Envelope struct {
+	Type      string          `json:"type"`
+	RequestID string          `json:"request_id,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+const (
+	MsgHeartbeat      = "heartbeat"
+	MsgMetricsBatch   = "metrics_batch"
+	MsgContainerEvent = "container_event"
+	MsgSyncRoutes     = "sync_routes"
+	MsgDeployService  = "deploy_service"
+	MsgDeployLog      = "deploy_log"
+	MsgServiceAction  = "service_action"
+	MsgListTasks      = "list_tasks"
+	MsgPruneNode      = "prune_node"
+	MsgFetchLogs      = "fetch_logs"
+	MsgCommandResult  = "command_result"
+
+	// Remote Interactive PTY Terminal tunneling
+	MsgTerminalOpen   = "term_open"
+	MsgTerminalData   = "term_data"
+	MsgTerminalResize = "term_resize"
+	MsgTerminalClose  = "term_close"
+)
+
+type HeartbeatPayload struct {
+	AgentVersion    string               `json:"agent_version"`
+	HostIP          string               `json:"host_ip"`
+	DockerAvailable bool                 `json:"docker_available"`
+	SystemInfo      store.NodeSystemInfo `json:"system_info"`
+}
+
+type MetricsBatchPayload struct {
+	Host       *store.HostMetric       `json:"host,omitempty"`
+	Containers []store.ContainerMetric `json:"containers,omitempty"`
+	Apps       []store.AppMetric       `json:"apps,omitempty"`
+	Samples    []store.RequestSample   `json:"samples,omitempty"`
+}
+
+type ProxyRouteSpec struct {
+	DomainID      string            `json:"domain_id"`
+	ServiceID     string            `json:"service_id"`
+	Host          string            `json:"host"`
+	PathPrefix    string            `json:"path_prefix"`
+	UpstreamURL   string            `json:"upstream_url"`
+	TargetService string            `json:"target_service"`
+	TargetPort    int               `json:"target_port"`
+	HTTPSEnabled  bool              `json:"https_enabled"`
+	ForceHTTPS    bool              `json:"force_https"`
+	CustomHeaders map[string]string `json:"custom_headers,omitempty"`
+	Service       *store.Service    `json:"service,omitempty"`
+}
+
+type SyncRoutesPayload struct {
+	Routes []ProxyRouteSpec `json:"routes"`
+}
+
+type DeployServicePayload struct {
+	DeploymentID     string               `json:"deployment_id"`
+	Service          store.Service        `json:"service"`
+	RegistryAuth     *docker.RegistryAuth `json:"registry_auth,omitempty"`
+	OverrideImageTag string               `json:"override_image_tag,omitempty"`
+}
+
+type DeployLogPayload struct {
+	DeploymentID string `json:"deployment_id"`
+	Line         string `json:"line"`
+}
+
+type ServiceActionPayload struct {
+	Service store.Service `json:"service"`
+	Action  string        `json:"action"`
+}
+
+type FetchLogsPayload struct {
+	Service store.Service `json:"service"`
+	Tail    int           `json:"tail"`
+}
+
+type TerminalOpenPayload struct {
+	SessionID  string        `json:"session_id"`
+	Service    store.Service `json:"service"`
+	SubService string        `json:"sub_service,omitempty"`
+	Shell      string        `json:"shell"`
+}
+
+type TerminalDataPayload struct {
+	SessionID string `json:"session_id"`
+	DataB64   string `json:"data_b64"`
+}
+
+type TerminalResizePayload struct {
+	SessionID string `json:"session_id"`
+	Rows      int    `json:"rows"`
+	Cols      int    `json:"cols"`
+}
+
+type TerminalClosePayload struct {
+	SessionID string `json:"session_id"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type CommandResultPayload struct {
+	OK          bool            `json:"ok"`
+	Error       string          `json:"error,omitempty"`
+	ContainerID string          `json:"container_id,omitempty"`
+	ImageTag    string          `json:"image_tag,omitempty"`
+	CommitSHA   string          `json:"commit_sha,omitempty"`
+	Lines       []string        `json:"lines,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+}

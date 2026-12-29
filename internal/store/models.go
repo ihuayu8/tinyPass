@@ -1,0 +1,382 @@
+package store
+
+import (
+	"crypto/rand"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+)
+
+// NewID generates a lexicographically sortable ULID.
+func NewID() string {
+	return ulid.MustNew(ulid.Timestamp(time.Now().UTC()), rand.Reader).String()
+}
+
+type User struct {
+	ID           string `json:"id"`
+	Email        string `json:"email"`
+	Name         string `json:"name"`
+	PasswordHash string `json:"-"`
+	GlobalRole   string `json:"global_role"` // owner | admin | member
+	Disabled     bool   `json:"disabled"`
+	TOTPSecret   string `json:"-"`
+	TOTPEnabled  bool   `json:"totp_enabled"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type APIToken struct {
+	ID         string `json:"id"`
+	UserID     string `json:"user_id"`
+	Name       string `json:"name"`
+	TokenHash  string `json:"-"`
+	Prefix     string `json:"prefix"`
+	Scope      string `json:"scope"`
+	ExpiresAt  int64  `json:"expires_at"`
+	LastUsedAt int64  `json:"last_used_at"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+type AuditLog struct {
+	ID           string `json:"id"`
+	UserID       string `json:"user_id"`
+	UserEmail    string `json:"user_email"`
+	Action       string `json:"action"`
+	ResourceType string `json:"resource_type"`
+	ResourceID   string `json:"resource_id"`
+	DetailJSON   string `json:"detail_json"`
+	IP           string `json:"ip"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+type NodeSystemInfo struct {
+	OS            string `json:"os"`
+	Platform      string `json:"platform"`
+	Kernel        string `json:"kernel"`
+	Arch          string `json:"arch"`
+	CPUCores      int    `json:"cpu_cores"`
+	MemTotalBytes uint64 `json:"mem_total_bytes"`
+	DockerVersion string `json:"docker_version"`
+	UptimeSec     uint64 `json:"uptime_sec"`
+}
+
+type Node struct {
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	Mode            string         `json:"mode"` // local | remote
+	HostIP          string         `json:"host_ip"`
+	TokenHash       string         `json:"-"`
+	Labels          []string       `json:"labels"`
+	Status          string         `json:"status"` // online | offline | degraded
+	AgentVersion    string         `json:"agent_version"`
+	SystemInfo      NodeSystemInfo `json:"system_info"`
+	DockerAvailable bool           `json:"docker_available"`
+	LastSeenAt      int64          `json:"last_seen_at"`
+	CreatedAt       int64          `json:"created_at"`
+	UpdatedAt       int64          `json:"updated_at"`
+}
+
+type Project struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	Description  string `json:"description"`
+	CreatedBy    string `json:"created_by"`
+	ServiceCount int    `json:"service_count,omitempty"`
+	RunningCount int    `json:"running_count,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type ProjectMember struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	UserID    string `json:"user_id"`
+	UserEmail string `json:"user_email,omitempty"`
+	UserName  string `json:"user_name,omitempty"`
+	Role      string `json:"role"` // developer | viewer
+	CreatedAt int64  `json:"created_at"`
+}
+
+type Environment struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name"`
+	SharedEnv string `json:"shared_env"` // decrypted .env text when returned to authorized callers
+	CreatedAt int64  `json:"created_at"`
+}
+
+type VolumeMount struct {
+	Type     string `json:"type"` // volume | bind
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only"`
+}
+
+type PortMapping struct {
+	HostPort      int    `json:"host_port"`
+	ContainerPort int    `json:"container_port"`
+	Protocol      string `json:"protocol"`     // tcp | udp
+	PublishMode   string `json:"publish_mode"` // ingress | host
+}
+
+type FileMount struct {
+	MountPath string `json:"mount_path"`
+	Content   string `json:"content"`
+}
+
+type Registry struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	ServerURL string `json:"server_url"` // e.g. docker.io, ghcr.io, registry.cn-hangzhou.aliyuncs.com
+	Username  string `json:"username"`
+	Password  string `json:"password,omitempty"`
+	CreatedBy string `json:"created_by"`
+	CreatedAt int64  `json:"created_at"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type Service struct {
+	ID                  string        `json:"id"`
+	EnvironmentID       string        `json:"environment_id"`
+	ProjectID           string        `json:"project_id"`
+	NodeID              string        `json:"node_id"`
+	NodeName            string        `json:"node_name,omitempty"`
+	RegistryID          string        `json:"registry_id"`
+	Name                string        `json:"name"`
+	Type                string        `json:"type"`        // app | compose
+	SourceType          string        `json:"source_type"` // image | git | raw_compose
+	Image               string        `json:"image"`
+	GitURL              string        `json:"git_url"`
+	GitBranch           string        `json:"git_branch"`
+	GitToken            string        `json:"git_token,omitempty"`
+	DockerfilePath      string        `json:"dockerfile_path"`
+	BuildContext        string        `json:"build_context"`
+	ComposeYAML         string        `json:"compose_yaml"`
+	EnvVars             string            `json:"env_vars"` // KEY=VALUE lines
+	Volumes             []VolumeMount     `json:"volumes"`
+	FileMounts          []FileMount       `json:"file_mounts"`
+	Ports               []PortMapping     `json:"ports"`
+	Command             string            `json:"command"`
+	Workdir             string            `json:"workdir"`
+	Replicas            int               `json:"replicas"`
+	UpdateOrder         string            `json:"update_order"` // start-first | stop-first
+	CPULimit            float64           `json:"cpu_limit"`
+	CPUReservation      float64           `json:"cpu_reservation"`
+	MemLimitMB          int64             `json:"mem_limit_mb"`
+	MemReservationMB    int64             `json:"mem_reservation_mb"`
+	RestartPolicy       string            `json:"restart_policy"`
+	HealthcheckPath     string            `json:"healthcheck_path"`
+	HealthcheckPort     int               `json:"healthcheck_port"`
+	HealthcheckInterval int               `json:"healthcheck_interval"`
+	CustomLabels        map[string]string `json:"custom_labels"`
+	WebhookToken        string            `json:"webhook_token"`
+	AutoDeploy          bool          `json:"auto_deploy"`
+	ZeroDowntime        bool          `json:"zero_downtime"`
+	DBEngine            string        `json:"db_engine,omitempty"` // postgres | mysql | mariadb | redis | mongo
+	DBName              string        `json:"db_name,omitempty"`
+	DBUser              string        `json:"db_user,omitempty"`
+	DBPassword          string        `json:"db_password,omitempty"`
+	Status              string        `json:"status"` // idle | deploying | running | stopped | error
+	ContainerID         string        `json:"container_id"`
+	CurrentDeploymentID string        `json:"current_deployment_id"`
+	Domains             []Domain      `json:"domains,omitempty"`
+	CreatedAt           int64         `json:"created_at"`
+	UpdatedAt           int64         `json:"updated_at"`
+}
+
+type Deployment struct {
+	ID          string `json:"id"`
+	ServiceID   string `json:"service_id"`
+	ServiceName string `json:"service_name,omitempty"`
+	NodeID      string `json:"node_id"`
+	Status      string `json:"status"` // queued | building | running | success | failed | cancelled
+	TriggerType string `json:"trigger_type"`
+	TriggeredBy string `json:"triggered_by"`
+	ImageTag    string `json:"image_tag"`
+	CommitSHA   string `json:"commit_sha"`
+	LogPath     string `json:"log_path"`
+	ErrorMsg    string `json:"error_msg"`
+	StartedAt   int64  `json:"started_at"`
+	FinishedAt  int64  `json:"finished_at"`
+}
+
+type Domain struct {
+	ID            string            `json:"id"`
+	ServiceID     string            `json:"service_id"`
+	NodeID        string            `json:"node_id"`
+	TargetService string            `json:"target_service"` // compose sub-service or empty for app
+	TargetPort    int               `json:"target_port"`
+	Host          string            `json:"host"`
+	PathPrefix    string            `json:"path_prefix"`
+	HTTPSEnabled  bool              `json:"https_enabled"`
+	ForceHTTPS    bool              `json:"force_https"`
+	TLSStatus     string            `json:"tls_status"` // none | pending | active | error
+	TLSExpiresAt  int64             `json:"tls_expires_at"`
+	CustomHeaders map[string]string `json:"custom_headers"`
+	CreatedAt     int64             `json:"created_at"`
+	UpdatedAt     int64             `json:"updated_at"`
+}
+
+type HostMetric struct {
+	NodeID         string  `json:"node_id"`
+	Timestamp      int64   `json:"ts_sec"`
+	Granularity    string  `json:"granularity"` // 5s | 1m | 5m | 1h
+	CPUPct         float64 `json:"cpu_pct"`
+	CPUUser        float64 `json:"cpu_user"`
+	CPUSys         float64 `json:"cpu_sys"`
+	CPUIOWait      float64 `json:"cpu_iowait"`
+	Load1          float64 `json:"load1"`
+	Load5          float64 `json:"load5"`
+	Load15         float64 `json:"load15"`
+	MemUsedBytes   uint64  `json:"mem_used_bytes"`
+	MemTotalBytes  uint64  `json:"mem_total_bytes"`
+	MemPct         float64 `json:"mem_pct"`
+	SwapPct        float64 `json:"swap_pct"`
+	DiskUsedBytes  uint64  `json:"disk_used_bytes"`
+	DiskTotalBytes uint64  `json:"disk_total_bytes"`
+	DiskPct        float64 `json:"disk_pct"`
+	NetRxBps       float64 `json:"net_rx_bps"`
+	NetTxBps       float64 `json:"net_tx_bps"`
+	DiskReadBps    float64 `json:"disk_read_bps"`
+	DiskWriteBps   float64 `json:"disk_write_bps"`
+}
+
+type ContainerMetric struct {
+	NodeID        string  `json:"node_id"`
+	ServiceID     string  `json:"service_id"`
+	ContainerID   string  `json:"container_id"`
+	ContainerName string  `json:"container_name"`
+	Image         string  `json:"image,omitempty"`
+	Timestamp     int64   `json:"ts_sec"`
+	Granularity   string  `json:"granularity"`
+	CPUPct        float64 `json:"cpu_pct"`
+	MemBytes      uint64  `json:"mem_bytes"`
+	MemLimitBytes uint64  `json:"mem_limit_bytes"`
+	MemPct        float64 `json:"mem_pct"`
+	NetRxBps      float64 `json:"net_rx_bps"`
+	NetTxBps      float64 `json:"net_tx_bps"`
+	BlockReadBps  float64 `json:"block_read_bps"`
+	BlockWriteBps float64 `json:"block_write_bps"`
+	PIDs          uint64  `json:"pids"`
+	Status        string  `json:"status"`
+	Health        string  `json:"health,omitempty"`
+	RestartCount  int     `json:"restart_count"`
+}
+
+type AppMetric struct {
+	ServiceID    string  `json:"service_id"`
+	DomainID     string  `json:"domain_id"`
+	NodeID       string  `json:"node_id"`
+	Host         string  `json:"host"`
+	Timestamp    int64   `json:"ts_sec"`
+	Granularity  string  `json:"granularity"`
+	ReqCount     int64   `json:"req_count"`
+	RPS          float64 `json:"rps"`
+	Status2xx    int64   `json:"status_2xx"`
+	Status3xx    int64   `json:"status_3xx"`
+	Status4xx    int64   `json:"status_4xx"`
+	Status5xx    int64   `json:"status_5xx"`
+	LatencyAvgMs float64 `json:"latency_avg_ms"`
+	LatencyP50Ms float64 `json:"latency_p50_ms"`
+	LatencyP95Ms float64 `json:"latency_p95_ms"`
+	LatencyP99Ms float64 `json:"latency_p99_ms"`
+	BytesIn      int64   `json:"bytes_in"`
+	BytesOut     int64   `json:"bytes_out"`
+	ActiveConns  int64   `json:"active_conns"`
+}
+
+type RequestSample struct {
+	ServiceID string  `json:"service_id"`
+	DomainID  string  `json:"domain_id"`
+	Host      string  `json:"host"`
+	Method    string  `json:"method"`
+	Path      string  `json:"path"`
+	Status    int     `json:"status"`
+	LatencyMs float64 `json:"latency_ms"`
+	BytesOut  int64   `json:"bytes_out"`
+	Timestamp int64   `json:"ts_sec"`
+}
+
+type UptimeCheck struct {
+	ServiceID  string  `json:"service_id"`
+	DomainID   string  `json:"domain_id"`
+	Host       string  `json:"host,omitempty"`
+	Timestamp  int64   `json:"ts_sec"`
+	OK         bool    `json:"ok"`
+	StatusCode int     `json:"status_code"`
+	LatencyMs  float64 `json:"latency_ms"`
+	ErrorMsg   string  `json:"error_msg"`
+}
+
+type AlertRule struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	Scope       string  `json:"scope"` // node | container | app
+	TargetID    string  `json:"target_id"`
+	MetricType  string  `json:"metric_type"` // cpu_pct | mem_pct | disk_pct | err_5xx_rate | p99_ms | node_offline | container_down
+	Operator    string  `json:"operator"`    // gt | lt | eq
+	Threshold   float64 `json:"threshold"`
+	DurationSec int     `json:"duration_sec"`
+	CooldownSec int     `json:"cooldown_sec"`
+	ChannelType string  `json:"channel_type"` // webhook | telegram | feishu | dingtalk | discord
+	WebhookURL  string  `json:"webhook_url"`
+	Enabled     bool    `json:"enabled"`
+	LastFiredAt int64   `json:"last_fired_at"`
+	CreatedAt   int64   `json:"created_at"`
+}
+
+type AlertEvent struct {
+	ID         string  `json:"id"`
+	RuleID     string  `json:"rule_id"`
+	RuleName   string  `json:"rule_name"`
+	Scope      string  `json:"scope"`
+	TargetID   string  `json:"target_id"`
+	Severity   string  `json:"severity"` // warning | critical
+	State      string  `json:"state"`    // firing | resolved
+	Message    string  `json:"message"`
+	Value      float64 `json:"value"`
+	CreatedAt  int64   `json:"created_at"`
+	ResolvedAt int64   `json:"resolved_at"`
+}
+
+type BackupStorage struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Type      string `json:"type"` // local | s3
+	Endpoint  string `json:"endpoint"`
+	Region    string `json:"region"`
+	Bucket    string `json:"bucket"`
+	Prefix    string `json:"prefix"`
+	AccessKey string `json:"access_key"`
+	SecretKey string `json:"secret_key,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type BackupPolicy struct {
+	ID             string `json:"id"`
+	ServiceID      string `json:"service_id"`
+	ServiceName    string `json:"service_name,omitempty"`
+	StorageID      string `json:"storage_id"`
+	StorageName    string `json:"storage_name,omitempty"`
+	IntervalHours  int    `json:"interval_hours"` // e.g. 6, 12, 24, 168
+	RetentionCount int    `json:"retention_count"`
+	Enabled        bool   `json:"enabled"`
+	LastRunAt      int64  `json:"last_run_at"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
+type BackupRecord struct {
+	ID         string `json:"id"`
+	PolicyID   string `json:"policy_id"`
+	ServiceID  string `json:"service_id"`
+	StorageID  string `json:"storage_id"`
+	Filename   string `json:"filename"`
+	LocalPath  string `json:"local_path"`
+	RemoteKey  string `json:"remote_key"`
+	SizeBytes  int64  `json:"size_bytes"`
+	Status     string `json:"status"` // running | success | failed
+	ErrorMsg   string `json:"error_msg"`
+	CreatedAt  int64  `json:"created_at"`
+	FinishedAt int64  `json:"finished_at"`
+}

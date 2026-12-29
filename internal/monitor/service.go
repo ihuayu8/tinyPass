@@ -1,0 +1,694 @@
+package monitor
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/hub"
+	"github.com/tinypass/tinypass/internal/store"
+)
+
+const (
+	maxLivePoints = 720 // 1 hour of 5-second live points in RAM
+	maxSamples    = 200 // recent 5xx / slow requests kept in memory
+)
+
+// ProxyTelemetrySource drains L7 metrics and slow/error request samples from the local Go reverse proxy.
+type ProxyTelemetrySource interface {
+	DrainMetrics(nodeID string) ([]store.AppMetric, []store.RequestSample)
+}
+
+// LiveSnapshot is pushed over SSE and returned by the overview/monitoring APIs.
+type LiveSnapshot struct {
+	Timestamp  int64                            `json:"ts_sec"`
+	Hosts      map[string]store.HostMetric      `json:"hosts"`
+	Containers []store.ContainerMetric          `json:"containers"`
+	Apps       []store.AppMetric                `json:"apps"`
+	Samples    []store.RequestSample            `json:"samples"`
+}
+
+// Service coordinates 3-tier monitoring (Host + Container + Application),
+// real-time SSE broadcasting, 1-minute downsampling persistence, uptime probing, and alerting.
+type Service struct {
+	store       *store.Store
+	localNodeID string
+	collector   *NodeCollector
+	proxySrc    ProxyTelemetrySource
+	version     string
+	logger      *slog.Logger
+
+	mu             sync.RWMutex
+	hostRing       map[string][]store.HostMetric
+	latestHost     map[string]store.HostMetric
+	latestCont     map[string][]store.ContainerMetric // nodeID -> latest containers
+	contRing       map[string][]store.ContainerMetric // containerID -> recent points
+	appRing        map[string][]store.AppMetric       // domainID -> recent points
+	latestApp      map[string]store.AppMetric         // domainID -> latest point
+	requestSamples []store.RequestSample
+
+	subMu       sync.RWMutex
+	subscribers map[chan LiveSnapshot]struct{}
+}
+
+func NewService(st *store.Store, localNodeID string, collector *NodeCollector, proxySrc ProxyTelemetrySource, version string, logger *slog.Logger) *Service {
+	return &Service{
+		store:       st,
+		localNodeID: localNodeID,
+		collector:   collector,
+		proxySrc:    proxySrc,
+		version:     version,
+		logger:      logger,
+		hostRing:    make(map[string][]store.HostMetric),
+		latestHost:  make(map[string]store.HostMetric),
+		latestCont:  make(map[string][]store.ContainerMetric),
+		contRing:    make(map[string][]store.ContainerMetric),
+		appRing:     make(map[string][]store.AppMetric),
+		latestApp:   make(map[string]store.AppMetric),
+		subscribers: make(map[chan LiveSnapshot]struct{}),
+	}
+}
+
+// Start launches 5s collection, 1m/5m/1h downsampling rollups, Docker events watcher, uptime & TLS probing, and pruning.
+func (s *Service) Start(ctx context.Context) {
+	s.collectLocal(ctx)
+
+	sampleTicker := time.NewTicker(5 * time.Second)
+	persistTicker := time.NewTicker(60 * time.Second)
+	rollup5mTicker := time.NewTicker(5 * time.Minute)
+	rollup1hTicker := time.NewTicker(1 * time.Hour)
+	uptimeTicker := time.NewTicker(30 * time.Second)
+	tlsTicker := time.NewTicker(30 * time.Minute)
+
+	// Real-time local Docker Events watcher for instant OOM / crash / unhealthy alerting
+	if s.collector != nil && s.collector.docker != nil {
+		go func() {
+			for ctx.Err() == nil {
+				_ = s.collector.docker.WatchContainerEvents(ctx, func(evt docker.ContainerEvent) {
+					s.HandleContainerEvent(s.localNodeID, evt)
+				})
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(8 * time.Second):
+				}
+			}
+		}()
+	}
+
+	go func() {
+		defer sampleTicker.Stop()
+		defer persistTicker.Stop()
+		defer rollup5mTicker.Stop()
+		defer rollup1hTicker.Stop()
+		defer uptimeTicker.Stop()
+		defer tlsTicker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sampleTicker.C:
+				s.collectLocal(ctx)
+			case <-persistTicker.C:
+				s.persistRollup(ctx)
+				s.evaluateAlerts(ctx)
+			case <-rollup5mTicker.C:
+				s.store.RollupMetrics(ctx, "1m", "5m", 300, 6*60)
+			case <-rollup1hTicker.C:
+				s.store.RollupMetrics(ctx, "5m", "1h", 3600, 65*60)
+				retDays := 7
+				if raw := s.store.GetSetting(ctx, "metrics_retention_days"); raw != "" {
+					if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= 90 {
+						retDays = v
+					}
+				}
+				s.store.PruneOldMetrics(ctx, retDays)
+			case <-uptimeTicker.C:
+				s.runUptimeProbes(ctx)
+			case <-tlsTicker.C:
+				s.checkDomainCertificates(ctx)
+			}
+		}
+	}()
+}
+
+// HandleContainerEvent processes real-time Docker OOM / unexpected exit / unhealthy events immediately.
+func (s *Service) HandleContainerEvent(nodeID string, evt docker.ContainerEvent) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var msg string
+	switch evt.Action {
+	case "oom":
+		msg = fmt.Sprintf("Container %s on node %s was killed by OOM (Out Of Memory)", evt.ContainerName, nodeID)
+	case "die":
+		msg = fmt.Sprintf("Container %s on node %s exited unexpectedly (exit code %s)", evt.ContainerName, nodeID, evt.ExitCode)
+	case "health_status":
+		msg = fmt.Sprintf("Container %s on node %s became unhealthy", evt.ContainerName, nodeID)
+	default:
+		return
+	}
+
+	now := time.Now().Unix()
+	alertEvt := &store.AlertEvent{
+		RuleID:    "docker-event-" + evt.Action,
+		RuleName:  "Docker Runtime Anomaly (" + evt.Action + ")",
+		Scope:     "container",
+		TargetID:  evt.ContainerName,
+		Severity:  "critical",
+		State:     "firing",
+		Message:   msg,
+		Value:     1,
+		CreatedAt: now,
+	}
+	_ = s.store.RecordAlertEvent(ctx, alertEvt)
+
+	// Dispatch to any enabled container_down / oom alert rules
+	rules, err := s.store.ListAlertRules(ctx)
+	if err != nil {
+		return
+	}
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Scope != "container" || rule.WebhookURL == "" {
+			continue
+		}
+		if rule.MetricType != "container_down" && rule.MetricType != "restart_count" {
+			continue
+		}
+		if rule.TargetID != "*" && rule.TargetID != evt.ServiceID && rule.TargetID != evt.ContainerID {
+			continue
+		}
+		if rule.LastFiredAt > 0 && now-rule.LastFiredAt < int64(rule.CooldownSec) {
+			continue
+		}
+		_ = s.store.MarkAlertRuleFired(ctx, rule.ID, now)
+		go dispatchAlertWebhook(rule, *alertEvt)
+	}
+}
+
+func (s *Service) checkDomainCertificates(ctx context.Context) {
+	domains, err := s.store.ListDomainsByNode(ctx, "")
+	if err != nil {
+		return
+	}
+	for _, d := range domains {
+		if !d.HTTPSEnabled {
+			continue
+		}
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", d.Host+":443", &tls.Config{ServerName: d.Host})
+		if err != nil {
+			continue
+		}
+		certs := conn.ConnectionState().PeerCertificates
+		_ = conn.Close()
+		if len(certs) > 0 {
+			exp := certs[0].NotAfter.Unix()
+			status := "active"
+			if time.Until(certs[0].NotAfter) < 7*24*time.Hour {
+				status = "expiring"
+			}
+			_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
+		}
+	}
+}
+
+func (s *Service) collectLocal(ctx context.Context) {
+	cCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+
+	hostMetric := s.collector.CollectHost(cCtx, s.localNodeID)
+	containers := s.collector.CollectContainers(cCtx, s.localNodeID)
+
+	var apps []store.AppMetric
+	var samples []store.RequestSample
+	if s.proxySrc != nil {
+		apps, samples = s.proxySrc.DrainMetrics(s.localNodeID)
+	}
+
+	// Keep local node metadata fresh
+	info, ip, dockerAvail := s.collector.CollectSystemInfo(cCtx)
+	_ = s.store.UpdateNodeHeartbeat(cCtx, s.localNodeID, "online", ip, s.version, info, dockerAvail)
+
+	s.IngestNodeBatch(s.localNodeID, hub.MetricsBatchPayload{
+		Host:       &hostMetric,
+		Containers: containers,
+		Apps:       apps,
+		Samples:    samples,
+	})
+}
+
+// IngestNodeBatch stores telemetry from either the local node or any remote Agent.
+func (s *Service) IngestNodeBatch(nodeID string, batch hub.MetricsBatchPayload) {
+	s.mu.Lock()
+	if batch.Host != nil {
+		h := *batch.Host
+		h.NodeID = nodeID
+		s.latestHost[nodeID] = h
+		ring := append(s.hostRing[nodeID], h)
+		if len(ring) > maxLivePoints {
+			ring = ring[len(ring)-maxLivePoints:]
+		}
+		s.hostRing[nodeID] = ring
+	}
+
+	if batch.Containers != nil {
+		list := make([]store.ContainerMetric, len(batch.Containers))
+		for i, c := range batch.Containers {
+			c.NodeID = nodeID
+			list[i] = c
+			ring := append(s.contRing[c.ContainerID], c)
+			if len(ring) > maxLivePoints {
+				ring = ring[len(ring)-maxLivePoints:]
+			}
+			s.contRing[c.ContainerID] = ring
+		}
+		s.latestCont[nodeID] = list
+	}
+
+	for _, a := range batch.Apps {
+		a.NodeID = nodeID
+		s.latestApp[a.DomainID] = a
+		ring := append(s.appRing[a.DomainID], a)
+		if len(ring) > maxLivePoints {
+			ring = ring[len(ring)-maxLivePoints:]
+		}
+		s.appRing[a.DomainID] = ring
+	}
+
+	if len(batch.Samples) > 0 {
+		s.requestSamples = append(s.requestSamples, batch.Samples...)
+		if len(s.requestSamples) > maxSamples {
+			s.requestSamples = s.requestSamples[len(s.requestSamples)-maxSamples:]
+		}
+	}
+	s.mu.Unlock()
+
+	s.broadcast(s.Snapshot())
+}
+
+// Snapshot returns the current live state across all nodes, containers, and applications.
+func (s *Service) Snapshot() LiveSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	hosts := make(map[string]store.HostMetric, len(s.latestHost))
+	for k, v := range s.latestHost {
+		hosts[k] = v
+	}
+	var containers []store.ContainerMetric
+	for _, list := range s.latestCont {
+		containers = append(containers, list...)
+	}
+	sort.Slice(containers, func(i, j int) bool {
+		if containers[i].CPUPct != containers[j].CPUPct {
+			return containers[i].CPUPct > containers[j].CPUPct
+		}
+		return containers[i].MemBytes > containers[j].MemBytes
+	})
+	apps := make([]store.AppMetric, 0, len(s.latestApp))
+	for _, a := range s.latestApp {
+		apps = append(apps, a)
+	}
+	samples := make([]store.RequestSample, len(s.requestSamples))
+	copy(samples, s.requestSamples)
+	// Newest first
+	for i, j := 0, len(samples)-1; i < j; i, j = i+1, j-1 {
+		samples[i], samples[j] = samples[j], samples[i]
+	}
+
+	return LiveSnapshot{
+		Timestamp:  time.Now().Unix(),
+		Hosts:      hosts,
+		Containers: containers,
+		Apps:       apps,
+		Samples:    samples,
+	}
+}
+
+// LiveHostSeries returns recent 5s host points from memory for a node.
+func (s *Service) LiveHostSeries(nodeID string, sinceSec int64) []store.HostMetric {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	src := s.hostRing[nodeID]
+	out := make([]store.HostMetric, 0, len(src))
+	for _, p := range src {
+		if p.Timestamp >= sinceSec {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// LiveContainerSeries returns recent 5s container points for a service or container ID.
+func (s *Service) LiveContainerSeries(serviceID, containerID string, sinceSec int64) []store.ContainerMetric {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []store.ContainerMetric
+	if containerID != "" {
+		for _, p := range s.contRing[containerID] {
+			if p.Timestamp >= sinceSec {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	for _, ring := range s.contRing {
+		for _, p := range ring {
+			if p.ServiceID == serviceID && p.Timestamp >= sinceSec {
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp < out[j].Timestamp })
+	return out
+}
+
+// LiveAppSeries returns recent 5s L7 app metrics filtered by optional serviceID.
+func (s *Service) LiveAppSeries(serviceID string, sinceSec int64) []store.AppMetric {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []store.AppMetric
+	for _, ring := range s.appRing {
+		for _, p := range ring {
+			if p.Timestamp < sinceSec {
+				continue
+			}
+			if serviceID != "" && p.ServiceID != serviceID {
+				continue
+			}
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp < out[j].Timestamp })
+	return out
+}
+
+// RecentSamples returns recent slow/5xx samples filtered by optional serviceID.
+func (s *Service) RecentSamples(serviceID string, limit int) []store.RequestSample {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	out := make([]store.RequestSample, 0, limit)
+	for i := len(s.requestSamples) - 1; i >= 0 && len(out) < limit; i-- {
+		smp := s.requestSamples[i]
+		if serviceID != "" && smp.ServiceID != serviceID {
+			continue
+		}
+		out = append(out, smp)
+	}
+	return out
+}
+
+// Subscribe registers a live telemetry channel for SSE clients.
+func (s *Service) Subscribe() (chan LiveSnapshot, func()) {
+	ch := make(chan LiveSnapshot, 4)
+	s.subMu.Lock()
+	s.subscribers[ch] = struct{}{}
+	s.subMu.Unlock()
+	return ch, func() {
+		s.subMu.Lock()
+		delete(s.subscribers, ch)
+		s.subMu.Unlock()
+	}
+}
+
+func (s *Service) broadcast(snap LiveSnapshot) {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	for ch := range s.subscribers {
+		select {
+		case ch <- snap:
+		default:
+		}
+	}
+}
+
+// persistRollup writes 1-minute downsampled host, container, and app metrics to SQLite/PostgreSQL.
+func (s *Service) persistRollup(ctx context.Context) {
+	nowBucket := (time.Now().Unix() / 60) * 60
+	snap := s.Snapshot()
+
+	for _, hm := range snap.Hosts {
+		hm.Timestamp = nowBucket
+		hm.Granularity = "1m"
+		_ = s.store.InsertHostMetric(ctx, hm)
+	}
+	for _, cm := range snap.Containers {
+		cm.Timestamp = nowBucket
+		cm.Granularity = "1m"
+		_ = s.store.InsertContainerMetric(ctx, cm)
+	}
+	for _, am := range snap.Apps {
+		am.Timestamp = nowBucket
+		am.Granularity = "1m"
+		_ = s.store.InsertAppMetric(ctx, am)
+	}
+}
+
+// runUptimeProbes actively checks configured domains for HTTP availability & latency.
+func (s *Service) runUptimeProbes(ctx context.Context) {
+	domains, err := s.store.ListDomainsByNode(ctx, "")
+	if err != nil || len(domains) == 0 {
+		return
+	}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	ts := time.Now().Unix()
+	for _, d := range domains {
+		scheme := "http"
+		if d.HTTPSEnabled {
+			scheme = "https"
+		}
+		targetURL := fmt.Sprintf("%s://%s%s", scheme, d.Host, d.PathPrefix)
+		start := time.Now()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		latency := float64(time.Since(start).Microseconds()) / 1000.0
+		chk := store.UptimeCheck{
+			ServiceID: d.ServiceID,
+			DomainID:  d.ID,
+			Host:      d.Host,
+			Timestamp: ts,
+			LatencyMs: round2(latency),
+		}
+		if err != nil {
+			chk.OK = false
+			chk.ErrorMsg = err.Error()
+		} else {
+			_ = resp.Body.Close()
+			chk.StatusCode = resp.StatusCode
+			chk.OK = resp.StatusCode < 500
+		}
+		_ = s.store.InsertUptimeCheck(ctx, chk)
+	}
+}
+
+// evaluateAlerts checks enabled Node / Container / Application alert rules and dispatches webhooks.
+func (s *Service) evaluateAlerts(ctx context.Context) {
+	rules, err := s.store.ListAlertRules(ctx)
+	if err != nil || len(rules) == 0 {
+		return
+	}
+	now := time.Now().Unix()
+	snap := s.Snapshot()
+	nodes, _ := s.store.ListNodes(ctx)
+
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		if rule.LastFiredAt > 0 && now-rule.LastFiredAt < int64(rule.CooldownSec) {
+			continue
+		}
+
+		var triggered bool
+		var observed float64
+		var msg string
+
+		switch rule.Scope {
+		case "node":
+			if rule.MetricType == "node_offline" {
+				for _, n := range nodes {
+					if rule.TargetID != "*" && rule.TargetID != n.ID {
+						continue
+					}
+					if n.Status != "online" {
+						triggered = true
+						observed = 1
+						msg = fmt.Sprintf("Node %s (%s) is offline", n.Name, n.HostIP)
+						break
+					}
+				}
+			} else {
+				for nodeID, hm := range snap.Hosts {
+					if rule.TargetID != "*" && rule.TargetID != nodeID {
+						continue
+					}
+					val := extractHostMetric(hm, rule.MetricType)
+					if compareValue(val, rule.Operator, rule.Threshold) {
+						triggered = true
+						observed = val
+						msg = fmt.Sprintf("Node %s %s reached %.1f%% (threshold %.1f%%)", nodeID, rule.MetricType, val, rule.Threshold)
+						break
+					}
+				}
+			}
+		case "container":
+			for _, cm := range snap.Containers {
+				if rule.TargetID != "*" && rule.TargetID != cm.ServiceID && rule.TargetID != cm.ContainerID {
+					continue
+				}
+				val := extractContainerMetric(cm, rule.MetricType)
+				if compareValue(val, rule.Operator, rule.Threshold) {
+					triggered = true
+					observed = val
+					msg = fmt.Sprintf("Container %s %s reached %.1f (threshold %.1f)", cm.ContainerName, rule.MetricType, val, rule.Threshold)
+					break
+				}
+			}
+		case "app":
+			for _, am := range snap.Apps {
+				if rule.TargetID != "*" && rule.TargetID != am.ServiceID && rule.TargetID != am.DomainID {
+					continue
+				}
+				val := extractAppMetric(am, rule.MetricType)
+				if compareValue(val, rule.Operator, rule.Threshold) {
+					triggered = true
+					observed = val
+					msg = fmt.Sprintf("App %s %s reached %.2f (threshold %.2f)", am.Host, rule.MetricType, val, rule.Threshold)
+					break
+				}
+			}
+		}
+
+		if triggered {
+			_ = s.store.MarkAlertRuleFired(ctx, rule.ID, now)
+			evt := &store.AlertEvent{
+				RuleID:    rule.ID,
+				RuleName:  rule.Name,
+				Scope:     rule.Scope,
+				TargetID:  rule.TargetID,
+				Severity:  "critical",
+				State:     "firing",
+				Message:   msg,
+				Value:     observed,
+				CreatedAt: now,
+			}
+			_ = s.store.RecordAlertEvent(ctx, evt)
+			if rule.WebhookURL != "" {
+				go dispatchAlertWebhook(rule, *evt)
+			}
+		}
+	}
+}
+
+func extractHostMetric(hm store.HostMetric, metric string) float64 {
+	switch metric {
+	case "cpu_pct":
+		return hm.CPUPct
+	case "mem_pct":
+		return hm.MemPct
+	case "disk_pct":
+		return hm.DiskPct
+	case "load1":
+		return hm.Load1
+	default:
+		return 0
+	}
+}
+
+func extractContainerMetric(cm store.ContainerMetric, metric string) float64 {
+	switch metric {
+	case "cpu_pct":
+		return cm.CPUPct
+	case "mem_pct":
+		return cm.MemPct
+	case "restart_count":
+		return float64(cm.RestartCount)
+	default:
+		return 0
+	}
+}
+
+func extractAppMetric(am store.AppMetric, metric string) float64 {
+	switch metric {
+	case "p99_ms":
+		return am.LatencyP99Ms
+	case "err_5xx_rate":
+		if am.ReqCount == 0 {
+			return 0
+		}
+		return float64(am.Status5xx) / float64(am.ReqCount) * 100.0
+	case "rps":
+		return am.RPS
+	default:
+		return 0
+	}
+}
+
+func compareValue(val float64, op string, threshold float64) bool {
+	switch op {
+	case "lt":
+		return val < threshold
+	case "eq":
+		return val == threshold
+	default:
+		return val > threshold
+	}
+}
+
+func dispatchAlertWebhook(rule store.AlertRule, evt store.AlertEvent) {
+	var body map[string]any
+	switch rule.ChannelType {
+	case "feishu":
+		body = map[string]any{
+			"msg_type": "text",
+			"content":  map[string]string{"text": "[tinyPass Alert] " + evt.RuleName + ": " + evt.Message},
+		}
+	case "dingtalk":
+		body = map[string]any{
+			"msgtype": "text",
+			"text":    map[string]string{"content": "[tinyPass Alert] " + evt.RuleName + ": " + evt.Message},
+		}
+	case "discord":
+		body = map[string]any{
+			"content": fmt.Sprintf("**[tinyPass Alert]** `%s`: %s", evt.RuleName, evt.Message),
+		}
+	default:
+		body = map[string]any{
+			"source":  "tinypass",
+			"rule":    evt.RuleName,
+			"scope":   evt.Scope,
+			"state":   evt.State,
+			"message": evt.Message,
+			"value":   evt.Value,
+			"ts_sec":  evt.CreatedAt,
+		}
+	}
+	raw, _ := json.Marshal(body)
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Post(rule.WebhookURL, "application/json", bytes.NewReader(raw))
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}

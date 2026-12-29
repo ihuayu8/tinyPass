@@ -1,0 +1,361 @@
+import React, { useEffect, useState } from 'react'
+import { toast } from 'sonner'
+import { Globe, Lock, Network, Plus, Rocket, Save, Trash2 } from 'lucide-react'
+import { api, type PortMapping, type Service } from '@/lib/api'
+import { formatDateTime } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n'
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/overlays'
+
+interface ServiceNetworkTabProps {
+  svc: Service
+  onReload: () => Promise<void>
+  onDeploy: () => Promise<void>
+}
+
+export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTabProps) {
+  const { lang, t } = useI18n()
+
+  // Domain state
+  const [host, setHost] = useState('')
+  const [pathPrefix, setPathPrefix] = useState('/')
+  const [targetPort, setTargetPort] = useState('80')
+  const [targetService, setTargetService] = useState('')
+  const [httpsEnabled, setHttpsEnabled] = useState(true)
+  const [forceHttps, setForceHttps] = useState(true)
+
+  // Port mapping state
+  const [ports, setPorts] = useState<PortMapping[]>(svc.ports ?? [])
+  const [newHostPort, setNewHostPort] = useState('')
+  const [newContainerPort, setNewContainerPort] = useState('80')
+  const [newProto, setNewProto] = useState<'tcp' | 'udp'>('tcp')
+  const [newPublishMode, setNewPublishMode] = useState<'ingress' | 'host'>('ingress')
+  const [savingPorts, setSavingPorts] = useState(false)
+
+  useEffect(() => {
+    setPorts(svc.ports ?? [])
+  }, [svc.id, JSON.stringify(svc.ports)])
+
+  const handleAddDomain = async (e: React.FormEvent) => {
+    e.preventDefault()
+    try {
+      await api.createDomain(svc.id, {
+        host,
+        path_prefix: pathPrefix || '/',
+        target_port: Number(targetPort) || 80,
+        target_service: targetService,
+        https_enabled: httpsEnabled,
+        force_https: forceHttps,
+      })
+      toast.success(lang === 'zh' ? `已绑定域名 ${host} 并热更新至内置反代` : `Bound ${host} to Go reverse proxy`)
+      setHost('')
+      setPathPrefix('/')
+      await onReload()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed')
+    }
+  }
+
+  const handleDeleteDomain = async (domainId: string) => {
+    try {
+      await api.deleteDomain(domainId)
+      toast.success(lang === 'zh' ? '域名已解绑' : 'Domain removed')
+      await onReload()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed')
+    }
+  }
+
+  const handleAddPortRow = (e: React.FormEvent) => {
+    e.preventDefault()
+    const cPort = Number(newContainerPort)
+    const hPort = Number(newHostPort) || 0
+    if (!cPort || cPort < 1 || cPort > 65535) {
+      toast.error(lang === 'zh' ? '请输入有效的容器端口 (1-65535)' : 'Enter a valid container port')
+      return
+    }
+    setPorts((prev) => [
+      ...prev,
+      {
+        host_port: hPort,
+        container_port: cPort,
+        protocol: newProto,
+        publish_mode: newPublishMode,
+      },
+    ])
+    setNewHostPort('')
+  }
+
+  const handleRemovePortRow = (index: number) => {
+    setPorts((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  const handleSavePorts = async (andDeploy: boolean) => {
+    setSavingPorts(true)
+    try {
+      await api.updateService(svc.id, { ports })
+      toast.success(lang === 'zh' ? '端口映射已保存' : 'Port mappings saved')
+      await onReload()
+      if (andDeploy) {
+        await onDeploy()
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to save ports')
+    } finally {
+      setSavingPorts(false)
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Section 1: Reverse Proxy Domains & Auto HTTPS */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Globe className="h-4 w-4 text-sky-400" />
+              {t('svc.boundDomains')}
+            </CardTitle>
+            <CardDescription>{t('svc.boundDomainsDesc')}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {!svc.domains?.length ? (
+              <div className="py-10 text-center text-xs text-muted-foreground">{t('svc.noDomains')}</div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t('svc.colHost')}</TableHead>
+                    <TableHead>{t('svc.colTarget')}</TableHead>
+                    <TableHead>{t('svc.colHttps')}</TableHead>
+                    <TableHead className="text-right">{t('common.action')}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {svc.domains.map((d) => (
+                    <TableRow key={d.id}>
+                      <TableCell className="font-mono font-medium">
+                        {d.host}
+                        {d.path_prefix !== '/' ? d.path_prefix : ''}
+                      </TableCell>
+                      <TableCell className="font-mono text-muted-foreground">
+                        {d.target_service ? `${d.target_service}:` : ':'}
+                        {d.target_port}
+                      </TableCell>
+                      <TableCell>
+                        {d.https_enabled ? (
+                          <div className="space-y-0.5">
+                            <Badge variant={d.tls_status === 'expiring' ? 'warning' : 'success'}>
+                              <Lock className="h-3 w-3" /> {t('svc.autoHttps')} ({d.tls_status})
+                            </Badge>
+                            {d.tls_expires_at > 0 && (
+                              <div className="text-[10px] font-mono text-muted-foreground">
+                                {lang === 'zh' ? '到期：' : 'Exp: '}
+                                {formatDateTime(d.tls_expires_at, lang)}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <Badge variant="outline">{t('svc.httpOnly')}</Badge>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleDeleteDomain(d.id)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>{t('svc.bindDomain')}</CardTitle>
+            <CardDescription>{t('svc.bindDomainDesc')}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleAddDomain} className="space-y-3">
+              <div className="space-y-1.5">
+                <Label>{t('svc.domainHost')}</Label>
+                <Input className="font-mono" placeholder="app.example.com" value={host} onChange={(e) => setHost(e.target.value)} required />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <Label>{t('svc.containerPort')}</Label>
+                  <Input type="number" className="font-mono" value={targetPort} onChange={(e) => setTargetPort(e.target.value)} required />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? '路径前缀' : 'Path Prefix'}</Label>
+                  <Input className="font-mono" placeholder="/" value={pathPrefix} onChange={(e) => setPathPrefix(e.target.value)} />
+                </div>
+              </div>
+              {svc.type === 'compose' && (
+                <div className="space-y-1.5">
+                  <Label>{t('svc.composeSubSvc')}</Label>
+                  <Input className="font-mono" placeholder="web" value={targetService} onChange={(e) => setTargetService(e.target.value)} />
+                </div>
+              )}
+              <div className="flex items-center justify-between pt-1">
+                <Label>{t('svc.enableHttps')}</Label>
+                <Switch checked={httpsEnabled} onCheckedChange={setHttpsEnabled} />
+              </div>
+              <div className="flex items-center justify-between">
+                <Label>{t('svc.forceHttps')}</Label>
+                <Switch checked={forceHttps} onCheckedChange={setForceHttps} />
+              </div>
+              <Button type="submit" size="sm" className="w-full">
+                <Plus className="h-3.5 w-3.5" /> {t('svc.bindBtn')}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Section 2: Direct Port Mapping (Docker Swarm EndpointSpec Ports) */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <Network className="h-4 w-4 text-emerald-400" />
+                {lang === 'zh' ? '端口映射配置（Swarm 端口发布）' : 'Port Mappings (Swarm Published Ports)'}
+              </CardTitle>
+              <CardDescription>
+                {lang === 'zh'
+                  ? '直接将容器端口发布到宿主机（适用于 TCP/UDP、数据库外连或无域名测试访问）。'
+                  : 'Expose container TCP/UDP ports directly via Docker Swarm Ingress Routing Mesh or Host mode.'}
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="outline" disabled={savingPorts} onClick={() => handleSavePorts(false)}>
+                <Save className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存端口' : 'Save'}
+              </Button>
+              <Button size="sm" disabled={savingPorts} onClick={() => handleSavePorts(true)}>
+                <Rocket className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存并更新 Swarm' : 'Save & Rollout'}
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {ports.length === 0 ? (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                {lang === 'zh'
+                  ? '未配置宿主机端口映射（推荐仅通过上方域名反代访问，或按需在右侧添加端口映射）。'
+                  : 'No direct host ports published. Add a mapping on the right if needed.'}
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{lang === 'zh' ? '宿主机发布端口' : 'Published Port'}</TableHead>
+                    <TableHead>{lang === 'zh' ? '容器目标端口' : 'Target Port'}</TableHead>
+                    <TableHead>{lang === 'zh' ? '协议' : 'Protocol'}</TableHead>
+                    <TableHead>{lang === 'zh' ? 'Swarm 模式' : 'Publish Mode'}</TableHead>
+                    <TableHead className="text-right">{t('common.action')}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {ports.map((p, idx) => (
+                    <TableRow key={idx} className="font-mono">
+                      <TableCell className="text-emerald-400 font-medium">
+                        {p.host_port > 0 ? `:${p.host_port}` : lang === 'zh' ? '自动分配' : 'Auto'}
+                      </TableCell>
+                      <TableCell>:{p.container_port}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className="uppercase text-[10px]">{p.protocol || 'tcp'}</Badge>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="secondary" className="text-[10px]">{p.publish_mode || 'ingress'}</Badge>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleRemovePortRow(idx)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>{lang === 'zh' ? '添加端口映射' : 'Add Port Mapping'}</CardTitle>
+            <CardDescription>
+              {lang === 'zh' ? '添加后点击左侧「保存并更新 Swarm」立即生效。' : 'Click "Save & Rollout" to apply to Swarm.'}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleAddPortRow} className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? '宿主机端口' : 'Host Port'}</Label>
+                  <Input
+                    type="number"
+                    className="font-mono"
+                    placeholder="8088"
+                    value={newHostPort}
+                    onChange={(e) => setNewHostPort(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? '容器端口' : 'Container Port'}</Label>
+                  <Input
+                    type="number"
+                    className="font-mono"
+                    placeholder="80"
+                    value={newContainerPort}
+                    onChange={(e) => setNewContainerPort(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? '传输协议' : 'Protocol'}</Label>
+                  <Select value={newProto} onValueChange={(v) => setNewProto(v as 'tcp' | 'udp')}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="tcp">TCP</SelectItem>
+                      <SelectItem value="udp">UDP</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? '发布模式' : 'Mode'}</Label>
+                  <Select value={newPublishMode} onValueChange={(v) => setNewPublishMode(v as 'ingress' | 'host')}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ingress">Ingress (Swarm Mesh)</SelectItem>
+                      <SelectItem value="host">Host (Direct)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <Button type="submit" size="sm" variant="secondary" className="w-full">
+                <Plus className="h-3.5 w-3.5" /> {lang === 'zh' ? '添加到映射列表' : 'Add Port Row'}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  )
+}

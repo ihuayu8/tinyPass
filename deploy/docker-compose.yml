@@ -1,0 +1,31 @@
+services:
+  tinypass:
+    image: tinypass:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: tinypass
+    restart: unless-stopped
+    ports:
+      - "80:80"       # Built-in Go Reverse Proxy (HTTP + ACME HTTP-01)
+      - "443:443"     # Built-in Go Reverse Proxy (Automatic HTTPS)
+      - "8080:8080"   # tinyPass Control Plane Web UI & API
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Keep host & container path identical for consistent Docker Compose bind mounts (DooD)
+      - /var/lib/tinypass:/var/lib/tinypass
+    environment:
+      TINYPASS_MODE: server
+      TINYPASS_DATA_DIR: /var/lib/tinypass
+      TINYPASS_ACME_EMAIL: "${TINYPASS_ACME_EMAIL:-}"
+      # Optional: switch from default embedded SQLite (WAL) to external PostgreSQL
+      # TINYPASS_DB_DSN: "postgres://user:pass@postgres:5432/tinypass?sslmode=disable"
+      # Optional: public URL shown in the remote Agent install command
+      # TINYPASS_PUBLIC_URL: "https://panel.example.com"
+    networks:
+      - tinypass-net
+
+networks:
+  tinypass-net:
+    name: tinypass-net
+    driver: bridge

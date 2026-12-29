@@ -1,0 +1,503 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+
+	"github.com/tinypass/tinypass/internal/crypto"
+)
+
+// Dialect identifies the active relational database backend.
+type Dialect string
+
+const (
+	DialectSQLite   Dialect = "sqlite"
+	DialectPostgres Dialect = "postgres"
+)
+
+// Store wraps SQLite (default WAL) or PostgreSQL with encrypted secret helpers.
+type Store struct {
+	db      *sql.DB
+	dialect Dialect
+	cipher  *crypto.Cipher
+	writeMu sync.Mutex // serializes SQLite writes to eliminate SQLITE_BUSY under burst traffic
+}
+
+// Open connects to either SQLite (empty/sqlite:// DSN) or PostgreSQL (postgres:// DSN)
+// and applies the schema idempotently.
+func Open(dsn, dataDir string, cipher *crypto.Cipher) (*Store, error) {
+	var (
+		driverName string
+		connStr    string
+		dialect    Dialect
+	)
+
+	dsn = strings.TrimSpace(dsn)
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		driverName = "pgx"
+		connStr = dsn
+		dialect = DialectPostgres
+	} else {
+		driverName = "sqlite"
+		dialect = DialectSQLite
+		path := filepath.Join(dataDir, "tinypass.db")
+		if dsn != "" {
+			path = strings.TrimPrefix(dsn, "sqlite://")
+		}
+		if strings.Contains(path, "?") {
+			connStr = path
+		} else {
+			connStr = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path)
+		}
+	}
+
+	db, err := sql.Open(driverName, connStr)
+	if err != nil {
+		return nil, fmt.Errorf("open %s database: %w", dialect, err)
+	}
+
+	if dialect == DialectSQLite {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(4)
+	} else {
+		db.SetMaxOpenConns(20)
+		db.SetMaxIdleConns(5)
+	}
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping %s database: %w", dialect, err)
+	}
+
+	s := &Store{
+		db:      db,
+		dialect: dialect,
+		cipher:  cipher,
+	}
+
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate %s database: %w", dialect, err)
+	}
+
+	return s, nil
+}
+
+// Dialect returns "sqlite" or "postgres".
+func (s *Store) Dialect() Dialect {
+	return s.dialect
+}
+
+// Close closes the underlying database pool.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// rebind converts '?' placeholders into '$1, $2, ...' for PostgreSQL.
+func (s *Store) rebind(query string) string {
+	if s.dialect != DialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	idx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteString(fmt.Sprintf("$%d", idx))
+			idx++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
+func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if s.dialect == DialectSQLite {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+	}
+	return s.db.ExecContext(ctx, s.rebind(query), args...)
+}
+
+func (s *Store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return s.db.QueryContext(ctx, s.rebind(query), args...)
+}
+
+func (s *Store) queryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	return s.db.QueryRowContext(ctx, s.rebind(query), args...)
+}
+
+func (s *Store) encrypt(v string) (string, error) {
+	if s.cipher == nil || v == "" {
+		return v, nil
+	}
+	return s.cipher.Encrypt(v)
+}
+
+func (s *Store) decrypt(v string) string {
+	if s.cipher == nil || v == "" {
+		return v
+	}
+	out, err := s.cipher.Decrypt(v)
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS users (
+			id TEXT PRIMARY KEY,
+			email TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			password_hash TEXT NOT NULL,
+			global_role TEXT NOT NULL DEFAULT 'member',
+			disabled BOOLEAN NOT NULL DEFAULT FALSE,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS api_tokens (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			prefix TEXT NOT NULL,
+			scope TEXT NOT NULL DEFAULT 'full',
+			expires_at BIGINT NOT NULL DEFAULT 0,
+			last_used_at BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS audit_logs (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			user_email TEXT NOT NULL,
+			action TEXT NOT NULL,
+			resource_type TEXT NOT NULL,
+			resource_id TEXT NOT NULL,
+			detail_json TEXT NOT NULL DEFAULT '{}',
+			ip TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS nodes (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			mode TEXT NOT NULL DEFAULT 'remote',
+			host_ip TEXT NOT NULL DEFAULT '',
+			token_hash TEXT NOT NULL DEFAULT '',
+			labels_json TEXT NOT NULL DEFAULT '[]',
+			status TEXT NOT NULL DEFAULT 'offline',
+			agent_version TEXT NOT NULL DEFAULT '',
+			system_info_json TEXT NOT NULL DEFAULT '{}',
+			docker_available BOOLEAN NOT NULL DEFAULT FALSE,
+			last_seen_at BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS projects (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			slug TEXT NOT NULL UNIQUE,
+			description TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS project_members (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL DEFAULT 'developer',
+			created_at BIGINT NOT NULL,
+			UNIQUE(project_id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS environments (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			shared_env_enc TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			UNIQUE(project_id, name)
+		)`,
+		`CREATE TABLE IF NOT EXISTS services (
+			id TEXT PRIMARY KEY,
+			environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+			project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+			node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
+			name TEXT NOT NULL,
+			type TEXT NOT NULL DEFAULT 'app',
+			source_type TEXT NOT NULL DEFAULT 'image',
+			image TEXT NOT NULL DEFAULT '',
+			git_url TEXT NOT NULL DEFAULT '',
+			git_branch TEXT NOT NULL DEFAULT 'main',
+			git_token_enc TEXT NOT NULL DEFAULT '',
+			dockerfile_path TEXT NOT NULL DEFAULT 'Dockerfile',
+			build_context TEXT NOT NULL DEFAULT '.',
+			compose_yaml TEXT NOT NULL DEFAULT '',
+			env_enc TEXT NOT NULL DEFAULT '',
+			volumes_json TEXT NOT NULL DEFAULT '[]',
+			ports_json TEXT NOT NULL DEFAULT '[]',
+			cpu_limit DOUBLE PRECISION NOT NULL DEFAULT 0,
+			mem_limit_mb BIGINT NOT NULL DEFAULT 0,
+			restart_policy TEXT NOT NULL DEFAULT 'unless-stopped',
+			healthcheck_path TEXT NOT NULL DEFAULT '',
+			healthcheck_port INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'idle',
+			container_id TEXT NOT NULL DEFAULT '',
+			current_deployment_id TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_services_project ON services(project_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_services_node ON services(node_id)`,
+		`CREATE TABLE IF NOT EXISTS deployments (
+			id TEXT PRIMARY KEY,
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			node_id TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'queued',
+			trigger_type TEXT NOT NULL DEFAULT 'manual',
+			triggered_by TEXT NOT NULL DEFAULT '',
+			image_tag TEXT NOT NULL DEFAULT '',
+			commit_sha TEXT NOT NULL DEFAULT '',
+			log_path TEXT NOT NULL DEFAULT '',
+			error_msg TEXT NOT NULL DEFAULT '',
+			started_at BIGINT NOT NULL,
+			finished_at BIGINT NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_deployments_service ON deployments(service_id, started_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS domains (
+			id TEXT PRIMARY KEY,
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			node_id TEXT NOT NULL,
+			target_service TEXT NOT NULL DEFAULT '',
+			target_port INTEGER NOT NULL DEFAULT 80,
+			host TEXT NOT NULL UNIQUE,
+			path_prefix TEXT NOT NULL DEFAULT '/',
+			https_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			force_https BOOLEAN NOT NULL DEFAULT TRUE,
+			tls_status TEXT NOT NULL DEFAULT 'none',
+			tls_expires_at BIGINT NOT NULL DEFAULT 0,
+			custom_headers_json TEXT NOT NULL DEFAULT '{}',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_domains_service ON domains(service_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_domains_node ON domains(node_id)`,
+		`CREATE TABLE IF NOT EXISTS host_metrics (
+			node_id TEXT NOT NULL,
+			ts_sec BIGINT NOT NULL,
+			granularity TEXT NOT NULL DEFAULT '1m',
+			cpu_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+			cpu_user DOUBLE PRECISION NOT NULL DEFAULT 0,
+			cpu_sys DOUBLE PRECISION NOT NULL DEFAULT 0,
+			cpu_iowait DOUBLE PRECISION NOT NULL DEFAULT 0,
+			load1 DOUBLE PRECISION NOT NULL DEFAULT 0,
+			load5 DOUBLE PRECISION NOT NULL DEFAULT 0,
+			load15 DOUBLE PRECISION NOT NULL DEFAULT 0,
+			mem_used_bytes BIGINT NOT NULL DEFAULT 0,
+			mem_total_bytes BIGINT NOT NULL DEFAULT 0,
+			mem_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+			swap_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+			disk_used_bytes BIGINT NOT NULL DEFAULT 0,
+			disk_total_bytes BIGINT NOT NULL DEFAULT 0,
+			disk_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+			net_rx_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			net_tx_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			disk_read_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			disk_write_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			PRIMARY KEY (node_id, granularity, ts_sec)
+		)`,
+		`CREATE TABLE IF NOT EXISTS container_metrics (
+			node_id TEXT NOT NULL,
+			service_id TEXT NOT NULL DEFAULT '',
+			container_id TEXT NOT NULL,
+			container_name TEXT NOT NULL,
+			ts_sec BIGINT NOT NULL,
+			granularity TEXT NOT NULL DEFAULT '1m',
+			cpu_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+			mem_bytes BIGINT NOT NULL DEFAULT 0,
+			mem_limit_bytes BIGINT NOT NULL DEFAULT 0,
+			mem_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+			net_rx_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			net_tx_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			block_read_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			block_write_bps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			pids BIGINT NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT '',
+			restart_count INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (node_id, container_id, granularity, ts_sec)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_container_metrics_service ON container_metrics(service_id, granularity, ts_sec)`,
+		`CREATE TABLE IF NOT EXISTS app_metrics (
+			service_id TEXT NOT NULL,
+			domain_id TEXT NOT NULL,
+			node_id TEXT NOT NULL,
+			host TEXT NOT NULL DEFAULT '',
+			ts_sec BIGINT NOT NULL,
+			granularity TEXT NOT NULL DEFAULT '1m',
+			req_count BIGINT NOT NULL DEFAULT 0,
+			rps DOUBLE PRECISION NOT NULL DEFAULT 0,
+			status_2xx BIGINT NOT NULL DEFAULT 0,
+			status_3xx BIGINT NOT NULL DEFAULT 0,
+			status_4xx BIGINT NOT NULL DEFAULT 0,
+			status_5xx BIGINT NOT NULL DEFAULT 0,
+			latency_avg_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+			latency_p50_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+			latency_p95_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+			latency_p99_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+			bytes_in BIGINT NOT NULL DEFAULT 0,
+			bytes_out BIGINT NOT NULL DEFAULT 0,
+			active_conns BIGINT NOT NULL DEFAULT 0,
+			PRIMARY KEY (domain_id, granularity, ts_sec)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_app_metrics_service ON app_metrics(service_id, granularity, ts_sec)`,
+		`CREATE TABLE IF NOT EXISTS uptime_checks (
+			service_id TEXT NOT NULL,
+			domain_id TEXT NOT NULL,
+			ts_sec BIGINT NOT NULL,
+			ok BOOLEAN NOT NULL DEFAULT FALSE,
+			status_code INTEGER NOT NULL DEFAULT 0,
+			latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+			error_msg TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (domain_id, ts_sec)
+		)`,
+		`CREATE TABLE IF NOT EXISTS alert_rules (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			target_id TEXT NOT NULL DEFAULT '*',
+			metric_type TEXT NOT NULL,
+			operator TEXT NOT NULL DEFAULT 'gt',
+			threshold DOUBLE PRECISION NOT NULL DEFAULT 0,
+			duration_sec INTEGER NOT NULL DEFAULT 60,
+			cooldown_sec INTEGER NOT NULL DEFAULT 300,
+			channel_type TEXT NOT NULL DEFAULT 'webhook',
+			webhook_url_enc TEXT NOT NULL DEFAULT '',
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			last_fired_at BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS alert_events (
+			id TEXT PRIMARY KEY,
+			rule_id TEXT NOT NULL,
+			rule_name TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			severity TEXT NOT NULL DEFAULT 'warning',
+			state TEXT NOT NULL DEFAULT 'firing',
+			message TEXT NOT NULL,
+			value DOUBLE PRECISION NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL,
+			resolved_at BIGINT NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS registries (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			server_url TEXT NOT NULL,
+			username TEXT NOT NULL DEFAULT '',
+			password_enc TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS backup_storages (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			type TEXT NOT NULL DEFAULT 's3',
+			endpoint TEXT NOT NULL DEFAULT '',
+			region TEXT NOT NULL DEFAULT 'auto',
+			bucket TEXT NOT NULL DEFAULT '',
+			prefix TEXT NOT NULL DEFAULT 'tinypass/',
+			access_key TEXT NOT NULL DEFAULT '',
+			secret_key_enc TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS backup_policies (
+			id TEXT PRIMARY KEY,
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			storage_id TEXT NOT NULL DEFAULT '',
+			interval_hours INTEGER NOT NULL DEFAULT 24,
+			retention_count INTEGER NOT NULL DEFAULT 7,
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			last_run_at BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS backup_records (
+			id TEXT PRIMARY KEY,
+			policy_id TEXT NOT NULL DEFAULT '',
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			storage_id TEXT NOT NULL DEFAULT '',
+			filename TEXT NOT NULL,
+			local_path TEXT NOT NULL DEFAULT '',
+			remote_key TEXT NOT NULL DEFAULT '',
+			size_bytes BIGINT NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'running',
+			error_msg TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			finished_at BIGINT NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_backup_records_service ON backup_records(service_id, created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS system_settings (
+			key TEXT PRIMARY KEY,
+			value_enc TEXT NOT NULL DEFAULT '',
+			updated_at BIGINT NOT NULL
+		)`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := s.exec(ctx, stmt); err != nil {
+			return fmt.Errorf("exec migration: %w\nSQL: %s", err, stmt)
+		}
+	}
+
+	// Phase 2 & 3 idempotent column upgrades for existing SQLite / PostgreSQL databases
+	alters := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"services", "registry_id", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "webhook_token", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "auto_deploy", "BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"services", "zero_downtime", "BOOLEAN NOT NULL DEFAULT TRUE"},
+		{"services", "db_engine", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "db_name", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "db_user", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "db_password_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "replicas", "INTEGER NOT NULL DEFAULT 1"},
+		{"services", "command", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "workdir", "TEXT NOT NULL DEFAULT ''"},
+		{"services", "cpu_reservation", "DOUBLE PRECISION NOT NULL DEFAULT 0"},
+		{"services", "mem_reservation_mb", "BIGINT NOT NULL DEFAULT 0"},
+		{"services", "update_order", "TEXT NOT NULL DEFAULT 'start-first'"},
+		{"services", "healthcheck_interval", "INTEGER NOT NULL DEFAULT 30"},
+		{"services", "custom_labels_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"services", "file_mounts_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "totp_secret_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "totp_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"},
+	}
+	for _, a := range alters {
+		s.ensureColumn(ctx, a.table, a.col, a.def)
+	}
+	_, _ = s.exec(ctx, `CREATE INDEX IF NOT EXISTS idx_services_webhook ON services(webhook_token)`)
+	return nil
+}
+
+func (s *Store) ensureColumn(ctx context.Context, table, col, def string) {
+	if s.dialect == DialectPostgres {
+		_, _ = s.exec(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s`, table, col, def))
+		return
+	}
+	// SQLite: ignore duplicate column error safely
+	_, _ = s.exec(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, def))
+}

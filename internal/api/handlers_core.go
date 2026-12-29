@@ -1,0 +1,979 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/tinypass/tinypass/internal/auth"
+	"github.com/tinypass/tinypass/internal/crypto"
+	"github.com/tinypass/tinypass/internal/store"
+)
+
+var slugCleanRe = regexp.MustCompile(`[^a-z0-9-]+`)
+
+func makeSlug(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	s = slugCleanRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		s = "project"
+	}
+	return s
+}
+
+// ---- Health & Auth ----
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	localNode, _ := s.store.GetLocalNode(r.Context())
+	dockerOK := false
+	if localNode != nil {
+		dockerOK = localNode.DockerAvailable
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":           "ok",
+		"version":          s.version,
+		"db_dialect":       s.store.Dialect(),
+		"docker_available": dockerOK,
+		"proxy_enabled":    s.cfg.EnableProxy,
+	})
+}
+
+func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+	n, err := s.store.CountUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"needs_setup": n == 0,
+		"db_dialect":  s.store.Dialect(),
+		"version":     s.version,
+	})
+}
+
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	n, err := s.store.CountUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n > 0 {
+		writeErr(w, http.StatusConflict, "setup already completed")
+		return
+	}
+	var req struct {
+		Email    string `json:"email"`
+		Name     string `json:"name"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Email == "" || len(req.Password) < 8 {
+		writeErr(w, http.StatusBadRequest, "valid email and password (min 8 chars) required")
+		return
+	}
+	if req.Name == "" {
+		req.Name = strings.Split(req.Email, "@")[0]
+	}
+	hash, err := crypto.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to hash password")
+		return
+	}
+	u := &store.User{
+		Email:        req.Email,
+		Name:         req.Name,
+		PasswordHash: hash,
+		GlobalRole:   "owner",
+	}
+	if err := s.store.CreateUser(r.Context(), u); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tok, err := s.auth.IssueSession(w, u, r.TLS != nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to issue session")
+		return
+	}
+	s.store.RecordAudit(r.Context(), store.AuditLog{
+		UserID: u.ID, UserEmail: u.Email, Action: "auth.setup", ResourceType: "user", ResourceID: u.ID, IP: clientIP(r),
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u, "token": tok})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	u, err := s.store.GetUserByEmail(r.Context(), strings.ToLower(strings.TrimSpace(req.Email)))
+	if err != nil || !crypto.VerifyPassword(req.Password, u.PasswordHash) {
+		writeErr(w, http.StatusUnauthorized, "invalid email or password")
+		return
+	}
+	if u.Disabled {
+		writeErr(w, http.StatusForbidden, "account is disabled")
+		return
+	}
+	if u.TOTPEnabled {
+		if strings.TrimSpace(req.TOTPCode) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"requires_2fa": true})
+			return
+		}
+		if !auth.VerifyTOTP(u.TOTPSecret, req.TOTPCode) {
+			writeErr(w, http.StatusUnauthorized, "invalid 2FA code")
+			return
+		}
+	}
+	tok, err := s.auth.IssueSession(w, u, r.TLS != nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to issue session")
+		return
+	}
+	s.store.RecordAudit(r.Context(), store.AuditLog{
+		UserID: u.ID, UserEmail: u.Email, Action: "auth.login", ResourceType: "user", ResourceID: u.ID, IP: clientIP(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"user": u, "token": tok})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.auth.ClearSession(w)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":       u,
+		"db_dialect": s.store.Dialect(),
+		"version":    s.version,
+	})
+}
+
+// ---- Users, API Tokens & Audit ----
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	users, err := s.store.ListUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	if !auth.IsAdmin(actor) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	var req struct {
+		Email      string `json:"email"`
+		Name       string `json:"name"`
+		Password   string `json:"password"`
+		GlobalRole string `json:"global_role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	if req.Email == "" || len(req.Password) < 8 {
+		writeErr(w, http.StatusBadRequest, "email and password (min 8 chars) required")
+		return
+	}
+	if req.GlobalRole == "" {
+		req.GlobalRole = "member"
+	}
+	if req.GlobalRole == "owner" && !auth.IsOwner(actor) {
+		writeErr(w, http.StatusForbidden, "only owner can create another owner")
+		return
+	}
+	hash, err := crypto.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "hash error")
+		return
+	}
+	u := &store.User{
+		Email:        req.Email,
+		Name:         strings.TrimSpace(req.Name),
+		PasswordHash: hash,
+		GlobalRole:   req.GlobalRole,
+	}
+	if u.Name == "" {
+		u.Name = strings.Split(u.Email, "@")[0]
+	}
+	if err := s.store.CreateUser(r.Context(), u); err != nil {
+		writeErr(w, http.StatusConflict, "user already exists or invalid")
+		return
+	}
+	s.audit(r, "user.create", "user", u.ID, map[string]any{"email": u.Email, "role": u.GlobalRole})
+	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	if !auth.IsAdmin(actor) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	var req struct {
+		GlobalRole string `json:"global_role"`
+		Disabled   bool   `json:"disabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if id == actor.ID && req.Disabled {
+		writeErr(w, http.StatusBadRequest, "cannot disable your own account")
+		return
+	}
+	if err := s.store.UpdateUserRoleAndStatus(r.Context(), id, req.GlobalRole, req.Disabled); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "user.update", "user", id, map[string]any{"role": req.GlobalRole, "disabled": req.Disabled})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
+	if !auth.IsOwner(actor) {
+		writeErr(w, http.StatusForbidden, "owner permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if id == actor.ID {
+		writeErr(w, http.StatusBadRequest, "cannot delete yourself")
+		return
+	}
+	if err := s.store.DeleteUser(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "user.delete", "user", id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	list, err := s.store.ListAPITokens(r.Context(), u.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	var req struct {
+		Name          string `json:"name"`
+		ExpiresInDays int    `json:"expires_in_days"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	rawHex, err := crypto.RandomToken(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	plain := "tp_" + rawHex
+	var exp int64
+	if req.ExpiresInDays > 0 {
+		exp = time.Now().Add(time.Duration(req.ExpiresInDays) * 24 * time.Hour).Unix()
+	}
+	tok := &store.APIToken{
+		UserID:    u.ID,
+		Name:      strings.TrimSpace(req.Name),
+		TokenHash: crypto.HashToken(plain),
+		Prefix:    plain[:10],
+		Scope:     "full",
+		ExpiresAt: exp,
+	}
+	if tok.Name == "" {
+		tok.Name = "CLI / CI Token"
+	}
+	if err := s.store.CreateAPIToken(r.Context(), tok); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "token.create", "api_token", tok.ID, map[string]any{"name": tok.Name})
+	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "plaintext": plain})
+}
+
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	if err := s.store.DeleteAPIToken(r.Context(), chi.URLParam(r, "id"), u.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	logs, err := s.store.ListAuditLogs(r.Context(), 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, logs)
+}
+
+// ---- Multi-Server Nodes ----
+
+type nodeWithMetrics struct {
+	store.Node
+	LiveMetrics    *store.HostMetric `json:"live_metrics,omitempty"`
+	ContainerCount int               `json:"container_count"`
+	RunningCount   int               `json:"running_containers"`
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.store.ListNodes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	snap := s.monitor.Snapshot()
+	out := make([]nodeWithMetrics, 0, len(nodes))
+	for _, n := range nodes {
+		item := nodeWithMetrics{Node: n}
+		if hm, ok := snap.Hosts[n.ID]; ok {
+			hmCopy := hm
+			item.LiveMetrics = &hmCopy
+		}
+		for _, c := range snap.Containers {
+			if c.NodeID == n.ID {
+				item.ContainerCount++
+				if c.Status == "running" {
+					item.RunningCount++
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	var req struct {
+		Name   string   `json:"name"`
+		HostIP string   `json:"host_ip"`
+		Labels []string `json:"labels"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeErr(w, http.StatusBadRequest, "node name is required")
+		return
+	}
+	plainToken, err := crypto.RandomToken(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	node := &store.Node{
+		Name:      req.Name,
+		Mode:      "remote",
+		HostIP:    strings.TrimSpace(req.HostIP),
+		TokenHash: crypto.HashToken(plainToken),
+		Labels:    req.Labels,
+		Status:    "offline",
+	}
+	if err := s.store.CreateNode(r.Context(), node); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	serverURL := s.cfg.PublicURL
+	if serverURL == "" {
+		scheme := "http"
+		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+			scheme = "https"
+		}
+		serverURL = fmt.Sprintf("%s://%s", scheme, r.Host)
+	}
+
+	installCmd := fmt.Sprintf(
+		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n  tinypass:latest",
+		serverURL, plainToken,
+	)
+
+	s.audit(r, "node.create", "node", node.ID, map[string]any{"name": node.Name, "host_ip": node.HostIP})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"node":            node,
+		"agent_token":     plainToken,
+		"install_command": installCmd,
+	})
+}
+
+func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
+	node, err := s.store.GetNodeByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	snap := s.monitor.Snapshot()
+	item := nodeWithMetrics{Node: *node}
+	if hm, ok := snap.Hosts[node.ID]; ok {
+		hmCopy := hm
+		item.LiveMetrics = &hmCopy
+	}
+	for _, c := range snap.Containers {
+		if c.NodeID == node.ID {
+			item.ContainerCount++
+			if c.Status == "running" {
+				item.RunningCount++
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if id == s.hub.LocalNodeID() {
+		writeErr(w, http.StatusBadRequest, "cannot delete local control-plane node")
+		return
+	}
+	if err := s.store.DeleteNode(r.Context(), id); err != nil {
+		writeErr(w, http.StatusConflict, "cannot delete node while services are still assigned to it")
+		return
+	}
+	s.audit(r, "node.delete", "node", id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handlePruneNode(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	res, err := s.hub.PruneNode(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.audit(r, "node.prune", "node", id, map[string]any{"reclaimed": res.SpaceReclaimed})
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ---- Projects & Project Members ----
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	list, err := s.store.ListProjectsForUser(r.Context(), u.ID, u.GlobalRole)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	if !auth.IsAdmin(u) {
+		writeErr(w, http.StatusForbidden, "admin permission required to create projects")
+		return
+	}
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeErr(w, http.StatusBadRequest, "project name is required")
+		return
+	}
+	p := &store.Project{
+		Name:        req.Name,
+		Slug:        makeSlug(req.Name) + "-" + strings.ToLower(store.NewID()[20:]),
+		Description: strings.TrimSpace(req.Description),
+		CreatedBy:   u.ID,
+	}
+	env, err := s.store.CreateProject(r.Context(), p)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "project.create", "project", p.ID, map[string]any{"name": p.Name})
+	writeJSON(w, http.StatusCreated, map[string]any{"project": p, "environment": env})
+}
+
+func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	if !s.auth.CanReadProject(r.Context(), u, id) {
+		writeErr(w, http.StatusForbidden, "no access to this project")
+		return
+	}
+	p, err := s.store.GetProjectByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	envs, _ := s.store.ListEnvironments(r.Context(), id)
+	services, _ := s.store.ListServicesByProject(r.Context(), id)
+	members, _ := s.store.ListProjectMembers(r.Context(), id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project":      p,
+		"environments": envs,
+		"services":     services,
+		"members":      members,
+	})
+}
+
+func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	if !s.auth.CanWriteProject(r.Context(), u, id) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.UpdateProject(r.Context(), id, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	services, _ := s.store.ListServicesByProject(r.Context(), id)
+	for _, sv := range services {
+		_ = s.hub.ServiceAction(r.Context(), &sv, "remove")
+	}
+	if err := s.store.DeleteProject(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "project.delete", "project", id, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleListProjectMembers(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	if !s.auth.CanReadProject(r.Context(), u, id) {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	list, err := s.store.ListProjectMembers(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleUpsertProjectMember(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	projectID := chi.URLParam(r, "id")
+	var req struct {
+		UserID string `json:"user_id"`
+		Role   string `json:"role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Role != "developer" && req.Role != "viewer" {
+		req.Role = "developer"
+	}
+	if err := s.store.UpsertProjectMember(r.Context(), projectID, req.UserID, req.Role); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "project.member.upsert", "project", projectID, map[string]any{"user_id": req.UserID, "role": req.Role})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (s *Server) handleRemoveProjectMember(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	projectID := chi.URLParam(r, "id")
+	userID := chi.URLParam(r, "userId")
+	if err := s.store.RemoveProjectMember(r.Context(), projectID, userID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+// ---- Services, Deployments & Domains ----
+
+func (s *Server) handleListAllServices(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	nodeID := r.URL.Query().Get("node_id")
+	projectID := r.URL.Query().Get("project_id")
+
+	var (
+		list []store.Service
+		err  error
+	)
+	if projectID != "" {
+		if !s.auth.CanReadProject(r.Context(), u, projectID) {
+			writeErr(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		list, err = s.store.ListServicesByProject(r.Context(), projectID)
+	} else {
+		all, aerr := s.store.ListAllServices(r.Context(), nodeID)
+		err = aerr
+		for _, sv := range all {
+			if s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
+				list = append(list, sv)
+			}
+		}
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []store.Service{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	projectID := chi.URLParam(r, "id")
+	if !s.auth.CanWriteProject(r.Context(), u, projectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	var req store.Service
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeErr(w, http.StatusBadRequest, "service name is required")
+		return
+	}
+	env, err := s.store.GetDefaultEnvironment(r.Context(), projectID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "project environment not found")
+		return
+	}
+	req.ProjectID = projectID
+	req.EnvironmentID = env.ID
+	if req.NodeID == "" {
+		req.NodeID = s.hub.LocalNodeID()
+	}
+	if err := s.store.CreateService(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "service.create", "service", req.ID, map[string]any{"name": req.Name, "type": req.Type, "node_id": req.NodeID})
+	writeJSON(w, http.StatusCreated, req)
+}
+
+func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if sv.WebhookToken == "" {
+		if tok, err := s.store.EnsureWebhookToken(r.Context(), sv.ID); err == nil {
+			sv.WebhookToken = tok
+		}
+	}
+	writeJSON(w, http.StatusOK, sv)
+}
+
+func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	existing, err := s.store.GetServiceByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, existing.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	req := *existing
+	prevGitToken := existing.GitToken
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.ID = existing.ID
+	req.ProjectID = existing.ProjectID
+	req.EnvironmentID = existing.EnvironmentID
+	if req.NodeID == "" {
+		req.NodeID = existing.NodeID
+	}
+	if req.Name == "" {
+		req.Name = existing.Name
+	}
+	if req.GitToken == "" {
+		req.GitToken = prevGitToken
+	}
+	if req.Replicas <= 0 {
+		req.Replicas = existing.Replicas
+		if req.Replicas <= 0 {
+			req.Replicas = 1
+		}
+	}
+	if err := s.store.UpdateService(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "service.update", "service", id, map[string]any{"name": req.Name})
+	updated, _ := s.store.GetServiceByID(r.Context(), id)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	_ = s.hub.ServiceAction(r.Context(), sv, "remove")
+	if err := s.store.DeleteService(r.Context(), sv.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
+	s.audit(r, "service.delete", "service", sv.ID, map[string]any{"name": sv.Name})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleDeployService(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	dep, err := s.queue.Enqueue(r.Context(), sv, "manual", u.Email)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	s.audit(r, "service.deploy", "service", sv.ID, map[string]any{"deployment_id": dep.ID})
+	writeJSON(w, http.StatusAccepted, dep)
+}
+
+func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	action := chi.URLParam(r, "action")
+	if err := s.hub.ServiceAction(r.Context(), sv, action); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	nextStatus := sv.Status
+	switch action {
+	case "start", "restart":
+		nextStatus = "running"
+	case "stop":
+		nextStatus = "stopped"
+	}
+	_ = s.store.UpdateServiceRuntime(r.Context(), sv.ID, nextStatus, sv.ContainerID, "")
+	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
+	s.audit(r, "service."+action, "service", sv.ID, nil)
+	writeJSON(w, http.StatusOK, map[string]string{"status": nextStatus})
+}
+
+func (s *Server) handleListServiceDeployments(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	list, err := s.store.ListDeployments(r.Context(), sv.ID, 30)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleListRecentDeployments(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListDeployments(r.Context(), "", 20)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleListServiceDomains(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	domains, err := s.store.ListDomainsByService(r.Context(), sv.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, domains)
+}
+
+func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	var req store.Domain
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Host = strings.ToLower(strings.TrimSpace(req.Host))
+	if req.Host == "" {
+		writeErr(w, http.StatusBadRequest, "domain host is required")
+		return
+	}
+	req.ServiceID = sv.ID
+	req.NodeID = sv.NodeID
+	if err := s.store.CreateDomain(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusConflict, "domain already exists or invalid")
+		return
+	}
+	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
+	s.audit(r, "domain.create", "domain", req.ID, map[string]any{"host": req.Host, "service_id": sv.ID})
+	writeJSON(w, http.StatusCreated, req)
+}
+
+func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	dom, err := s.store.GetDomainByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	sv, err := s.store.GetServiceByID(r.Context(), dom.ServiceID)
+	if err == nil && !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	if err := s.store.DeleteDomain(r.Context(), dom.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.hub.SyncNodeRoutes(r.Context(), dom.NodeID)
+	s.audit(r, "domain.delete", "domain", dom.ID, map[string]any{"host": dom.Host})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}

@@ -1,0 +1,159 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/tinypass/tinypass/internal/agent"
+	"github.com/tinypass/tinypass/internal/api"
+	"github.com/tinypass/tinypass/internal/auth"
+	"github.com/tinypass/tinypass/internal/backup"
+	"github.com/tinypass/tinypass/internal/config"
+	"github.com/tinypass/tinypass/internal/crypto"
+	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/hub"
+	"github.com/tinypass/tinypass/internal/monitor"
+	"github.com/tinypass/tinypass/internal/proxy"
+	"github.com/tinypass/tinypass/internal/queue"
+	"github.com/tinypass/tinypass/internal/store"
+	"github.com/tinypass/tinypass/web"
+)
+
+var version = "0.1.0"
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Error("load config failed", "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	dockerClient := docker.NewClient(cfg.DockerSocket)
+	dockerExec := docker.NewExecutor(dockerClient, cfg.DataDir, cfg.NetworkName)
+
+	var proxyEngine *proxy.Engine
+	if cfg.EnableProxy {
+		proxyEngine = proxy.NewEngine(cfg.HTTPAddr, cfg.HTTPSAddr, cfg.ACMEEmail, cfg.ACMEStaging, cfg.DataDir, logger)
+	}
+
+	if cfg.Mode == config.ModeAgent {
+		logger.Info("starting tinyPass in AGENT mode", "version", version, "server", cfg.ServerURL)
+		runner := agent.NewRunner(cfg, version, dockerExec, proxyEngine, logger)
+		if err := runner.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error("agent exited with error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// ---- Control Plane (Server) Mode ----
+	cipher, err := crypto.NewCipher(cfg.SecretKey)
+	if err != nil {
+		logger.Error("init cipher failed", "err", err)
+		os.Exit(1)
+	}
+
+	st, err := store.Open(cfg.DBDSN, cfg.DataDir, cipher)
+	if err != nil {
+		logger.Error("open store failed", "err", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	if err := st.RecoverInterruptedDeployments(ctx); err != nil {
+		logger.Warn("recover interrupted deployments warning", "err", err)
+	}
+
+	collector := monitor.NewNodeCollector(dockerClient)
+	sysInfo, _, dockerAvail := collector.CollectSystemInfo(ctx)
+	localNode, err := st.EnsureLocalNode(ctx, cfg.NodeName, version, sysInfo, dockerAvail)
+	if err != nil {
+		logger.Error("register local node failed", "err", err)
+		os.Exit(1)
+	}
+
+	authSvc := auth.NewService(st, cfg.SecretKey)
+	nodeHub := hub.New(st, localNode.ID, dockerExec, proxyEngine, logger)
+
+	var proxySrc monitor.ProxyTelemetrySource
+	if proxyEngine != nil {
+		proxySrc = proxyEngine
+	}
+	monSvc := monitor.NewService(st, localNode.ID, collector, proxySrc, version, logger)
+	nodeHub.SetMetricsIngester(monSvc)
+	monSvc.Start(ctx)
+
+	deployQueue := queue.NewManager(st, nodeHub, cfg.DataDir, cfg.BuildWorkers, logger)
+	deployQueue.Start(ctx)
+
+	backupSvc := backup.NewService(st, dockerExec, cfg.DataDir, logger)
+	backupSvc.Start(ctx)
+
+	if dockerAvail {
+		go func() {
+			swCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			if err := dockerClient.EnsureSwarm(swCtx); err != nil {
+				logger.Warn("docker swarm auto-init skipped", "err", err)
+			}
+		}()
+	}
+
+	// Start built-in Go reverse proxy, apply saved ACME/DNS-01 settings & hydrate existing routes
+	if proxyEngine != nil {
+		savedSettings := st.GetAllSettings(ctx)
+		if savedSettings["acme_email"] != "" || savedSettings["dns01_provider"] != "" {
+			proxyEngine.ConfigureACME(savedSettings["acme_email"], savedSettings["dns01_provider"], savedSettings["cf_api_token"])
+		}
+		_ = nodeHub.SyncNodeRoutes(ctx, localNode.ID)
+		go func() {
+			if err := proxyEngine.Start(ctx); err != nil {
+				logger.Warn("reverse proxy listener stopped", "err", err)
+			}
+		}()
+	}
+
+	webFS, err := web.Assets()
+	if err != nil {
+		logger.Warn("embedded frontend assets unavailable", "err", err)
+	}
+
+	apiServer := api.NewServer(cfg, version, st, authSvc, nodeHub, deployQueue, monSvc, backupSvc, proxyEngine, webFS, logger)
+	httpSrv := &http.Server{
+		Addr:              cfg.PanelAddr,
+		Handler:           apiServer.Router(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	go func() {
+		logger.Info("tinyPass control plane ready",
+			"version", version,
+			"panel_addr", cfg.PanelAddr,
+			"db", st.Dialect(),
+			"docker", dockerAvail,
+			"proxy", cfg.EnableProxy,
+			"local_node", localNode.ID,
+		)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("panel server failed", "err", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	logger.Info("shutting down tinyPass gracefully...")
+	shCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shCtx)
+}

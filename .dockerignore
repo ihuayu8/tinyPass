@@ -1,0 +1,16 @@
+.git
+.github
+bin
+data
+docs
+*.db
+*.db-shm
+*.db-wal
+.secret_key
+.env
+.env.*
+web/node_modules
+web/dist
+web/.vite
+*.tsbuildinfo
+.DS_Store
