@@ -15,18 +15,20 @@ type Envelope struct {
 }
 
 const (
-	MsgHeartbeat      = "heartbeat"
-	MsgMetricsBatch   = "metrics_batch"
-	MsgContainerEvent = "container_event"
-	MsgSyncRoutes     = "sync_routes"
-	MsgDeployService  = "deploy_service"
-	MsgDeployLog      = "deploy_log"
-	MsgServiceAction  = "service_action"
-	MsgListTasks      = "list_tasks"
-	MsgPruneNode      = "prune_node"
-	MsgFetchLogs      = "fetch_logs"
-	MsgUpdateAgent    = "update_agent"
-	MsgCommandResult  = "command_result"
+	MsgHeartbeat       = "heartbeat"
+	MsgMetricsBatch    = "metrics_batch"
+	MsgContainerEvent  = "container_event"
+	MsgSyncRoutes      = "sync_routes"
+	MsgDeployService   = "deploy_service"
+	MsgDeployLog       = "deploy_log"
+	MsgServiceAction   = "service_action"
+	MsgListTasks       = "list_tasks"
+	MsgPruneNode       = "prune_node"
+	MsgFetchLogs       = "fetch_logs"
+	MsgUpdateAgent     = "update_agent"
+	MsgDiscoverApps    = "discover_apps"
+	MsgRemoveAppSource = "remove_app_source"
+	MsgCommandResult   = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
 	MsgTerminalOpen   = "term_open"
@@ -114,6 +116,13 @@ type TerminalClosePayload struct {
 
 type UpdateAgentPayload struct {
 	Image string `json:"image"`
+}
+
+type RemoveAppSourcePayload struct {
+	Kind           string   `json:"kind"`
+	ContainerIDs   []string `json:"container_ids,omitempty"`
+	SwarmServiceID string   `json:"swarm_service_id,omitempty"`
+	SwarmName      string   `json:"swarm_name,omitempty"`
 }
 
 type CommandResultPayload struct {

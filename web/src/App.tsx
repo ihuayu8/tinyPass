@@ -15,6 +15,7 @@ import { AlertsPage } from '@/pages/AlertsPage'
 import { UsersPage } from '@/pages/UsersPage'
 import { RegistriesPage } from '@/pages/RegistriesPage'
 import { TemplatesPage } from '@/pages/TemplatesPage'
+import { MigratePage } from '@/pages/MigratePage'
 import { SettingsPage } from '@/pages/SettingsPage'
 
 function AppRoutes() {
@@ -85,6 +86,7 @@ function AppRoutes() {
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/projects/:id" element={<ProjectDetailPage />} />
             <Route path="/templates" element={<TemplatesPage />} />
+            <Route path="/migrate" element={<MigratePage />} />
             <Route path="/services/:id" element={<ServiceDetailPage />} />
             <Route path="/monitoring" element={<MonitoringPage />} />
             <Route path="/alerts" element={<AlertsPage />} />

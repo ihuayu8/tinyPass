@@ -315,6 +315,33 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true, Lines: lines, ImageTag: p.Image})
 
+	case hub.MsgDiscoverApps:
+		apps, err := r.exec.DiscoverHostApps(ctx)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(apps)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgRemoveAppSource:
+		var p hub.RemoveAppSourcePayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		app := &docker.DiscoveredApp{
+			Kind:           p.Kind,
+			ContainerIDs:   p.ContainerIDs,
+			SwarmServiceID: p.SwarmServiceID,
+			SwarmName:      p.SwarmName,
+		}
+		if err := r.exec.RemoveDiscoveredApp(ctx, app); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
+
 	case hub.MsgPruneNode:
 		res, err := r.exec.Client().SystemPrune(ctx)
 		if err != nil {

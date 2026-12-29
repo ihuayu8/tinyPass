@@ -510,6 +510,46 @@ export interface AISessionDetail {
   cursor: number
 }
 
+export type MigratedAppKind = 'compose' | 'container' | 'swarm'
+
+export interface DiscoveredContainer {
+  id: string
+  name: string
+  image: string
+  state: string
+  service?: string
+}
+
+export interface DiscoveredApp {
+  key: string
+  kind: MigratedAppKind
+  name: string
+  status: 'running' | 'stopped' | 'partial' | string
+  image?: string
+  service_count: number
+  containers?: DiscoveredContainer[]
+  compose_yaml?: string
+  env_vars?: string
+  volumes?: VolumeMount[]
+  ports?: PortMapping[]
+  command?: string
+  workdir?: string
+  replicas?: number
+  cpu_limit?: number
+  mem_limit_mb?: number
+  restart_policy?: string
+  custom_labels?: Record<string, string>
+  warnings?: string[]
+}
+
+export interface MigrateImportResult {
+  key: string
+  ok: boolean
+  error?: string
+  service?: Service
+  deployment?: Deployment
+}
+
 class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -633,6 +673,13 @@ export const api = {
   updateNodeAgent: (id: string) =>
     request<{ status: string; image: string; lines: string[] }>(`/api/v1/nodes/${id}/update-agent`, {
       method: 'POST',
+    }),
+  scanMigrateApps: (nodeId: string) =>
+    request<{ node_id: string; apps: DiscoveredApp[] }>(`/api/v1/nodes/${nodeId}/migrate/scan`),
+  importMigrateApps: (nodeId: string, body: { project_id: string; items: { key: string; name?: string }[] }) =>
+    request<{ project_id: string; node_id: string; results: MigrateImportResult[] }>(`/api/v1/nodes/${nodeId}/migrate/import`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 
   // Registries

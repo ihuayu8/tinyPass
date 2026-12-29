@@ -11,6 +11,7 @@ require (
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/oklog/ulid/v2 v2.1.2
 	github.com/shirou/gopsutil/v4 v4.26.11
+	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/crypto v0.62.0
 	modernc.org/sqlite v1.64.0
 )

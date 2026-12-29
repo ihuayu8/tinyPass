@@ -224,6 +224,10 @@ func (c *Client) ResolveContainerIP(ctx context.Context, idOrName, networkName s
 type ContainerFullInspect struct {
 	ID     string `json:"Id"`
 	Name   string `json:"Name"`
+	State  struct {
+		Status  string `json:"Status"`
+		Running bool   `json:"Running"`
+	} `json:"State"`
 	Config struct {
 		Image        string              `json:"Image"`
 		Env          []string            `json:"Env"`
@@ -231,6 +235,11 @@ type ContainerFullInspect struct {
 		User         string              `json:"User"`
 		Hostname     string              `json:"Hostname"`
 		ExposedPorts map[string]struct{} `json:"ExposedPorts"`
+		Cmd          []string            `json:"Cmd"`
+		Entrypoint   []string            `json:"Entrypoint"`
+		WorkingDir   string              `json:"WorkingDir"`
+		Tty          bool                `json:"Tty"`
+		OpenStdin    bool                `json:"OpenStdin"`
 	} `json:"Config"`
 	HostConfig struct {
 		Binds        []string `json:"Binds"`
@@ -242,13 +251,15 @@ type ContainerFullInspect struct {
 			Name              string `json:"Name"`
 			MaximumRetryCount int    `json:"MaximumRetryCount"`
 		} `json:"RestartPolicy"`
-		NetworkMode string   `json:"NetworkMode"`
-		ExtraHosts  []string `json:"ExtraHosts"`
-		Privileged  bool     `json:"Privileged"`
-		CapAdd      []string `json:"CapAdd"`
-		SecurityOpt []string `json:"SecurityOpt"`
-		Memory      int64    `json:"Memory"`
-		NanoCpus    int64    `json:"NanoCpus"`
+		NetworkMode       string   `json:"NetworkMode"`
+		ExtraHosts        []string `json:"ExtraHosts"`
+		Privileged        bool     `json:"Privileged"`
+		CapAdd            []string `json:"CapAdd"`
+		SecurityOpt       []string `json:"SecurityOpt"`
+		Memory            int64    `json:"Memory"`
+		MemoryReservation int64    `json:"MemoryReservation"`
+		NanoCpus          int64    `json:"NanoCpus"`
+		CpuShares         int64    `json:"CpuShares"`
 	} `json:"HostConfig"`
 	Mounts []struct {
 		Type        string `json:"Type"`
@@ -262,6 +273,15 @@ type ContainerFullInspect struct {
 			Aliases []string `json:"Aliases"`
 		} `json:"Networks"`
 	} `json:"NetworkSettings"`
+}
+
+// ImageExists reports whether an image reference is already present in the local Docker daemon.
+func (c *Client) ImageExists(ctx context.Context, ref string) bool {
+	if strings.TrimSpace(ref) == "" {
+		return false
+	}
+	var out map[string]any
+	return c.doJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil, &out) == nil
 }
 
 // InspectContainerFull fetches detailed container configuration for recreation.

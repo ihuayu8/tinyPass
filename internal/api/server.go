@@ -161,6 +161,10 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/{id}/prune", s.handlePruneNode)
 			r.Post("/nodes/{id}/update-agent", s.handleUpdateNodeAgent)
 
+			// Host application migration (import docker run / compose / swarm workloads)
+			r.Get("/nodes/{id}/migrate/scan", s.handleDiscoverMigrateApps)
+			r.Post("/nodes/{id}/migrate/import", s.handleImportMigrateApps)
+
 			// Projects & Members
 			r.Get("/projects", s.handleListProjects)
 			r.Post("/projects", s.handleCreateProject)

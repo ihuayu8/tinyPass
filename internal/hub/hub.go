@@ -420,6 +420,51 @@ func (h *Hub) UpdateNodeAgent(ctx context.Context, nodeID, image string) ([]stri
 	return res.Lines, nil
 }
 
+// DiscoverNodeApps scans a local or remote node for non-tinyPass workloads that can be migrated.
+func (h *Hub) DiscoverNodeApps(ctx context.Context, nodeID string) ([]docker.DiscoveredApp, error) {
+	if nodeID == "" {
+		nodeID = h.localNodeID
+	}
+	if nodeID == h.localNodeID {
+		return h.localExec.DiscoverHostApps(ctx)
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgDiscoverApps, map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var apps []docker.DiscoveredApp
+	if len(res.Data) > 0 {
+		if err := json.Unmarshal(res.Data, &apps); err != nil {
+			return nil, err
+		}
+	}
+	if apps == nil {
+		apps = []docker.DiscoveredApp{}
+	}
+	return apps, nil
+}
+
+// RemoveNodeAppSource stops and removes the original local host workload (service / compose / container)
+// on the target node before tinyPass deploys its managed replacement. Volumes are preserved.
+func (h *Hub) RemoveNodeAppSource(ctx context.Context, nodeID string, app *docker.DiscoveredApp) error {
+	if nodeID == "" {
+		nodeID = h.localNodeID
+	}
+	if nodeID == h.localNodeID {
+		return h.localExec.RemoveDiscoveredApp(ctx, app)
+	}
+	if app == nil {
+		return errors.New("missing app")
+	}
+	_, err := h.callAgent(ctx, nodeID, MsgRemoveAppSource, RemoveAppSourcePayload{
+		Kind:           app.Kind,
+		ContainerIDs:   app.ContainerIDs,
+		SwarmServiceID: app.SwarmServiceID,
+		SwarmName:      app.SwarmName,
+	})
+	return err
+}
+
 // PruneNode runs Docker cleanup on local or remote node.
 func (h *Hub) PruneNode(ctx context.Context, nodeID string) (*docker.PruneResult, error) {
 	if nodeID == h.localNodeID || nodeID == "" {

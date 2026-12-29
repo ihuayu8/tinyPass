@@ -80,6 +80,11 @@ func ContainerNameForService(svc *store.Service) string {
 	return fmt.Sprintf("tp-%s-%s", sanitizeName(svc.Name), shortID)
 }
 
+// ComposeProjectName returns the deterministic Docker Compose project name for a service.
+func ComposeProjectName(svc *store.Service) string {
+	return composeProjectName(svc)
+}
+
 func composeProjectName(svc *store.Service) string {
 	shortID := svc.ID
 	if len(shortID) > 8 {
@@ -142,7 +147,13 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 				logFn(fmt.Sprintf("==> Pulling image %s ...", imageTag))
 			}
 			if err := e.client.PullImageWithAuth(ctx, imageTag, opts.RegistryAuth, logFn); err != nil {
-				return "", "", "", err
+				// Locally built images (common for migrated docker run / compose workloads) are not
+				// available in any registry. Fall back to the local image if the daemon already has it.
+				if e.client.ImageExists(ctx, imageTag) {
+					logFn(fmt.Sprintf("==> Image pull failed, using local image %s", imageTag))
+				} else {
+					return "", "", "", err
+				}
 			}
 		}
 	}

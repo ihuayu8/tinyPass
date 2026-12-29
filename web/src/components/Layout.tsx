@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { Command } from 'cmdk'
 import {
   Activity,
+  ArrowRightLeft,
   Bell,
   Bot,
   Boxes,
@@ -42,6 +43,7 @@ const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<{ c
   { to: '/', key: 'nav.overview', icon: LayoutDashboard, end: true },
   { to: '/projects', key: 'nav.projects', icon: FolderKanban },
   { to: '/templates', key: 'nav.templates', icon: Sparkles },
+  { to: '/migrate', key: 'nav.migrate', icon: ArrowRightLeft },
   { to: '/nodes', key: 'nav.nodes', icon: Server },
   { to: '/monitoring', key: 'nav.monitoring', icon: Activity },
   { to: '/alerts', key: 'nav.alerts', icon: Bell },
@@ -175,7 +177,7 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
           {t('nav.section')}
         </div>
         {navItems.map((item) => {
-          if (item.to === '/users' && user.global_role === 'member') return null
+          if ((item.to === '/users' || item.to === '/migrate') && user.global_role === 'member') return null
           const Icon = item.icon
           return (
             <NavLink
