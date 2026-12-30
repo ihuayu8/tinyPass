@@ -366,38 +366,83 @@ func resolveClusterEdgeUpstreams(clusterNode *store.Node, info *docker.SwarmClus
 		out = append(out, ip)
 	}
 
-	// Prefer private/LAN IP on the Swarm Manager node first.
+	// Detect whether Swarm members communicate over public IPs (isolated private networks).
+	// When Swarm nodes advertise public IPs, prefer the Manager's public IP first so worker
+	// EdgeForwarders do not stall waiting on an unreachable private/RFC1918 address.
+	swarmUsesPublicIP := false
 	if info != nil {
 		for _, sn := range info.SwarmNodes {
-			if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
-				if priv := netutil.PrivateIP(sn.Addr); priv != "" {
-					add(priv)
+			if netutil.PublicIP(sn.Addr) != "" {
+				swarmUsesPublicIP = true
+				break
+			}
+			if host, _, err := net.SplitHostPort(sn.ManagerAddr); err == nil && netutil.PublicIP(host) != "" {
+				swarmUsesPublicIP = true
+				break
+			}
+		}
+	}
+
+	addPrivate := func() {
+		if info != nil {
+			for _, sn := range info.SwarmNodes {
+				if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
+					if priv := netutil.PrivateIP(sn.Addr); priv != "" {
+						add(priv)
+					}
+					if priv := netutil.PrivateIP(sn.ManagerAddr); priv != "" {
+						add(priv)
+					}
 				}
-				if priv := netutil.PrivateIP(sn.ManagerAddr); priv != "" {
-					add(priv)
+			}
+			if priv := netutil.PrivateIP(info.PrivateAdvertiseAddr); priv != "" {
+				add(priv)
+			}
+		}
+		if clusterNode != nil {
+			if priv := netutil.PrivateIP(clusterNode.SystemInfo.PrivateIP); priv != "" {
+				add(priv)
+			}
+		}
+	}
+
+	addPublic := func() {
+		if clusterNode != nil {
+			add(clusterNode.PublicIP())
+			if netutil.PublicIP(clusterNode.HostIP) != "" {
+				add(clusterNode.HostIP)
+			}
+		}
+		if info != nil {
+			add(info.PublicAdvertiseAddr)
+			if host, _, err := net.SplitHostPort(info.AdvertiseAddr); err == nil && netutil.PublicIP(host) != "" {
+				add(host)
+			}
+			for _, sn := range info.SwarmNodes {
+				if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
+					if netutil.PublicIP(sn.Addr) != "" {
+						add(sn.Addr)
+					}
+					if host, _, err := net.SplitHostPort(sn.ManagerAddr); err == nil && netutil.PublicIP(host) != "" {
+						add(host)
+					}
 				}
 			}
 		}
-		if priv := netutil.PrivateIP(info.PrivateAdvertiseAddr); priv != "" {
-			add(priv)
-		}
+	}
+
+	if swarmUsesPublicIP {
+		addPublic()
+		addPrivate()
+	} else {
+		addPrivate()
+		addPublic()
 	}
 	if clusterNode != nil {
-		if priv := netutil.PrivateIP(clusterNode.SystemInfo.PrivateIP); priv != "" {
-			add(priv)
-		}
-		add(clusterNode.PublicIP())
 		add(clusterNode.HostIP)
 	}
 	if info != nil {
-		add(info.PublicAdvertiseAddr)
 		add(info.AdvertiseAddr)
-		for _, sn := range info.SwarmNodes {
-			if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
-				add(sn.Addr)
-				add(sn.ManagerAddr)
-			}
-		}
 	}
 	return out
 }
@@ -784,8 +829,8 @@ func (s *Server) aggregateSwarm(node store.Node, allNodes []store.Node, snap mon
 					}
 					agentVer = memSnap.AgentVersion
 					lastSeen = memSnap.LastSeenAt
-					if memSnap.PublicIP != "" {
-						pubIP = memSnap.PublicIP
+					if preferred := netutil.PreferPublicIPv4(memSnap.PublicIP, pubIP); preferred != "" {
+						pubIP = preferred
 					}
 					if memSnap.SystemInfo.PrivateIP != "" {
 						privIP = memSnap.SystemInfo.PrivateIP

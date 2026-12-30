@@ -311,7 +311,7 @@ func (s *HTTPServer) dispatchRPC(ctx context.Context, u *store.User, req rpcRequ
 					"name":    "tinyPass",
 					"version": s.engine.version,
 				},
-				"instructions": "tinyPass PaaS & Docker Swarm MCP Server. Use tools to inspect servers, projects, Swarm services, logs, metrics, and trigger deployments.",
+				"instructions": "tinyPass PaaS & Docker Swarm MCP Server. Use tools to inspect clusters, Swarm member servers, live containers, projects, services, logs, and metrics; run platform health checks, bidirectional Swarm network & port diagnostics, deep service troubleshooting, DNS/TLS checks; and trigger deployments, rollbacks, scaling, or cluster recovery actions.",
 			},
 		}, true
 

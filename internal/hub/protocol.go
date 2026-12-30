@@ -46,6 +46,7 @@ const (
 	MsgSwarmInspect       = "swarm_inspect"
 	MsgNetworkDiagnostics = "network_diagnostics"
 	MsgSwarmAction        = "swarm_action"
+	CapSwarmRejoin        = "swarm_rejoin"
 	MsgEnsureSwarmAgent   = "ensure_swarm_agent"
 	MsgSyncEdgeIngress    = "sync_edge_ingress"
 	MsgCommandResult      = "command_result"
@@ -73,6 +74,7 @@ func AgentCapabilities() []string {
 		MsgSwarmInspect,
 		MsgNetworkDiagnostics,
 		MsgSwarmAction,
+		CapSwarmRejoin,
 		MsgEnsureSwarmAgent,
 		MsgSyncEdgeIngress,
 		MsgRetryTLS,

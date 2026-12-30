@@ -480,12 +480,72 @@ export interface SwarmClusterInfo {
   advertise_addr?: string
   public_advertise_addr?: string
   private_advertise_addr?: string
+  network_mode?: 'public' | 'private' | 'loopback' | 'mixed' | string
   loopback_advertise_warning?: boolean
   worker_token?: string
   manager_token?: string
   join_worker_cmd?: string
   join_manager_cmd?: string
   swarm_nodes: SwarmNodeInfo[]
+}
+
+export interface SwarmSwitchMemberPlan {
+  swarm_node_id: string
+  hostname: string
+  role: string
+  is_self: boolean
+  state: string
+  current_addr: string
+  public_ip?: string
+  private_ip?: string
+  target_addr: string
+  agent_rpc_id?: string
+  agent_online: boolean
+  can_auto_rejoin: boolean
+  agent_version?: string
+  unavailable_msg?: string
+}
+
+export interface SwarmSwitchPlan {
+  cluster_node_id: string
+  cluster_name: string
+  current_mode: string
+  target_mode: 'public' | 'private' | string
+  stateful_services?: string[]
+  members: SwarmSwitchMemberPlan[]
+}
+
+export interface SwarmSwitchMemberStatus {
+  swarm_node_id: string
+  new_node_id?: string
+  hostname: string
+  role: string
+  is_self: boolean
+  previous_addr: string
+  target_addr: string
+  actual_addr?: string
+  status: 'pending' | 'reinitializing' | 'rejoining' | 'verifying' | 'succeeded' | 'manual_required' | 'failed' | string
+  message: string
+  error?: string
+  manual_command?: string
+}
+
+export interface SwarmSwitchJob {
+  id: string
+  cluster_node_id: string
+  cluster_name: string
+  target_mode: 'public' | 'private' | string
+  manager_addr: string
+  status: 'running' | 'completed' | 'partial' | 'failed' | string
+  progress_pct: number
+  message: string
+  error?: string
+  cleaned_old_ids?: string[]
+  logs: string[]
+  members: SwarmSwitchMemberStatus[]
+  started_at: number
+  finished_at?: number
+  swarm?: SwarmClusterInfo
 }
 
 export interface AgentNodeUpdateState {
@@ -1070,8 +1130,8 @@ export const api = {
   // Nodes
   listNodes: () => request<NodeItem[]>('/api/v1/nodes'),
   getNode: (id: string) => request<NodeItem>(`/api/v1/nodes/${id}`),
-  createNode: (body: { name: string; host_ip: string; labels: string[] }) =>
-    request<{ node: NodeItem; agent_token: string; install_command: string }>('/api/v1/nodes', {
+  createNode: (body: { name: string; host_ip: string; labels: string[]; swarm_mode?: 'public' | 'private' | 'none' }) =>
+    request<{ node: NodeItem; agent_token: string; swarm_mode?: string; install_command: string }>('/api/v1/nodes', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -1084,6 +1144,7 @@ export const api = {
     private_key?: string
     image?: string
     labels: string[]
+    swarm_mode?: 'public' | 'private' | 'none'
   }) =>
     request<{ node: NodeItem; output: string }>('/api/v1/nodes/ssh-bootstrap', {
       method: 'POST',
@@ -1123,11 +1184,32 @@ export const api = {
     request<NetworkReport>(`/api/v1/nodes/${nodeId}/swarm/diagnostics`, {
       method: 'POST', body: JSON.stringify(body), signal,
     }),
-  swarmInit: (nodeId: string, body?: { advertise_addr?: string; listen_addr?: string }) =>
-    request<{ status: string; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/init`, {
+  swarmInit: (
+    nodeId: string,
+    body?: { advertise_addr?: string; listen_addr?: string; network_mode?: 'public' | 'private'; force_new_cluster?: boolean },
+  ) =>
+    request<{ status: string; network_mode?: string; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/init`, {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
     }),
+  getSwarmSwitchPlan: (nodeId: string, mode: 'public' | 'private') =>
+    request<SwarmSwitchPlan>(`/api/v1/nodes/${nodeId}/swarm/switch-mode/plan?mode=${mode}`),
+  switchSwarmNetworkMode: (
+    nodeId: string,
+    body: {
+      mode: 'public' | 'private'
+      manager_advertise_addr?: string
+      member_advertise_addrs?: Record<string, string>
+    },
+  ) =>
+    request<SwarmSwitchJob>(`/api/v1/nodes/${nodeId}/swarm/switch-mode`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getSwarmSwitchStatus: (nodeId: string, jobId?: string) =>
+    request<{ job: SwarmSwitchJob | null }>(
+      `/api/v1/nodes/${nodeId}/swarm/switch-mode/status${jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''}`,
+    ),
   swarmJoin: (
     nodeId: string,
     body: {

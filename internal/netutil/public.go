@@ -31,6 +31,25 @@ func PublicIP(raw string) string {
 	return ip.String()
 }
 
+// PreferPublicIPv4 returns the first valid public IPv4 address from candidates,
+// falling back to the first valid public IPv6 address if no IPv4 candidate exists.
+func PreferPublicIPv4(candidates ...string) string {
+	var v6Fallback string
+	for _, raw := range candidates {
+		pub := PublicIP(raw)
+		if pub == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(pub); err == nil && ip.Is4() {
+			return pub
+		}
+		if v6Fallback == "" {
+			v6Fallback = pub
+		}
+	}
+	return v6Fallback
+}
+
 // ReachableIP returns a canonical non-loopback, non-unspecified, non-link-local unicast IP
 // (either public or private LAN/VPC). Returns "" for 127.x, ::1, 0.0.0.0, link-local, or invalid input.
 func ReachableIP(raw string) string {

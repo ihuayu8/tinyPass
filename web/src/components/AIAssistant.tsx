@@ -121,10 +121,12 @@ const SESSION_KEY = 'tinypass_ai_session_v1'
 function detectPageContext(pathname: string) {
   const svcMatch = pathname.match(/^\/services\/([^/]+)/)
   const projMatch = pathname.match(/^\/projects\/([^/]+)/)
+  const serverMatch = pathname.match(/^\/monitoring\/servers\/([^/]+)/)
   return {
     path: pathname,
-    service_id: svcMatch?.[1] || '',
-    project_id: projMatch?.[1] || '',
+    service_id: svcMatch?.[1] ? decodeURIComponent(svcMatch[1]) : '',
+    project_id: projMatch?.[1] ? decodeURIComponent(projMatch[1]) : '',
+    node_id: serverMatch?.[1] ? decodeURIComponent(serverMatch[1]) : '',
   }
 }
 
@@ -216,6 +218,7 @@ export function AIAssistant({
   const [wide, setWide] = useState(false)
   const [configMode, setConfigMode] = useState(false)
   const [aiCfg, setAiCfg] = useState<AIConfig | null>(null)
+  const [mcpToolCount, setMcpToolCount] = useState<number | null>(null)
 
   // Quick settings form state
   const [provider, setProvider] = useState('deepseek')
@@ -245,11 +248,14 @@ export function AIAssistant({
 
   const loadConfig = async () => {
     try {
-      const cfg = await api.getAIConfig()
+      const [cfg, mcpInfo] = await Promise.all([api.getAIConfig(), api.getMCPInfo().catch(() => null)])
       setAiCfg(cfg)
       setProvider(cfg.provider || 'deepseek')
       setBaseUrl(cfg.base_url || 'https://api.deepseek.com/v1')
       setModel(cfg.model || 'deepseek-chat')
+      if (mcpInfo?.tools?.length) {
+        setMcpToolCount(mcpInfo.tools.length)
+      }
     } catch {}
   }
 
@@ -266,7 +272,10 @@ export function AIAssistant({
     if (pageCtx.project_id) {
       return lang === 'zh' ? `当前项目 · ${pageCtx.project_id.slice(-8)}` : `Project · ${pageCtx.project_id.slice(-8)}`
     }
-    if (location.pathname.startsWith('/nodes')) return lang === 'zh' ? '服务器节点' : 'Nodes'
+    if (pageCtx.node_id) {
+      return lang === 'zh' ? `当前服务器 · ${pageCtx.node_id.slice(-8)}` : `Server · ${pageCtx.node_id.slice(-8)}`
+    }
+    if (location.pathname.startsWith('/nodes')) return lang === 'zh' ? '服务器集群' : 'Clusters & Nodes'
     if (location.pathname.startsWith('/monitoring')) return lang === 'zh' ? '监控中心' : 'Monitoring'
     if (location.pathname.startsWith('/alerts')) return lang === 'zh' ? '告警中心' : 'Alerts'
     if (location.pathname.startsWith('/templates')) return lang === 'zh' ? '应用商店' : 'Templates'
@@ -277,47 +286,77 @@ export function AIAssistant({
     if (pageCtx.service_id) {
       return lang === 'zh'
         ? [
-            '诊断当前服务的 Swarm 任务状态与最新日志',
+            '全面排查当前服务的故障、端口连通性、DNS 与 HTTPS 证书状态',
+            '诊断当前服务的 Swarm 任务节点分布与最近报错日志',
+            '执行 Swarm 集群多节点端口互测，检查当前服务发布端口是否通畅',
             '分析当前服务最近 1 小时的 CPU、内存与网络监控',
-            '查看当前服务的配置、端口映射与挂载卷',
-            '帮我把当前服务重新滚动部署一次',
           ]
         : [
-            'Diagnose current service Swarm tasks and recent logs',
+            'Run full fault, port, DNS & HTTPS TLS diagnostics for this service',
+            'Inspect Swarm tasks, node placement, and recent error logs for this service',
+            'Run multi-node Swarm port diagnostics for this service',
             'Analyze CPU, memory and network metrics for this service',
-            'Summarize current service config, ports, and mounts',
-            'Trigger a rolling redeploy for this service',
+          ]
+    }
+    if (pageCtx.node_id) {
+      return lang === 'zh'
+        ? [
+            '查看当前服务器的详细状态、Swarm 角色、IP 与资源负载',
+            '列出当前服务器上运行中的容器，检查是否有不健康或频繁重启的容器',
+            '检查当前服务器所属集群的节点连通性与健康巡检结果',
+            '分析当前服务器最近 1 小时的 CPU、内存和磁盘趋势',
+          ]
+        : [
+            'Inspect this server status, Swarm role, IPs, and resource metrics',
+            'List live containers on this server and flag unhealthy or restarting ones',
+            'Check cluster connectivity and health patrol for this server',
+            'Analyze CPU, memory and disk trends for this server over 1h',
+          ]
+    }
+    if (location.pathname.startsWith('/nodes')) {
+      return lang === 'zh'
+        ? [
+            '列出所有集群及 Swarm 成员节点的状态、IP、Agent 版本与负载',
+            '执行 Swarm 集群节点双向连通性与端口故障诊断',
+            '执行全平台故障巡检（节点、Swarm 成员、服务、端口与证书）',
+            '测试各节点 Agent 在线连通性与延迟 (Ping)',
+          ]
+        : [
+            'List all clusters and Swarm member nodes with IPs, Agent version and load',
+            'Run bidirectional Swarm cluster network & port diagnostics',
+            'Run a full platform health & fault patrol across clusters and services',
+            'Ping all registered cluster nodes to check connectivity and latency',
           ]
     }
     if (pageCtx.project_id) {
       return lang === 'zh'
         ? [
-            '列出当前项目下所有服务与运行状态',
+            '对当前项目执行故障巡检，检查异常服务、端口、容器重启与证书状态',
+            '列出当前项目下所有服务、所属节点与运行状态',
             '帮我在当前项目部署一个 Redis 数据库',
             '帮我在当前项目部署一个 nginx:alpine 测试应用',
-            '检查当前项目是否有异常或重启过的服务',
           ]
         : [
-            'List all services and status in this project',
+            'Run a health & fault check for services, ports, and domains in this project',
+            'List all services, nodes, and status in this project',
             'Deploy a managed Redis database in this project',
             'Deploy an nginx:alpine test app in this project',
-            'Check for unhealthy or restarting services here',
           ]
     }
     return lang === 'zh'
       ? [
-          '巡检所有服务器节点在线状态、负载和告警',
+          '执行全平台故障巡检（集群节点、Swarm 成员、服务、容器、证书与告警）',
+          '查看所有集群节点与 Swarm 成员服务器的 IP、状态和资源负载',
+          '执行 Swarm 集群网络连通性与端口排查诊断',
           '汇总当前所有项目和服务运行情况',
-          '查看应用商店有哪些可以一键部署的模板',
-          '如何将外部 Claude / Cursor 通过 MCP 接入 tinyPass？',
         ]
       : [
-          'Audit all servers, resource load, and firing alerts',
+          'Run a full platform fault patrol (clusters, Swarm nodes, services, TLS & alerts)',
+          'Inspect all cluster nodes and Swarm member servers with IPs and load',
+          'Run Swarm cluster network connectivity and port diagnostics',
           'Summarize all projects and running Swarm services',
-          'Browse available one-click app templates',
-          'How do I connect Claude or Cursor via MCP?',
         ]
-  }, [pageCtx, lang])
+  }, [pageCtx, location.pathname, lang])
 
   const handleSelectProvider = (val: string) => {
     setProvider(val)
@@ -940,8 +979,8 @@ export function AIAssistant({
                 </h3>
                 <p className="text-xs text-muted-foreground max-w-xs mx-auto leading-relaxed">
                   {lang === 'zh'
-                    ? '内置 19 项原生 MCP 运维工具，可直接查询节点负载、排查 Swarm 日志、扩缩容、绑定域名或一键部署应用。'
-                    : 'Equipped with 19 native MCP tools to inspect nodes, debug Swarm logs, scale replicas, bind domains, and deploy apps.'}
+                    ? `内置 ${mcpToolCount ?? '多项'} 项原生 MCP 运维工具，支持集群与 Swarm 成员节点巡检、网络与端口连通性诊断、服务故障与 DNS/TLS 排查、日志检索及部署控制。`
+                    : `Equipped with ${mcpToolCount ?? 'native'} MCP tools for cluster & Swarm node inspection, network/port diagnostics, service & DNS/TLS troubleshooting, logs, and deployments.`}
                 </p>
               </div>
 

@@ -40,9 +40,10 @@ type Server struct {
 	proxyEngine *proxy.Engine
 	mcpEngine   *mcp.Engine
 	mcpHTTP     *mcp.HTTPServer
-	aiSvc        *ai.Service
-	agentUpdates *agentUpdateTracker
-	topology     *clusterTopologyState
+	aiSvc         *ai.Service
+	agentUpdates  *agentUpdateTracker
+	swarmSwitches *swarmSwitchTracker
+	topology      *clusterTopologyState
 	webFS        fs.FS
 	logger       *slog.Logger
 	lookupIP     domainLookup
@@ -74,13 +75,15 @@ func NewServer(
 		proxyEngine:  proxyEng,
 		mcpEngine:    mcpEng,
 		mcpHTTP:      mcp.NewHTTPServer(mcpEng),
-		aiSvc:        ai.NewService(st, mcpEng),
-		agentUpdates: newAgentUpdateTracker(),
-		topology:     newClusterTopologyState(),
+		aiSvc:         ai.NewService(st, mcpEng),
+		agentUpdates:  newAgentUpdateTracker(),
+		swarmSwitches: newSwarmSwitchTracker(),
+		topology:      newClusterTopologyState(),
 		webFS:        webFS,
 		logger:       logger,
 		lookupIP:     net.DefaultResolver.LookupNetIP,
 	}
+	mcpEng.SetBridge(&apiMCPBridge{s: srv})
 	if mon != nil && mon.ControlPlane() != nil {
 		mon.ControlPlane().SetStatsProvider(func() monitor.ControlPlaneSubsystemStats {
 			var dbStats monitor.ControlPlaneSubsystemStats
@@ -260,6 +263,9 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/{id}/swarm/join", s.handleSwarmJoin)
 			r.Post("/nodes/{id}/swarm/leave", s.handleSwarmLeave)
 			r.Post("/nodes/{id}/swarm/sync-agents", s.handleSyncSwarmAgents)
+			r.Get("/nodes/{id}/swarm/switch-mode/plan", s.handleGetSwarmSwitchPlan)
+			r.Post("/nodes/{id}/swarm/switch-mode", s.handleSwitchSwarmNetworkMode)
+			r.Get("/nodes/{id}/swarm/switch-mode/status", s.handleGetSwarmSwitchStatus)
 			r.Patch("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmUpdateNode)
 			r.Delete("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmRemoveNode)
 

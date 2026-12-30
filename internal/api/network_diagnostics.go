@@ -68,6 +68,13 @@ type networkReport struct {
 	Checks    []connectionCheck  `json:"checks"`
 }
 
+type diagError struct {
+	status int
+	msg    string
+}
+
+func (e *diagError) Error() string { return e.msg }
+
 func (s *Server) handleNetworkDiagnostics(w http.ResponseWriter, r *http.Request) {
 	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
 		writeErr(w, http.StatusForbidden, "admin permission required")
@@ -82,31 +89,43 @@ func (s *Server) handleNetworkDiagnostics(w http.ResponseWriter, r *http.Request
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 27*time.Second)
 	defer cancel()
-	node, err := s.store.GetNodeByID(ctx, chi.URLParam(r, "id"))
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "node not found")
+	nodeID := chi.URLParam(r, "id")
+	report, node, derr := s.runClusterNetworkDiagnostics(ctx, nodeID, opts, false)
+	if derr != nil {
+		writeErr(w, derr.status, derr.msg)
 		return
 	}
+	s.audit(r, "swarm.diagnostics", "node", node.ID, map[string]any{
+		"name": node.Name, "members": len(report.Nodes), "service_id": opts.ServiceID, "published_port": opts.PublishedPort,
+	})
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) runClusterNetworkDiagnostics(ctx context.Context, nodeID string, opts diagnosticOptions, allowHostnames bool) (networkReport, *store.Node, *diagError) {
 	report := networkReport{CheckedAt: time.Now().Unix()}
+	if len(opts.Members) > 16 {
+		return report, nil, &diagError{status: http.StatusBadRequest, msg: "invalid diagnostics request (maximum 16 nodes)"}
+	}
+	node, err := s.store.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return report, nil, &diagError{status: http.StatusNotFound, msg: "node not found"}
+	}
 	var svc *store.Service
 	if opts.ServiceID != "" || opts.PublishedPort != 0 {
 		svc, err = s.store.GetServiceByID(ctx, opts.ServiceID)
 		if err != nil || svc.NodeID != node.ID || svc.Type == "compose" {
-			writeErr(w, http.StatusNotFound, "Swarm service not found in this cluster")
-			return
+			return report, nil, &diagError{status: http.StatusNotFound, msg: "Swarm service not found in this cluster"}
 		}
 		report.Service = savedDiagnosticPort(svc, opts.PublishedPort)
 		if report.Service == nil {
-			writeErr(w, http.StatusBadRequest, "select a saved published TCP port")
-			return
+			return report, nil, &diagError{status: http.StatusBadRequest, msg: "select a saved published TCP port"}
 		}
 	}
 
 	s.topology.mu.Lock()
 	if s.topology.diagnosing[node.ID] {
 		s.topology.mu.Unlock()
-		writeErr(w, http.StatusConflict, "该集群正在检测，请稍后重试 / Diagnostics already running")
-		return
+		return report, nil, &diagError{status: http.StatusConflict, msg: "该集群正在检测，请稍后重试 / Diagnostics already running"}
 	}
 	s.topology.diagnosing[node.ID] = true
 	s.topology.mu.Unlock()
@@ -129,34 +148,57 @@ func (s *Server) handleNetworkDiagnostics(w http.ResponseWriter, r *http.Request
 		}
 		s.topology.mu.RUnlock()
 		if sw == nil {
-			writeErr(w, http.StatusBadGateway, "无法读取集群，请检查管理节点 Agent / Swarm manager unavailable")
-			return
+			return report, nil, &diagError{status: http.StatusBadGateway, msg: "无法读取集群，请检查管理节点 Agent / Swarm manager unavailable"}
 		}
+	} else if sw != nil {
+		enrichSwarmClusterInfo(sw, node)
+		s.cacheSwarmClusterInfo(node.ID, sw)
 	}
 	if sw.LocalNodeState != "active" || !sw.ControlAvailable || len(sw.SwarmNodes) == 0 {
-		writeErr(w, http.StatusBadRequest, "请从已启用 Swarm 的管理节点发起检测 / Select an active Swarm manager")
-		return
+		return report, nil, &diagError{status: http.StatusBadRequest, msg: "请从已启用 Swarm 的管理节点发起检测 / Select an active Swarm manager"}
 	}
 
 	allNodes, err := s.store.ListNodes(ctx)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return report, nil, &diagError{status: http.StatusInternalServerError, msg: err.Error()}
 	}
 	members := s.aggregateSwarm(*node, allNodes, monitor.LiveSnapshot{}, sw).MemberServers
-	report.Nodes = diagnosticMembers(sw, members, opts.Members)
-	if len(report.Nodes) == 0 || len(report.Nodes) > 16 || (len(opts.Members) > 0 && len(opts.Members) != len(report.Nodes)) {
-		writeErr(w, http.StatusBadRequest, "请选择集群内的节点，单次最多 16 台 / Select up to 16 cluster members")
-		return
+	selected := opts.Members
+	if allowHostnames && len(selected) > 0 {
+		resolved := make([]string, 0, len(selected))
+		seen := make(map[string]bool, len(selected))
+		for _, raw := range selected {
+			token := strings.TrimSpace(raw)
+			if token == "" {
+				continue
+			}
+			matched := ""
+			for _, sn := range sw.SwarmNodes {
+				if sn.ID == token || strings.EqualFold(sn.Hostname, token) {
+					matched = sn.ID
+					break
+				}
+			}
+			if matched == "" {
+				// Preserve unmatched token so validation rejects unknown members.
+				matched = token
+			}
+			if !seen[matched] {
+				seen[matched] = true
+				resolved = append(resolved, matched)
+			}
+		}
+		selected = resolved
+	}
+	report.Nodes = diagnosticMembers(sw, members, selected)
+	if len(report.Nodes) == 0 || len(report.Nodes) > 16 || (len(selected) > 0 && len(selected) != len(report.Nodes)) {
+		return report, nil, &diagError{status: http.StatusBadRequest, msg: "请选择集群内的节点，单次最多 16 台 / Select up to 16 cluster members"}
 	}
 	if svc != nil {
 		s.inspectDiagnosticService(ctx, svc, &report)
 	}
 	s.runNetworkChecks(ctx, &report)
-	s.audit(r, "swarm.diagnostics", "node", node.ID, map[string]any{
-		"name": node.Name, "members": len(report.Nodes), "service_id": opts.ServiceID, "published_port": opts.PublishedPort,
-	})
-	writeJSON(w, http.StatusOK, report)
+	return report, node, nil
 }
 
 func savedDiagnosticPort(svc *store.Service, port int) *diagnosticService {

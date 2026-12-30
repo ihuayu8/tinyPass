@@ -22,3 +22,15 @@ func TestPublicIP(t *testing.T) {
 		}
 	}
 }
+
+func TestPreferPublicIPv4(t *testing.T) {
+	if got := PreferPublicIPv4("2406:da1c:130e:3e00::1", "13.239.97.149"); got != "13.239.97.149" {
+		t.Fatalf("expected IPv4 over IPv6, got %q", got)
+	}
+	if got := PreferPublicIPv4("172.26.5.22", "2406:da1c:130e:3e00::1"); got != "2406:da1c:130e:3e00::1" {
+		t.Fatalf("expected IPv6 fallback when no public IPv4 exists, got %q", got)
+	}
+	if got := PreferPublicIPv4("127.0.0.1", "172.26.5.22"); got != "" {
+		t.Fatalf("expected empty for non-public IPs, got %q", got)
+	}
+}

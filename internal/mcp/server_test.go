@@ -104,8 +104,29 @@ func TestMCPStreamableHTTPLifecycle(t *testing.T) {
 		t.Fatalf("tools/list failed: %d", rec.Code)
 	}
 	toolsList := out["result"].(map[string]any)["tools"].([]any)
-	if len(toolsList) < 15 {
-		t.Fatalf("expected >= 15 MCP tools, got %d", len(toolsList))
+	if len(toolsList) < 30 {
+		t.Fatalf("expected >= 30 MCP tools, got %d", len(toolsList))
+	}
+
+	// 2b. run_health_check & control_plane metrics work cleanly even in standalone mode
+	rec, out = callRPC(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      21,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "run_health_check", "arguments": map[string]any{}},
+	})
+	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != false {
+		t.Fatalf("run_health_check failed: %s", rec.Body.String())
+	}
+
+	rec, out = callRPC(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      22,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "get_monitoring_metrics", "arguments": map[string]any{"scope": "control_plane"}},
+	})
+	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != false {
+		t.Fatalf("get_monitoring_metrics control_plane failed: %s", rec.Body.String())
 	}
 
 	// 3. tools/call create_project & list_projects

@@ -41,6 +41,7 @@ type Config struct {
 	ServerURL     string
 	NodeToken     string
 	NodeName      string
+	SwarmMode     string // public | private | "" (optional auto-init on first startup)
 	SwarmMember   bool
 	ClusterNodeID string
 	EdgeUpstreams []string
@@ -91,6 +92,7 @@ func Load() (*Config, error) {
 		ServerURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("TINYPASS_SERVER_URL")), "/"),
 		NodeToken:     strings.TrimSpace(os.Getenv("TINYPASS_NODE_TOKEN")),
 		NodeName:      getEnv("TINYPASS_NODE_NAME", hostname),
+		SwarmMode:     normalizeSwarmMode(os.Getenv("TINYPASS_SWARM_MODE")),
 		SwarmMember:   getEnvBool("TINYPASS_SWARM_MEMBER", false),
 		ClusterNodeID: strings.TrimSpace(os.Getenv("TINYPASS_CLUSTER_NODE_ID")),
 		EdgeUpstreams: parseCSVEnv("TINYPASS_EDGE_UPSTREAMS"),
@@ -189,4 +191,15 @@ func parseCSVEnv(k string) []string {
 		}
 	}
 	return out
+}
+
+func normalizeSwarmMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "public":
+		return "public"
+	case "private":
+		return "private"
+	default:
+		return ""
+	}
 }

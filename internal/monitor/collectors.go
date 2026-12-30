@@ -22,8 +22,11 @@ import (
 
 // NodeCollector gathers Host (/proc) and Container (Docker API) metrics on a single machine.
 type NodeCollector struct {
-	docker   *docker.Client
-	publicIP publicIPCache
+	docker        *docker.Client
+	publicIP      publicIPCache
+	hostPrivateMu sync.Mutex
+	hostPrivateIP string
+	hostPrivTried bool
 
 	mu           sync.Mutex
 	prevNetTime  time.Time
@@ -99,8 +102,33 @@ func (nc *NodeCollector) CollectSystemInfo(ctx context.Context) (store.NodeSyste
 	}
 	if dockerAvail {
 		info.PublicIP = nc.publicIP.get(ctx, detectPublicIP)
+		if hostPriv := nc.detectHostPrivateIP(ctx); hostPriv != "" {
+			info.PrivateIP = hostPriv
+		}
 	}
 	return info, info.PublicIP, dockerAvail
+}
+
+func (nc *NodeCollector) detectHostPrivateIP(ctx context.Context) string {
+	nc.hostPrivateMu.Lock()
+	if nc.hostPrivTried {
+		ip := nc.hostPrivateIP
+		nc.hostPrivateMu.Unlock()
+		return ip
+	}
+	nc.hostPrivTried = true
+	nc.hostPrivateMu.Unlock()
+
+	if nc.docker == nil {
+		return ""
+	}
+	ip := nc.docker.DetectHostPrivateIP(ctx, "")
+	if ip != "" {
+		nc.hostPrivateMu.Lock()
+		nc.hostPrivateIP = ip
+		nc.hostPrivateMu.Unlock()
+	}
+	return ip
 }
 
 // CollectHost reads live CPU, Load, Memory, Swap, Disk, Disk I/O, and Network I/O from the host.

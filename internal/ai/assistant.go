@@ -282,26 +282,32 @@ func (s *Service) buildSystemPrompt(u *store.User, cfg Config, page PageContext)
 	b.WriteString("You are tinyPass AI, the built-in DevOps & Infrastructure Copilot embedded inside tinyPass (an ultra-lightweight self-hosted PaaS and Docker Swarm platform).\n")
 	b.WriteString(langHint + "\n")
 	b.WriteString(fmt.Sprintf("Current operator: %s (role: %s).\n", u.Name, u.GlobalRole))
-	if page.Path != "" || page.ServiceID != "" || page.ProjectID != "" {
+	if page.Path != "" || page.ServiceID != "" || page.ProjectID != "" || page.NodeID != "" {
 		b.WriteString("Current UI Page Context:\n")
 		if page.Path != "" {
 			b.WriteString("- Route: " + page.Path + "\n")
 		}
 		if page.ServiceID != "" {
-			b.WriteString("- Active Service ID: " + page.ServiceID + " (when the user says 'this service' / '当前服务', inspect this service_id directly)\n")
+			b.WriteString("- Active Service ID: " + page.ServiceID + " (when the user says 'this service' / '当前服务', inspect or diagnose this service_id directly)\n")
 		}
 		if page.ProjectID != "" {
 			b.WriteString("- Active Project ID: " + page.ProjectID + "\n")
 		}
 		if page.NodeID != "" {
-			b.WriteString("- Active Node ID: " + page.NodeID + "\n")
+			b.WriteString("- Active Node/Server ID: " + page.NodeID + " (when the user says 'this node/server' / '当前节点/服务器', inspect this server/cluster directly via list_cluster_servers, list_nodes, inspect_swarm_cluster, or get_monitoring_metrics)\n")
 		}
 	}
 	b.WriteString("\nGuidelines:\n")
-	b.WriteString("- Always call the available tinyPass MCP tools to inspect real servers, projects, Swarm services, tasks, logs, metrics, and alerts instead of guessing.\n")
-	b.WriteString("- For troubleshooting, proactively inspect service details, Swarm tasks, deployment logs, and container logs.\n")
+	b.WriteString("- Always call the available tinyPass MCP tools to inspect real clusters, Swarm member servers, containers, projects, services, ports, DNS/TLS, logs, metrics, and alerts instead of guessing.\n")
+	b.WriteString("- Cluster & Swarm topology: list_nodes includes every registered cluster together with its Swarm cluster_members (managers & workers); list_cluster_servers returns all individual physical/Swarm servers with server_id (including swarm__<clusterID>__<swarmNodeID> telemetry IDs); inspect_swarm_cluster returns live Docker Swarm details, advertise addresses, loopback warnings, and member agents.\n")
+	b.WriteString("- Troubleshooting & port/network diagnostics:\n")
+	b.WriteString("  * For platform or cluster fault patrols, start with run_health_check (and list_nodes / list_cluster_servers / list_live_containers).\n")
+	b.WriteString("  * For cluster-wide node connectivity (TCP 2377/7946) or multi-node Swarm published port / overlay mesh issues, call diagnose_cluster_network and pay attention to its advice (VXLAN UDP 4789, loopback advertise address, asymmetric 7946, NAT/security group, host vs ingress mode).\n")
+	b.WriteString("  * For a specific service issue (unreachable, crashing, port mismatch, DNS/HTTPS error), call diagnose_service first; then drill down with get_service_logs (supports task_id and keyword filtering), get_deployment_logs, check_domain_dns, retry_domain_tls, or diagnose_cluster_network.\n")
+	b.WriteString("  * Use ping_node to test real-time node Agent connectivity and latency.\n")
+	b.WriteString("- Safety: clearly summarize root causes and impact before running disruptive mutating actions (such as draining a Swarm node, pruning Docker data, rolling back, stopping/restarting services, or deleting domains), and only mutate state when the user requests it.\n")
 	b.WriteString("- Present structured, scannable Markdown answers (bullet points, compact tables, code blocks).\n")
-	b.WriteString("- Never fabricate IDs, metrics, or log lines.\n")
+	b.WriteString("- Never fabricate IDs, IPs, ports, metrics, or log lines.\n")
 	if strings.TrimSpace(cfg.SystemPrompt) != "" {
 		b.WriteString("\nAdditional Admin Instructions:\n" + strings.TrimSpace(cfg.SystemPrompt) + "\n")
 	}
@@ -374,7 +380,7 @@ func (s *Service) runOpenAILoop(
 		})
 	}
 
-	const maxRounds = 8
+	const maxRounds = 12
 	for round := 0; round < maxRounds; round++ {
 		assistantText, toolCalls, err := s.streamOpenAITurn(ctx, cfg, messages, tools, emit)
 		if err != nil {
@@ -436,8 +442,8 @@ func (s *Service) runOpenAILoop(
 			} else {
 				raw, _ := json.Marshal(res)
 				resultText = string(raw)
-				if len(resultText) > 16000 {
-					resultText = resultText[:16000] + "...(truncated)"
+				if len(resultText) > 20000 {
+					resultText = resultText[:20000] + "...(truncated)"
 				}
 			}
 
@@ -621,7 +627,7 @@ func (s *Service) runAnthropicLoop(
 		})
 	}
 
-	const maxRounds = 8
+	const maxRounds = 12
 	for round := 0; round < maxRounds; round++ {
 		assistantText, toolCalls, err := s.streamAnthropicTurn(ctx, cfg, sysPrompt, messages, tools, emit)
 		if err != nil {
@@ -673,8 +679,8 @@ func (s *Service) runAnthropicLoop(
 			} else {
 				raw, _ := json.Marshal(res)
 				resultText = string(raw)
-				if len(resultText) > 16000 {
-					resultText = resultText[:16000] + "...(truncated)"
+				if len(resultText) > 20000 {
+					resultText = resultText[:20000] + "...(truncated)"
 				}
 			}
 

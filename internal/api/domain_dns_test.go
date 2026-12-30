@@ -290,6 +290,22 @@ func TestResolveClusterEdgeUpstreamsPrefersPrivateThenPublic(t *testing.T) {
 	if len(got) != 2 || got[0] != "172.31.10.5" || got[1] != "3.106.114.51" {
 		t.Fatalf("expected [172.31.10.5 3.106.114.51], got %v", got)
 	}
+
+	// When Swarm member nodes communicate over public IPs (isolated private networks),
+	// EdgeForwarder must try the Manager's public IP first instead of timing out on private IP.
+	publicSw := &docker.SwarmClusterInfo{
+		NodeID:              "sw-mgr-1",
+		AdvertiseAddr:       "3.106.114.51:2377",
+		PublicAdvertiseAddr: "3.106.114.51:2377",
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "sw-mgr-1", IsSelf: true, Addr: "3.106.114.51"},
+			{ID: "sw-wrk-2", IsSelf: false, Addr: "13.239.97.149"},
+		},
+	}
+	gotPub := resolveClusterEdgeUpstreams(node, publicSw)
+	if len(gotPub) != 2 || gotPub[0] != "3.106.114.51" || gotPub[1] != "172.31.10.5" {
+		t.Fatalf("expected public-IP Swarm to prefer [3.106.114.51 172.31.10.5], got %v", gotPub)
+	}
 }
 
 func TestRetryDomainTLSHandlesTypedNilProxyOfflineNodeWildcardAndLocalProxy(t *testing.T) {

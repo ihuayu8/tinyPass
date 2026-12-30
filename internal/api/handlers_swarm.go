@@ -40,6 +40,17 @@ func (s *Server) handleInspectNodeSwarm(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, info)
 }
 
+func normalizeSwarmNetworkMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "public":
+		return "public"
+	case "private":
+		return "private"
+	default:
+		return ""
+	}
+}
+
 func (s *Server) handleSwarmInit(w http.ResponseWriter, r *http.Request) {
 	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
 		writeErr(w, http.StatusForbidden, "admin permission required")
@@ -52,37 +63,69 @@ func (s *Server) handleSwarmInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AdvertiseAddr string `json:"advertise_addr"`
-		ListenAddr    string `json:"listen_addr"`
+		AdvertiseAddr   string `json:"advertise_addr"`
+		ListenAddr      string `json:"listen_addr"`
+		NetworkMode     string `json:"network_mode"` // public | private
+		ForceNewCluster bool   `json:"force_new_cluster"`
 	}
 	_ = decodeJSON(r, &req)
+	mode := normalizeSwarmNetworkMode(req.NetworkMode)
 	adv := strings.TrimSpace(req.AdvertiseAddr)
 	if adv == "" && node != nil {
-		if pub := strings.TrimSpace(node.PublicIP()); pub != "" {
-			adv = pub
-		} else if priv := netutil.ReachableIP(node.SystemInfo.PrivateIP); priv != "" {
-			adv = priv
-		} else if hip := netutil.ReachableIP(node.HostIP); hip != "" {
-			adv = hip
+		switch mode {
+		case "public":
+			adv = strings.TrimSpace(node.PublicIP())
+			if adv == "" {
+				writeErr(w, http.StatusBadRequest, "未探测到该节点的公网 IP，请手动填写 AdvertiseAddr")
+				return
+			}
+		case "private":
+			adv = netutil.PrivateIP(node.SystemInfo.PrivateIP)
+			if adv == "" {
+				adv = netutil.PrivateIP(node.HostIP)
+			}
+			if adv == "" {
+				writeErr(w, http.StatusBadRequest, "未探测到该节点的内网 IP，请手动填写 AdvertiseAddr")
+				return
+			}
+		default:
+			if pub := strings.TrimSpace(node.PublicIP()); pub != "" {
+				adv = pub
+			} else if priv := netutil.ReachableIP(node.SystemInfo.PrivateIP); priv != "" {
+				adv = priv
+			} else if hip := netutil.ReachableIP(node.HostIP); hip != "" {
+				adv = hip
+			}
+		}
+	}
+	if mode == "" && adv != "" {
+		if netutil.PublicIP(adv) != "" {
+			mode = "public"
+		} else if netutil.PrivateIP(adv) != "" {
+			mode = "private"
 		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if err := s.hub.ExecuteNodeSwarmAction(ctx, nodeID, docker.SwarmActionRequest{
-		Action:        "init",
-		AdvertiseAddr: adv,
-		ListenAddr:    strings.TrimSpace(req.ListenAddr),
+		Action:          "init",
+		AdvertiseAddr:   adv,
+		ListenAddr:      strings.TrimSpace(req.ListenAddr),
+		ForceNewCluster: req.ForceNewCluster,
 	}); err != nil {
 		writeMigrateErr(w, err)
 		return
 	}
-	s.audit(r, "swarm.init", "node", nodeID, map[string]any{"advertise_addr": adv})
+	if mode != "" {
+		_ = s.store.SetSetting(r.Context(), "node_swarm_mode:"+nodeID, mode)
+	}
+	s.audit(r, "swarm.init", "node", nodeID, map[string]any{"advertise_addr": adv, "network_mode": mode, "force_new_cluster": req.ForceNewCluster})
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
 	if info != nil {
 		enrichSwarmClusterInfo(info, node)
 		s.cacheSwarmClusterInfo(nodeID, info)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "initialized", "swarm": info})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "initialized", "network_mode": mode, "swarm": info})
 }
 
 func (s *Server) handleSwarmJoin(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +317,7 @@ func enrichSwarmClusterInfo(info *docker.SwarmClusterInfo, node *store.Node) {
 	}
 
 	info.RebuildJoinCommands()
+	info.NetworkMode = docker.DetectSwarmNetworkMode(info)
 }
 
 func (s *Server) handleSwarmLeave(w http.ResponseWriter, r *http.Request) {

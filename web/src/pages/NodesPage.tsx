@@ -106,6 +106,7 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
   const [name, setName] = useState('')
   const [hostIP, setHostIP] = useState('')
   const [labelsText, setLabelsText] = useState('edge,production')
+  const [swarmMode, setSwarmMode] = useState<'none' | 'public' | 'private'>('public')
   const [installCmd, setInstallCmd] = useState('')
   const [copied, setCopied] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -117,6 +118,7 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
   const [sshUser, setSshUser] = useState('root')
   const [sshPassword, setSshPassword] = useState('')
   const [sshKey, setSshKey] = useState('')
+  const [sshSwarmMode, setSshSwarmMode] = useState<'none' | 'public' | 'private'>('public')
   const [sshOutput, setSshOutput] = useState('')
   const [sshRunning, setSshRunning] = useState(false)
 
@@ -346,7 +348,7 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
     setLoading(true)
     try {
       const labels = labelsText.split(',').map((s) => s.trim()).filter(Boolean)
-      const res = await api.createNode({ name, host_ip: hostIP, labels })
+      const res = await api.createNode({ name, host_ip: hostIP, labels, swarm_mode: swarmMode })
       setInstallCmd(res.install_command)
       toast.success(t('nodes.toastRegistered'))
       await loadNodes()
@@ -370,6 +372,7 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
         password: sshPassword,
         private_key: sshKey,
         labels: ['ssh-managed'],
+        swarm_mode: sshSwarmMode,
       })
       setSshOutput(res.output || 'Agent started successfully.')
       toast.success(lang === 'zh' ? 'SSH 一键部署 Agent 成功，节点正在上线！' : 'Remote Agent started via SSH!')
@@ -580,6 +583,8 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
                 setInstallCmd('')
                 setName('')
                 setHostIP('')
+                setSwarmMode('public')
+                setSshSwarmMode('public')
                 setSshOutput('')
                 setSshPassword('')
                 setSshKey('')
@@ -621,6 +626,45 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
                       <div className="space-y-1.5">
                         <Label>{t('nodes.labels')}</Label>
                         <Input value={labelsText} onChange={(e) => setLabelsText(e.target.value)} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>{lang === 'zh' ? 'Swarm 集群初始化模式' : 'Swarm Cluster Network Mode'}</Label>
+                        <div className="grid grid-cols-3 gap-2">
+                          {(
+                            [
+                              { id: 'public', zh: '公网集群', en: 'Public IP' },
+                              { id: 'private', zh: '内网集群', en: 'Private LAN' },
+                              { id: 'none', zh: '暂不初始化', en: 'Skip Init' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setSwarmMode(opt.id)}
+                              className={cn(
+                                'cursor-pointer rounded-lg border px-2.5 py-2 text-center text-xs font-medium transition-colors',
+                                swarmMode === opt.id
+                                  ? 'border-foreground bg-foreground text-background'
+                                  : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              {lang === 'zh' ? opt.zh : opt.en}
+                            </button>
+                          ))}
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          {swarmMode === 'public'
+                            ? lang === 'zh'
+                              ? 'Agent 接入后自动使用公网 IPv4 初始化 Swarm，适合内网隔离或跨机房服务器（节点间需放行 TCP 2377、TCP/UDP 7946、UDP 4789）。'
+                              : 'Auto-initialize Swarm using public IPv4 on startup (for cross-region or isolated cloud hosts; open TCP 2377, TCP/UDP 7946, UDP 4789).'
+                            : swarmMode === 'private'
+                              ? lang === 'zh'
+                                ? 'Agent 接入后自动探测宿主机私网 IP 初始化 Swarm，适合同 VPC/局域网互通机器（低延迟、免公网流量）。'
+                                : 'Auto-initialize Swarm using host private VPC/LAN IPv4 on startup.'
+                              : lang === 'zh'
+                                ? '仅安装并连接 Agent，不自动初始化 Swarm（适合稍后加入其他已有集群的节点）。'
+                                : 'Install Agent only without initializing Swarm (ideal when joining an existing cluster later).'}
+                        </p>
                       </div>
                       <DialogFooter>
                         <Button type="submit" disabled={loading}>
@@ -683,6 +727,45 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
                         value={sshKey}
                         onChange={(e) => setSshKey(e.target.value)}
                       />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? 'Swarm 集群初始化模式' : 'Swarm Cluster Network Mode'}</Label>
+                      <div className="grid grid-cols-3 gap-2">
+                        {(
+                          [
+                            { id: 'public', zh: '公网集群', en: 'Public IP' },
+                            { id: 'private', zh: '内网集群', en: 'Private LAN' },
+                            { id: 'none', zh: '暂不初始化', en: 'Skip Init' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setSshSwarmMode(opt.id)}
+                            className={cn(
+                              'cursor-pointer rounded-lg border px-2.5 py-2 text-center text-xs font-medium transition-colors',
+                              sshSwarmMode === opt.id
+                                ? 'border-foreground bg-foreground text-background'
+                                : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            {lang === 'zh' ? opt.zh : opt.en}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {sshSwarmMode === 'public'
+                          ? lang === 'zh'
+                            ? '安装后自动以公网 IPv4 初始化 Swarm（适合内网不互通的多台云服务器）。'
+                            : 'Auto-init Swarm with public IPv4 after bootstrap.'
+                          : sshSwarmMode === 'private'
+                            ? lang === 'zh'
+                              ? '安装后自动以宿主机内网 IP 初始化 Swarm（适合同 VPC/局域网互通机器）。'
+                              : 'Auto-init Swarm with host private IP after bootstrap.'
+                            : lang === 'zh'
+                              ? '仅安装 Agent，不自动初始化 Swarm。'
+                              : 'Install Agent only without initializing Swarm.'}
+                      </p>
                     </div>
                     {sshOutput && (
                       <pre className="max-h-36 overflow-y-auto rounded-lg border border-border bg-black/60 p-3 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap">

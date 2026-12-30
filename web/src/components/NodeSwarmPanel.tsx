@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import {
   ArrowDownCircle,
+  ArrowLeftRight,
   ArrowUpCircle,
   Check,
   Copy,
   Crown,
+  Globe,
   KeyRound,
   Loader2,
   LogOut,
@@ -19,7 +21,14 @@ import {
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
-import { api, type NodeItem, type SwarmClusterInfo, type SwarmNodeInfo } from '@/lib/api'
+import {
+  api,
+  type NodeItem,
+  type SwarmClusterInfo,
+  type SwarmNodeInfo,
+  type SwarmSwitchJob,
+  type SwarmSwitchPlan,
+} from '@/lib/api'
 import { formatBytes } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
@@ -80,7 +89,17 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
 
   // Init Swarm dialog
   const [initOpen, setInitOpen] = useState(false)
+  const [initNetworkMode, setInitNetworkMode] = useState<'public' | 'private'>('public')
   const [initAdvertiseAddr, setInitAdvertiseAddr] = useState('')
+
+  // Switch Swarm public/private network mode dialog
+  const [switchOpen, setSwitchOpen] = useState(false)
+  const [switchMode, setSwitchMode] = useState<'public' | 'private'>('public')
+  const [switchPlan, setSwitchPlan] = useState<SwarmSwitchPlan | null>(null)
+  const [loadingPlan, setLoadingPlan] = useState(false)
+  const [memberOverrides, setMemberOverrides] = useState<Record<string, string>>({})
+  const [switchJob, setSwitchJob] = useState<SwarmSwitchJob | null>(null)
+  const [startingSwitch, setStartingSwitch] = useState(false)
 
   // Join Swarm dialog
   const [joinOpen, setJoinOpen] = useState(false)
@@ -139,8 +158,94 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
 
   useEffect(() => {
     setShowTokens(false)
+    setSwitchJob(null)
     loadSwarm()
   }, [node.id, node.status, node.docker_available])
+
+  // Poll active Swarm public/private network switch job until completion
+  useEffect(() => {
+    if (!switchJob || switchJob.status !== 'running') return
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.getSwarmSwitchStatus(node.id, switchJob.id)
+        if (res.job) {
+          setSwitchJob(res.job)
+          if (res.job.status !== 'running') {
+            if (res.job.swarm) setInfo(res.job.swarm)
+            else await loadSwarm()
+          }
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [node.id, switchJob?.id, switchJob?.status])
+
+  const loadSwitchPlan = async (targetMode: 'public' | 'private') => {
+    setLoadingPlan(true)
+    try {
+      const plan = await api.getSwarmSwitchPlan(node.id, targetMode)
+      setSwitchPlan(plan)
+      const initial: Record<string, string> = {}
+      for (const m of plan.members) {
+        initial[m.swarm_node_id] = m.target_addr || ''
+      }
+      setMemberOverrides(initial)
+    } catch (err: any) {
+      setSwitchPlan(null)
+      toast.error(err?.message || (lang === 'zh' ? '获取集群切换预检失败' : 'Failed to build switch plan'))
+    } finally {
+      setLoadingPlan(false)
+    }
+  }
+
+  const openSwitchDialog = async () => {
+    const cur = info?.network_mode || ''
+    const nextMode: 'public' | 'private' = cur === 'public' ? 'private' : 'public'
+    setSwitchMode(nextMode)
+    setSwitchJob(null)
+    setSwitchOpen(true)
+    try {
+      const existing = await api.getSwarmSwitchStatus(node.id)
+      if (existing.job && existing.job.status === 'running') {
+        setSwitchJob(existing.job)
+        return
+      }
+    } catch {
+      // ignore
+    }
+    await loadSwitchPlan(nextMode)
+  }
+
+  const handleStartSwitch = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!switchPlan) return
+    const selfMember = switchPlan.members.find((m) => m.is_self)
+    const mgrAddr = selfMember ? (memberOverrides[selfMember.swarm_node_id] || '').trim() : ''
+    if (!mgrAddr) {
+      toast.error(lang === 'zh' ? '请填写管理节点的目标通告 IP' : 'Enter target advertise IP for Manager')
+      return
+    }
+    setStartingSwitch(true)
+    try {
+      const job = await api.switchSwarmNetworkMode(node.id, {
+        mode: switchMode,
+        manager_advertise_addr: mgrAddr,
+        member_advertise_addrs: memberOverrides,
+      })
+      setSwitchJob(job)
+      toast.success(
+        lang === 'zh'
+          ? `已启动${switchMode === 'public' ? '公网' : '内网'}集群自动切换任务`
+          : `Started automated ${switchMode} cluster switch`,
+      )
+    } catch (err: any) {
+      toast.error(err?.message || (lang === 'zh' ? '启动集群切换失败' : 'Failed to start cluster switch'))
+    } finally {
+      setStartingSwitch(false)
+    }
+  }
 
   const handleSyncAgents = async () => {
     setSyncingAgents(true)
@@ -170,7 +275,10 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
     e.preventDefault()
     setBusyKey('init')
     try {
-      const res = await api.swarmInit(node.id, { advertise_addr: initAdvertiseAddr.trim() || undefined })
+      const res = await api.swarmInit(node.id, {
+        network_mode: initNetworkMode,
+        advertise_addr: initAdvertiseAddr.trim() || undefined,
+      })
       if (res.swarm) setInfo(res.swarm)
       else await loadSwarm()
       setInitOpen(false)
@@ -360,6 +468,37 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
                   )}
                 </Badge>
               )}
+              {isActive && info.network_mode && (
+                <Badge
+                  variant={
+                    info.network_mode === 'loopback'
+                      ? 'destructive'
+                      : info.network_mode === 'mixed'
+                        ? 'warning'
+                        : info.network_mode === 'public'
+                          ? 'info'
+                          : 'secondary'
+                  }
+                  className="text-[10px]"
+                >
+                  <Globe className="h-2.5 w-2.5" />
+                  {info.network_mode === 'public'
+                    ? lang === 'zh'
+                      ? '公网集群'
+                      : 'Public Swarm'
+                    : info.network_mode === 'private'
+                      ? lang === 'zh'
+                        ? '内网集群'
+                        : 'Private Swarm'
+                      : info.network_mode === 'loopback'
+                        ? lang === 'zh'
+                          ? '通告地址异常 (127.0.0.1)'
+                          : 'Loopback Addr (127.0.0.1)'
+                        : lang === 'zh'
+                          ? '公私混合'
+                          : 'Mixed Addr'}
+                </Badge>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
               {isActive ? (
@@ -393,7 +532,9 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
               <Button
                 size="sm"
                 onClick={() => {
-                  setInitAdvertiseAddr(defaultAdv)
+                  const defaultMode: 'public' | 'private' = node.public_ip ? 'public' : 'private'
+                  setInitNetworkMode(defaultMode)
+                  setInitAdvertiseAddr(defaultMode === 'public' ? node.public_ip || defaultAdv : node.system_info?.private_ip || '')
                   setInitOpen(true)
                 }}
               >
@@ -414,6 +555,22 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
             </>
           ) : (
             <>
+              {info.control_available && (
+                <Button
+                  size="sm"
+                  variant={info.network_mode === 'loopback' || info.network_mode === 'mixed' ? 'default' : 'outline'}
+                  onClick={openSwitchDialog}
+                >
+                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                  {info.network_mode === 'loopback'
+                    ? lang === 'zh'
+                      ? '一键修复 / 切换公网内网'
+                      : 'Fix / Switch Network'
+                    : lang === 'zh'
+                      ? '切换公网 / 内网'
+                      : 'Switch Public / Private'}
+                </Button>
+              )}
               {info.control_available && info.swarm_nodes.length > 1 && (
                 <Button size="sm" variant="outline" onClick={handleSyncAgents} disabled={syncingAgents}>
                   {syncingAgents ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Network className="h-3.5 w-3.5" />}
@@ -751,19 +908,63 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
             <DialogTitle>{lang === 'zh' ? '初始化 Docker Swarm 集群' : 'Initialize Docker Swarm'}</DialogTitle>
             <DialogDescription>
               {lang === 'zh'
-                ? `将在节点 ${node.name} 上初始化 Swarm Manager。多网卡主机建议指定可供其他节点访问的广播 IP。`
-                : `Initialize a new Swarm Manager on ${node.name}. Specify an Advertise IP reachable by other nodes on multi-NIC hosts.`}
+                ? `将在节点 ${node.name} 上初始化 Swarm Manager。请选择集群通信模式（公网或内网），系统会自动填充对应通告 IP。`
+                : `Initialize a new Swarm Manager on ${node.name}. Choose Public or Private cluster networking.`}
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleInit} className="space-y-3.5">
             <div className="space-y-1.5">
-              <Label>{lang === 'zh' ? '广播地址 AdvertiseAddr（可选）' : 'Advertise Address (optional)'}</Label>
+              <Label>{lang === 'zh' ? '集群网络模式' : 'Cluster Network Mode'}</Label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInitNetworkMode('public')
+                    setInitAdvertiseAddr(node.public_ip || '')
+                  }}
+                  className={`cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                    initNetworkMode === 'public'
+                      ? 'border-foreground bg-foreground text-background'
+                      : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <div className="font-medium">{lang === 'zh' ? '公网集群' : 'Public Cluster'}</div>
+                  <div className="mt-0.5 font-mono text-[10px] opacity-80">{node.public_ip || '—'}</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInitNetworkMode('private')
+                    setInitAdvertiseAddr(node.system_info?.private_ip || '')
+                  }}
+                  className={`cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                    initNetworkMode === 'private'
+                      ? 'border-foreground bg-foreground text-background'
+                      : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <div className="font-medium">{lang === 'zh' ? '内网集群' : 'Private Cluster'}</div>
+                  <div className="mt-0.5 font-mono text-[10px] opacity-80">{node.system_info?.private_ip || '—'}</div>
+                </button>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label>{lang === 'zh' ? '广播地址 AdvertiseAddr' : 'Advertise Address'}</Label>
               <Input
                 className="font-mono"
-                placeholder="203.0.113.10 或留空自动探测"
+                placeholder={initNetworkMode === 'public' ? '3.106.114.51' : '172.26.5.22'}
                 value={initAdvertiseAddr}
                 onChange={(e) => setInitAdvertiseAddr(e.target.value)}
               />
+              <p className="text-[11px] text-muted-foreground">
+                {initNetworkMode === 'public'
+                  ? lang === 'zh'
+                    ? '节点间通过公网 IP 组网，请确保安全组双向放行 TCP 2377、TCP/UDP 7946、UDP 4789。'
+                    : 'Peers connect via public IP; open TCP 2377, TCP/UDP 7946, UDP 4789 between nodes.'
+                  : lang === 'zh'
+                    ? '节点间通过同 VPC/局域网私网 IP 组网，适合内网互通的服务器。'
+                    : 'Peers connect via private VPC/LAN IP.'}
+              </p>
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setInitOpen(false)} disabled={busyKey === 'init'}>
@@ -775,6 +976,319 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Automated Public / Private Swarm Network Mode Switch Dialog */}
+      <Dialog open={switchOpen} onOpenChange={(o) => !(startingSwitch || switchJob?.status === 'running') && setSwitchOpen(o)}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ArrowLeftRight className="h-4 w-4 text-sky-400" />
+              {lang === 'zh' ? `一键切换公网 / 内网集群 · ${node.name}` : `Switch Swarm Network Mode · ${node.name}`}
+            </DialogTitle>
+            <DialogDescription>
+              {lang === 'zh'
+                ? '通过各节点 Agent 自动完成：Manager 原地重建 (--force-new-cluster) → 成员节点自动退出并重连 → 清理旧 Down 节点 → 同步边缘转发与反代路由。'
+                : 'Automates Manager --force-new-cluster rebuild, member agent rejoin, stale node cleanup, and edge proxy sync.'}
+            </DialogDescription>
+          </DialogHeader>
+
+          {!switchJob ? (
+            <form onSubmit={handleStartSwitch} className="space-y-4">
+              <div className="space-y-1.5">
+                <Label>{lang === 'zh' ? '目标集群网络模式' : 'Target Cluster Network Mode'}</Label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={loadingPlan || startingSwitch}
+                    onClick={() => {
+                      setSwitchMode('public')
+                      void loadSwitchPlan('public')
+                    }}
+                    className={`cursor-pointer rounded-lg border p-3 text-left text-xs transition-colors ${
+                      switchMode === 'public'
+                        ? 'border-sky-500 bg-sky-500/10 text-foreground'
+                        : 'border-border bg-secondary/30 text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <div className="font-semibold">{lang === 'zh' ? '切换为公网集群' : 'Switch to Public Cluster'}</div>
+                    <div className="mt-1 text-[11px] opacity-80">
+                      {lang === 'zh'
+                        ? '所有节点以公网 IPv4 通告，适合内网隔离或跨机房服务器（需放行 2377 / 7946 / UDP 4789）'
+                        : 'All nodes advertise public IPv4 (for isolated VPCs / multi-cloud hosts)'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingPlan || startingSwitch}
+                    onClick={() => {
+                      setSwitchMode('private')
+                      void loadSwitchPlan('private')
+                    }}
+                    className={`cursor-pointer rounded-lg border p-3 text-left text-xs transition-colors ${
+                      switchMode === 'private'
+                        ? 'border-violet-500 bg-violet-500/10 text-foreground'
+                        : 'border-border bg-secondary/30 text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <div className="font-semibold">{lang === 'zh' ? '切换为内网集群' : 'Switch to Private Cluster'}</div>
+                    <div className="mt-1 text-[11px] opacity-80">
+                      {lang === 'zh'
+                        ? '所有节点以宿主机内网 IP 通告，适合同 VPC/局域网互通机器（低延迟、免公网流量）'
+                        : 'All nodes advertise host private VPC/LAN IP'}
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {loadingPlan ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {lang === 'zh' ? '正在检测各节点公私网 IP 与 Agent 状态...' : 'Probing cluster node IPs and Agent capabilities...'}
+                </div>
+              ) : switchPlan ? (
+                <>
+                  <div className="rounded-lg border border-border/70">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>{lang === 'zh' ? '节点' : 'Node'}</TableHead>
+                          <TableHead>{lang === 'zh' ? '当前 Swarm 地址' : 'Current Addr'}</TableHead>
+                          <TableHead>{lang === 'zh' ? '目标通告 IP（可微调）' : 'Target Advertise IP'}</TableHead>
+                          <TableHead>{lang === 'zh' ? '自动执行状态' : 'Automation'}</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {switchPlan.members.map((m) => (
+                          <TableRow key={m.swarm_node_id}>
+                            <TableCell className="text-xs">
+                              <div className="flex items-center gap-1.5 font-medium">
+                                <span>{m.hostname || m.swarm_node_id.slice(0, 12)}</span>
+                                <Badge variant={m.is_self ? 'info' : 'secondary'} className="text-[9px] px-1.5 py-0">
+                                  {m.is_self ? 'Manager' : m.role}
+                                </Badge>
+                              </div>
+                            </TableCell>
+                            <TableCell className="font-mono text-[11px]">
+                              <span className={m.current_addr === '127.0.0.1' || !m.current_addr ? 'text-rose-400' : 'text-muted-foreground'}>
+                                {m.current_addr || '—'}
+                              </span>
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                className="h-7 font-mono text-[11px]"
+                                placeholder={switchMode === 'public' ? '公网 IPv4' : '内网 IP'}
+                                value={memberOverrides[m.swarm_node_id] ?? ''}
+                                onChange={(e) =>
+                                  setMemberOverrides((prev) => ({ ...prev, [m.swarm_node_id]: e.target.value }))
+                                }
+                              />
+                            </TableCell>
+                            <TableCell className="text-[11px]">
+                              {m.can_auto_rejoin ? (
+                                <Badge variant="success" className="text-[10px]">
+                                  {m.is_self
+                                    ? lang === 'zh'
+                                      ? '自动原地重建'
+                                      : 'Auto Rebuild'
+                                    : lang === 'zh'
+                                      ? 'Agent 自动重连'
+                                      : 'Auto Rejoin'}
+                                </Badge>
+                              ) : (
+                                <div className="space-y-0.5">
+                                  <Badge variant="warning" className="text-[10px]">
+                                    {lang === 'zh' ? '需更新或手动执行' : 'Manual / Update'}
+                                  </Badge>
+                                  {m.unavailable_msg && (
+                                    <div className="max-w-[180px] text-[10px] leading-tight text-muted-foreground">
+                                      {m.unavailable_msg}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+
+                  <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-[11px] text-amber-600 dark:text-amber-400">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+                      {lang === 'zh' ? '切换须知（不会删除服务配置与数据卷）' : 'Before switching (services & volumes are preserved)'}
+                    </div>
+                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] opacity-90">
+                      <li>
+                        {lang === 'zh'
+                          ? '切换期间约有 1～2 分钟短暂服务抖动；若成员 Agent 尚未更新，建议先在「服务器集群」执行一次「一键更新版本」。'
+                          : 'Expect ~1–2 min brief interruption; update member agents first for full automation.'}
+                      </li>
+                      <li>
+                        {lang === 'zh'
+                          ? '请确认各节点安全组/防火墙已双向放行 TCP 2377、TCP+UDP 7946 以及 UDP 4789（Overlay/Ingress 网格）。'
+                          : 'Ensure TCP 2377, TCP+UDP 7946, and UDP 4789 are allowed between all cluster nodes.'}
+                      </li>
+                      {switchPlan.stateful_services && switchPlan.stateful_services.length > 0 && (
+                        <li>
+                          {lang === 'zh'
+                            ? `检测到有状态/数据库服务（${switchPlan.stateful_services.join('、')}），建议操作前先备份数据。`
+                            : `Stateful services detected (${switchPlan.stateful_services.join(', ')}); back up data first.`}
+                        </li>
+                      )}
+                    </ul>
+                  </div>
+                </>
+              ) : null}
+
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setSwitchOpen(false)} disabled={startingSwitch}>
+                  {lang === 'zh' ? '取消' : 'Cancel'}
+                </Button>
+                <Button type="submit" disabled={startingSwitch || loadingPlan || !switchPlan}>
+                  {startingSwitch && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {lang === 'zh'
+                    ? `通过 Agent 自动切换为${switchMode === 'public' ? '公网' : '内网'}集群`
+                    : `Auto-Switch to ${switchMode === 'public' ? 'Public' : 'Private'} Cluster`}
+                </Button>
+              </DialogFooter>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-2 rounded-lg border border-border/70 bg-secondary/30 p-3.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2 font-medium">
+                    {switchJob.status === 'running' && <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />}
+                    {switchJob.message}
+                  </span>
+                  <Badge
+                    variant={
+                      switchJob.status === 'completed'
+                        ? 'success'
+                        : switchJob.status === 'failed'
+                          ? 'destructive'
+                          : switchJob.status === 'partial'
+                            ? 'warning'
+                            : 'info'
+                    }
+                    className="text-[10px]"
+                  >
+                    {switchJob.progress_pct}% · {switchJob.status}
+                  </Badge>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      switchJob.status === 'failed'
+                        ? 'bg-rose-500'
+                        : switchJob.status === 'partial'
+                          ? 'bg-amber-500'
+                          : 'bg-sky-500'
+                    }`}
+                    style={{ width: `${switchJob.progress_pct}%` }}
+                  />
+                </div>
+                {switchJob.error && <div className="text-[11px] text-rose-400">{switchJob.error}</div>}
+              </div>
+
+              <div className="space-y-2">
+                {switchJob.members.map((m) => (
+                  <div key={m.swarm_node_id} className="space-y-1.5 rounded-lg border border-border/60 p-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium">{m.hostname}</span>
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          {m.previous_addr || '—'} → {m.actual_addr || m.target_addr || '—'}
+                        </span>
+                      </div>
+                      <Badge
+                        variant={
+                          m.status === 'succeeded'
+                            ? 'success'
+                            : m.status === 'failed'
+                              ? 'destructive'
+                              : m.status === 'manual_required'
+                                ? 'warning'
+                                : 'info'
+                        }
+                        className="text-[10px]"
+                      >
+                        {m.status === 'succeeded'
+                          ? lang === 'zh'
+                            ? '已完成'
+                            : 'Done'
+                          : m.status === 'manual_required'
+                            ? lang === 'zh'
+                              ? '需手动执行'
+                              : 'Manual'
+                            : m.status === 'failed'
+                              ? lang === 'zh'
+                                ? '失败'
+                                : 'Failed'
+                              : lang === 'zh'
+                                ? '执行中'
+                                : m.status}
+                      </Badge>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">{m.message}</div>
+                    {m.error && <div className="text-[11px] text-rose-400">{m.error}</div>}
+                    {m.manual_command && m.status !== 'succeeded' && (
+                      <div className="relative rounded border border-border bg-black/50 p-2 font-mono text-[10px] text-zinc-300">
+                        <pre className="whitespace-pre-wrap break-all pr-16">{m.manual_command}</pre>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="absolute right-1.5 top-1.5 h-6 px-2 text-[10px]"
+                          onClick={() => copyText(`rejoin-${m.swarm_node_id}`, m.manual_command!)}
+                        >
+                          {copiedKey === `rejoin-${m.swarm_node_id}` ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {lang === 'zh' ? '复制' : 'Copy'}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {switchJob.logs && switchJob.logs.length > 0 && (
+                <pre className="max-h-32 overflow-y-auto rounded-lg border border-border bg-black/60 p-2.5 font-mono text-[10px] leading-relaxed text-zinc-300 whitespace-pre-wrap">
+                  {switchJob.logs.join('\n')}
+                </pre>
+              )}
+
+              <DialogFooter>
+                {switchJob.status !== 'running' && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setSwitchJob(null)
+                      void loadSwitchPlan(switchMode)
+                    }}
+                  >
+                    {lang === 'zh' ? '重新规划' : 'Plan Again'}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  disabled={switchJob.status === 'running'}
+                  onClick={() => {
+                    setSwitchOpen(false)
+                    void loadSwarm()
+                  }}
+                >
+                  {lang === 'zh' ? '完成并刷新' : 'Done & Refresh'}
+                </Button>
+              </DialogFooter>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
 

@@ -19,6 +19,7 @@ type Request struct {
 	Password   string `json:"password,omitempty"`
 	PrivateKey string `json:"private_key,omitempty"`
 	Image      string `json:"image,omitempty"`
+	SwarmMode  string `json:"swarm_mode,omitempty"` // public | private | ""
 	ServerURL  string `json:"-"`
 	NodeToken  string `json:"-"`
 }
@@ -103,6 +104,10 @@ func InstallAgent(ctx context.Context, req Request) (*Result, error) {
 
 	// Safely single-quote dynamic parameters
 	sq := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+	swarmEnv := ""
+	if mode := strings.ToLower(strings.TrimSpace(req.SwarmMode)); mode == "public" || mode == "private" {
+		swarmEnv = fmt.Sprintf("-e TINYPASS_SWARM_MODE=%s ", sq(mode))
+	}
 	installCmd := fmt.Sprintf(
 		"docker pull %s && (docker rm -f tinypass-agent >/dev/null 2>&1 || true) && "+
 			"docker run -d --name tinypass-agent --restart unless-stopped "+
@@ -112,8 +117,8 @@ func InstallAgent(ctx context.Context, req Request) (*Result, error) {
 			"-e TINYPASS_MODE=agent "+
 			"-e TINYPASS_SERVER_URL=%s "+
 			"-e TINYPASS_NODE_TOKEN=%s "+
-			"%s",
-		sq(req.Image), sq(req.ServerURL), sq(req.NodeToken), sq(req.Image),
+			"%s%s",
+		sq(req.Image), sq(req.ServerURL), sq(req.NodeToken), swarmEnv, sq(req.Image),
 	)
 
 	out2, err := runCmd(installCmd)

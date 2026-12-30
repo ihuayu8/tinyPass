@@ -47,6 +47,8 @@ export function MCPAISettingsTab({ user }: { user: User }) {
   const isAdmin = user.global_role === 'owner' || user.global_role === 'admin'
 
   const [mcpInfo, setMcpInfo] = useState<MCPInfo | null>(null)
+  const [toolSearch, setToolSearch] = useState('')
+  const [toolFilter, setToolFilter] = useState<'all' | 'read' | 'write'>('all')
   const [aiCfg, setAiCfg] = useState<AIConfig | null>(null)
   const [generatedToken, setGeneratedToken] = useState('')
   const [creatingToken, setCreatingToken] = useState(false)
@@ -222,6 +224,18 @@ export function MCPAISettingsTab({ user }: { user: User }) {
   )
 
   const activePreset = AI_PROVIDER_PRESETS.find((p) => p.id === provider)
+  const filteredTools = useMemo(() => {
+    if (!mcpInfo) return []
+    const q = toolSearch.trim().toLowerCase()
+    return mcpInfo.tools.filter((tool) => {
+      if (toolFilter === 'read' && tool.mutating) return false
+      if (toolFilter === 'write' && !tool.mutating) return false
+      if (!q) return true
+      return tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q)
+    })
+  }, [mcpInfo, toolSearch, toolFilter])
+  const readToolCount = mcpInfo ? mcpInfo.tools.filter((t) => !t.mutating).length : 0
+  const writeToolCount = mcpInfo ? mcpInfo.tools.filter((t) => t.mutating).length : 0
 
   return (
     <div className="space-y-6">
@@ -351,18 +365,47 @@ export function MCPAISettingsTab({ user }: { user: User }) {
           {/* Exposed Tools & Resources Catalog */}
           {mcpInfo && (
             <div className="space-y-3 pt-2 border-t border-border/70">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold">
                   <Wrench className="h-3.5 w-3.5 text-muted-foreground" />
                   {lang === 'zh' ? `已开放 MCP 工具 (${mcpInfo.tools.length})` : `Exposed MCP Tools (${mcpInfo.tools.length})`}
                 </div>
-                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <Database className="h-3 w-3" />
-                  {mcpInfo.resources.length} {lang === 'zh' ? '个只读资源 URI' : 'Resources'}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1 rounded-md border border-border/70 bg-secondary/20 p-0.5 text-[10px]">
+                    {(
+                      [
+                        ['all', lang === 'zh' ? `全部 ${mcpInfo.tools.length}` : `All ${mcpInfo.tools.length}`],
+                        ['read', lang === 'zh' ? `只读/诊断 ${readToolCount}` : `Read ${readToolCount}`],
+                        ['write', lang === 'zh' ? `写操作 ${writeToolCount}` : `Write ${writeToolCount}`],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setToolFilter(key)}
+                        className={cn(
+                          'rounded px-2 py-0.5 transition-colors cursor-pointer',
+                          toolFilter === key ? 'bg-accent text-foreground font-medium' : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <Input
+                    value={toolSearch}
+                    onChange={(e) => setToolSearch(e.target.value)}
+                    placeholder={lang === 'zh' ? '搜索工具...' : 'Filter tools...'}
+                    className="h-7 w-40 text-xs"
+                  />
+                  <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <Database className="h-3 w-3" />
+                    {mcpInfo.resources.length} {lang === 'zh' ? '个只读资源 URI' : 'Resources'}
+                  </div>
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {mcpInfo.tools.map((tool) => (
+                {filteredTools.map((tool) => (
                   <div
                     key={tool.name}
                     className="rounded-lg border border-border/70 bg-secondary/15 p-2.5 space-y-1 hover:border-border transition-colors"
@@ -399,8 +442,8 @@ export function MCPAISettingsTab({ user }: { user: User }) {
           </CardTitle>
           <CardDescription>
             {lang === 'zh'
-              ? '按 ⌘J / Ctrl+J 或点击左侧栏「AI 运维助手」即可在任意页面唤起 AI 对话。AI 助手直接复用上方全部 19 项 MCP 运维工具，并自动感知当前所在项目与服务上下文。'
-              : 'Press ⌘J / Ctrl+J anywhere to launch the built-in DevOps AI Copilot backed by all 19 MCP tools and live page context.'}
+              ? `按 ⌘J / Ctrl+J 或点击左侧栏「AI 运维助手」即可在任意页面唤起 AI 对话。AI 助手直接复用上方全部 ${mcpInfo ? mcpInfo.tools.length : ''} 项 MCP 运维与故障诊断工具，并自动感知当前所在集群节点、项目与服务上下文。`
+              : `Press ⌘J / Ctrl+J anywhere to launch the built-in DevOps AI Copilot backed by all ${mcpInfo ? mcpInfo.tools.length : ''} MCP ops & diagnostic tools and live page context.`}
           </CardDescription>
         </CardHeader>
         <CardContent>

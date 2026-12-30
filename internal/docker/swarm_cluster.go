@@ -51,6 +51,7 @@ type SwarmClusterInfo struct {
 	AdvertiseAddr            string          `json:"advertise_addr,omitempty"`
 	PublicAdvertiseAddr      string          `json:"public_advertise_addr,omitempty"`
 	PrivateAdvertiseAddr     string          `json:"private_advertise_addr,omitempty"`
+	NetworkMode              string          `json:"network_mode,omitempty"` // public | private | loopback | mixed
 	LoopbackAdvertiseWarning bool            `json:"loopback_advertise_warning,omitempty"`
 	WorkerToken              string          `json:"worker_token,omitempty"`
 	ManagerToken             string          `json:"manager_token,omitempty"`
@@ -61,17 +62,18 @@ type SwarmClusterInfo struct {
 
 // SwarmActionRequest describes a Swarm cluster or member-node management operation.
 type SwarmActionRequest struct {
-	Action        string            `json:"action"` // init | join | leave | update_node | remove_node
-	AdvertiseAddr string            `json:"advertise_addr,omitempty"`
-	ListenAddr    string            `json:"listen_addr,omitempty"`
-	RemoteAddrs   []string          `json:"remote_addrs,omitempty"`
-	JoinToken     string            `json:"join_token,omitempty"`
-	Force         bool              `json:"force,omitempty"`
-	SwarmNodeID   string            `json:"swarm_node_id,omitempty"`
-	Role          string            `json:"role,omitempty"`         // manager | worker
-	Availability  string            `json:"availability,omitempty"` // active | pause | drain
-	Labels        map[string]string `json:"labels,omitempty"`
-	UpdateLabels  bool              `json:"update_labels,omitempty"`
+	Action          string            `json:"action"` // init | join | rejoin | leave | update_node | remove_node
+	AdvertiseAddr   string            `json:"advertise_addr,omitempty"`
+	ListenAddr      string            `json:"listen_addr,omitempty"`
+	RemoteAddrs     []string          `json:"remote_addrs,omitempty"`
+	JoinToken       string            `json:"join_token,omitempty"`
+	Force           bool              `json:"force,omitempty"`
+	ForceNewCluster bool              `json:"force_new_cluster,omitempty"`
+	SwarmNodeID     string            `json:"swarm_node_id,omitempty"`
+	Role            string            `json:"role,omitempty"`         // manager | worker
+	Availability    string            `json:"availability,omitempty"` // active | pause | drain
+	Labels          map[string]string `json:"labels,omitempty"`
+	UpdateLabels    bool              `json:"update_labels,omitempty"`
 }
 
 // InspectSwarmCluster queries Docker Engine for Swarm cluster status, join tokens, and member nodes.
@@ -211,7 +213,66 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 		}
 	}
 
+	out.NetworkMode = DetectSwarmNetworkMode(out)
 	return out, nil
+}
+
+// DetectSwarmNetworkMode classifies the active Swarm cluster's actual advertised node addressing:
+// "loopback" if any ready node (or self) advertises 127.0.0.1/0.0.0.0,
+// "public" if all ready nodes advertise public IPs,
+// "private" if all ready nodes advertise private LAN/VPC IPs, or "mixed" if both exist.
+func DetectSwarmNetworkMode(info *SwarmClusterInfo) string {
+	if info == nil || info.LocalNodeState != "active" {
+		return ""
+	}
+	if info.LoopbackAdvertiseWarning || (info.NodeAddr != "" && netutil.IsLoopbackOrUnspecified(info.NodeAddr)) {
+		return "loopback"
+	}
+	var pubCount, privCount int
+	checkAddr := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return false
+		}
+		if host, _, err := net.SplitHostPort(raw); err == nil {
+			raw = host
+		}
+		if netutil.IsLoopbackOrUnspecified(raw) {
+			return true
+		}
+		if netutil.PublicIP(raw) != "" {
+			pubCount++
+		} else if netutil.PrivateIP(raw) != "" {
+			privCount++
+		}
+		return false
+	}
+
+	if len(info.SwarmNodes) > 0 {
+		for _, sn := range info.SwarmNodes {
+			if sn.State != "" && sn.State != "ready" {
+				continue
+			}
+			if checkAddr(sn.Addr) {
+				return "loopback"
+			}
+		}
+	} else if info.NodeAddr != "" {
+		if checkAddr(info.NodeAddr) {
+			return "loopback"
+		}
+	}
+
+	switch {
+	case pubCount > 0 && privCount == 0:
+		return "public"
+	case privCount > 0 && pubCount == 0:
+		return "private"
+	case pubCount > 0 && privCount > 0:
+		return "mixed"
+	default:
+		return ""
+	}
 }
 
 // RebuildJoinCommands regenerates join_worker_cmd and join_manager_cmd from AdvertiseAddr and tokens.
@@ -313,13 +374,23 @@ func (c *Client) ListSwarmNodes(ctx context.Context, selfNodeID string) ([]Swarm
 }
 
 // InitSwarm initializes a Docker Swarm cluster on this host.
+// When forceNewCluster is true, Docker rebuilds the single-node Raft quorum in place
+// with the new advertise address while preserving existing Swarm services, networks, and configs.
 func (c *Client) InitSwarm(ctx context.Context, advertiseAddr, listenAddr string) error {
+	return c.InitSwarmWithOptions(ctx, advertiseAddr, listenAddr, false)
+}
+
+// InitSwarmWithOptions initializes or force-rebuilds a Docker Swarm cluster on this host.
+func (c *Client) InitSwarmWithOptions(ctx context.Context, advertiseAddr, listenAddr string, forceNewCluster bool) error {
 	listenAddr = strings.TrimSpace(listenAddr)
 	if listenAddr == "" {
 		listenAddr = "0.0.0.0:2377"
 	}
 	payload := map[string]any{
 		"ListenAddr": listenAddr,
+	}
+	if forceNewCluster {
+		payload["ForceNewCluster"] = true
 	}
 	adv := strings.TrimSpace(advertiseAddr)
 	if adv == "" {
@@ -428,8 +499,18 @@ func (c *Client) RemoveSwarmNode(ctx context.Context, nodeID string, force bool)
 func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionRequest) error {
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "init":
-		return e.client.InitSwarm(ctx, req.AdvertiseAddr, req.ListenAddr)
+		return e.client.InitSwarmWithOptions(ctx, req.AdvertiseAddr, req.ListenAddr, req.ForceNewCluster)
 	case "join":
+		return e.client.JoinSwarm(ctx, req.RemoteAddrs, req.JoinToken, req.AdvertiseAddr, req.ListenAddr)
+	case "rejoin":
+		if err := e.client.LeaveSwarm(ctx, true); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not part of a swarm") {
+			return fmt.Errorf("leave previous swarm: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(600 * time.Millisecond):
+		}
 		return e.client.JoinSwarm(ctx, req.RemoteAddrs, req.JoinToken, req.AdvertiseAddr, req.ListenAddr)
 	case "leave":
 		return e.client.LeaveSwarm(ctx, req.Force)

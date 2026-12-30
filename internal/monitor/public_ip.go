@@ -37,25 +37,20 @@ func (c *publicIPCache) get(ctx context.Context, probe func(context.Context) str
 	return c.ip
 }
 
-func detectPublicIP(ctx context.Context) string {
-	if ip := netutil.PublicIP(os.Getenv("TINYPASS_PUBLIC_IP")); ip != "" {
-		return ip
-	}
-	// A UDP route lookup works on hosts with a directly assigned address.
-	// Inside Docker or behind NAT it usually only identifies a private interface.
-	if conn, err := (&net.Dialer{}).DialContext(ctx, "udp4", "1.1.1.1:80"); err == nil {
-		addr := conn.LocalAddr().(*net.UDPAddr)
-		_ = conn.Close()
-		if ip := netutil.PublicIP(addr.IP.String()); ip != "" {
-			return ip
-		}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api64.ipify.org", nil)
+func fetchPublicIP(ctx context.Context, endpoint, dialNetwork string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return ""
 	}
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dCtx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(dCtx, dialNetwork, addr)
+		},
+	}
 	// Go directly to the IP reflector, bypassing any outbound HTTP proxy.
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	client := &http.Client{Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return ""
@@ -69,4 +64,25 @@ func detectPublicIP(ctx context.Context) string {
 		return ""
 	}
 	return netutil.PublicIP(string(raw))
+}
+
+func detectPublicIP(ctx context.Context) string {
+	if ip := netutil.PublicIP(os.Getenv("TINYPASS_PUBLIC_IP")); ip != "" {
+		return ip
+	}
+	// A UDP route lookup works on hosts with a directly assigned address.
+	// Inside Docker or behind NAT it usually only identifies a private interface.
+	if conn, err := (&net.Dialer{}).DialContext(ctx, "udp4", "1.1.1.1:80"); err == nil {
+		addr := conn.LocalAddr().(*net.UDPAddr)
+		_ = conn.Close()
+		if ip := netutil.PublicIP(addr.IP.String()); ip != "" {
+			return ip
+		}
+	}
+	// Prefer public IPv4 on dual-stack hosts (AWS Lightsail/EC2, etc.) because DNS A records
+	// and cloud firewall rules commonly open IPv4 separately from IPv6.
+	if ip := fetchPublicIP(ctx, "https://api.ipify.org", "tcp4"); ip != "" {
+		return ip
+	}
+	return fetchPublicIP(ctx, "https://api64.ipify.org", "tcp")
 }

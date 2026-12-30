@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tinypass/tinypass/internal/netutil"
 )
 
 const apiVersion = "v1.45"
@@ -58,6 +60,29 @@ func NewClient(socketPath string) *Client {
 	return &Client{
 		socketPath: socketPath,
 		httpClient: &http.Client{Transport: transport},
+	}
+}
+
+type httpRewriteTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt *httpRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = rt.target.Scheme
+	clone.URL.Host = rt.target.Host
+	clone.Host = rt.target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+// NewHTTPClientForTest creates a Docker Client pointed at a mock HTTP server URL for testing.
+func NewHTTPClientForTest(rawURL string) *Client {
+	u, _ := url.Parse(rawURL)
+	return &Client{
+		httpClient: &http.Client{
+			Transport: &httpRewriteTransport{target: u, base: http.DefaultTransport},
+		},
 	}
 }
 
@@ -542,6 +567,7 @@ type RunSpec struct {
 	PortBindings  map[string][]map[string]string // "80/tcp": [{"HostPort":"8080"}]
 	ExposedPorts  map[string]struct{}
 	Network       string
+	NetworkMode   string // e.g. "host"
 	NetworkAlias  string
 	CPULimit      float64 // cores, e.g. 0.5 or 2
 	MemLimitBytes int64
@@ -566,6 +592,9 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, spec RunSpec) (str
 	}
 	if spec.AutoRemove {
 		hostCfg["AutoRemove"] = true
+	}
+	if spec.NetworkMode != "" {
+		hostCfg["NetworkMode"] = spec.NetworkMode
 	}
 	if len(spec.PortBindings) > 0 {
 		hostCfg["PortBindings"] = spec.PortBindings
@@ -645,6 +674,80 @@ func (c *Client) RemoveContainer(ctx context.Context, idOrName string, force boo
 		q = "?force=true"
 	}
 	return c.doJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(idOrName)+q, nil, nil)
+}
+
+// WaitContainer blocks until a container exits or ctx expires and returns its exit status code.
+func (c *Client) WaitContainer(ctx context.Context, idOrName string) (int, error) {
+	var res struct {
+		StatusCode int `json:"StatusCode"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/wait", nil, &res); err != nil {
+		return -1, err
+	}
+	return res.StatusCode, nil
+}
+
+// DetectHostPrivateIP returns the host machine's RFC1918/private LAN IPv4 address.
+// When tinyPass runs on the host network or natively on the host, it uses netutil.DetectLocalIP directly.
+// When running inside a Docker bridge container (e.g. tinypass-agent), it runs a short-lived
+// host-network probe container using the already-local image so it discovers the real host VPC/LAN IP
+// instead of the container's Docker bridge address (172.17.x.x / 172.18.x.x).
+func (c *Client) DetectHostPrivateIP(ctx context.Context, fallbackImage string) string {
+	if envIP := netutil.PrivateIP(os.Getenv("TINYPASS_HOST_PRIVATE_IP")); envIP != "" {
+		return envIP
+	}
+	localIP := netutil.PrivateIP(netutil.DetectLocalIP())
+
+	self, err := c.InspectSelfContainer(ctx)
+	if err != nil || self == nil {
+		// Not running inside a Docker container (native binary on host).
+		return localIP
+	}
+	if strings.EqualFold(strings.TrimSpace(self.HostConfig.NetworkMode), "host") {
+		return localIP
+	}
+
+	probeImage := strings.TrimSpace(self.Config.Image)
+	if probeImage == "" {
+		probeImage = strings.TrimSpace(fallbackImage)
+	}
+	if probeImage == "" {
+		return localIP
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cid, err := c.CreateAndStartContainer(probeCtx, RunSpec{
+		Name:          fmt.Sprintf("tinypass-ip-probe-%d", time.Now().UnixNano()),
+		Image:         probeImage,
+		Entrypoint:    []string{"/bin/sh"},
+		Cmd:           []string{"-c", `ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p'`},
+		NetworkMode:   "host",
+		RestartPolicy: "no",
+	})
+	if err != nil {
+		return localIP
+	}
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = c.RemoveContainer(rmCtx, cid, true)
+		rmCancel()
+	}()
+
+	_, _ = c.WaitContainer(probeCtx, cid)
+	var detected string
+	_ = c.StreamContainerLogs(probeCtx, cid, 5, false, func(line string) {
+		if detected != "" {
+			return
+		}
+		if ip := netutil.PrivateIP(strings.TrimSpace(line)); ip != "" {
+			detected = ip
+		}
+	})
+	if detected != "" {
+		return detected
+	}
+	return localIP
 }
 
 // RawStats matches Docker's /containers/{id}/stats?stream=false&one-shot=true payload.

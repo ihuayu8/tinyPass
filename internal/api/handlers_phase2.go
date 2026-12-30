@@ -421,6 +421,7 @@ func (s *Server) handleSSHBootstrapNode(w http.ResponseWriter, r *http.Request) 
 		PrivateKey string   `json:"private_key"`
 		Image      string   `json:"image"`
 		Labels     []string `json:"labels"`
+		SwarmMode  string   `json:"swarm_mode"` // public | private | none | ""
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -469,6 +470,7 @@ func (s *Server) handleSSHBootstrapNode(w http.ResponseWriter, r *http.Request) 
 		agentImg = s.cfg.AgentImage
 	}
 
+	swarmMode := normalizeSwarmNetworkMode(req.SwarmMode)
 	res, err := sshboot.InstallAgent(sshCtx, sshboot.Request{
 		Host:       req.Host,
 		Port:       req.Port,
@@ -476,6 +478,7 @@ func (s *Server) handleSSHBootstrapNode(w http.ResponseWriter, r *http.Request) 
 		Password:   req.Password,
 		PrivateKey: req.PrivateKey,
 		Image:      agentImg,
+		SwarmMode:  swarmMode,
 		ServerURL:  serverURL,
 		NodeToken:  plainToken,
 	})
@@ -492,8 +495,11 @@ func (s *Server) handleSSHBootstrapNode(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	if swarmMode != "" {
+		_ = s.store.SetSetting(r.Context(), "node_swarm_mode:"+node.ID, swarmMode)
+	}
 
-	s.audit(r, "node.ssh_bootstrap", "node", node.ID, map[string]any{"name": node.Name, "host": req.Host})
+	s.audit(r, "node.ssh_bootstrap", "node", node.ID, map[string]any{"name": node.Name, "host": req.Host, "swarm_mode": swarmMode})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"node":   s.nodeView(*node),
 		"output": res.Output,

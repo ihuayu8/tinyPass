@@ -490,11 +490,15 @@ func (s *Server) resolveAgentServerURL(r *http.Request) string {
 	return serverURL
 }
 
-func (s *Server) buildAgentInstallCommand(r *http.Request, plainToken string) string {
+func (s *Server) buildAgentInstallCommand(r *http.Request, plainToken string, swarmMode string) string {
 	serverURL := s.resolveAgentServerURL(r)
+	swarmEnv := ""
+	if m := normalizeSwarmNetworkMode(swarmMode); m != "" {
+		swarmEnv = fmt.Sprintf("  -e TINYPASS_SWARM_MODE=%s \\\n", m)
+	}
 	return fmt.Sprintf(
-		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n  %s",
-		serverURL, plainToken, s.cfg.AgentImage,
+		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n%s  %s",
+		serverURL, plainToken, swarmEnv, s.cfg.AgentImage,
 	)
 }
 
@@ -540,9 +544,10 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name   string   `json:"name"`
-		HostIP string   `json:"host_ip"`
-		Labels []string `json:"labels"`
+		Name      string   `json:"name"`
+		HostIP    string   `json:"host_ip"`
+		Labels    []string `json:"labels"`
+		SwarmMode string   `json:"swarm_mode"` // public | private | none | ""
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -553,6 +558,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "node name is required")
 		return
 	}
+	swarmMode := normalizeSwarmNetworkMode(req.SwarmMode)
 	plainToken, err := crypto.RandomToken(24)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -570,13 +576,17 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if swarmMode != "" {
+		_ = s.store.SetSetting(r.Context(), "node_swarm_mode:"+node.ID, swarmMode)
+	}
 
-	installCmd := s.buildAgentInstallCommand(r, plainToken)
+	installCmd := s.buildAgentInstallCommand(r, plainToken, swarmMode)
 
-	s.audit(r, "node.create", "node", node.ID, map[string]any{"name": node.Name, "host_ip": node.HostIP})
+	s.audit(r, "node.create", "node", node.ID, map[string]any{"name": node.Name, "host_ip": node.HostIP, "swarm_mode": swarmMode})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"node":            s.nodeView(*node),
 		"agent_token":     plainToken,
+		"swarm_mode":      swarmMode,
 		"install_command": installCmd,
 	})
 }
@@ -699,7 +709,8 @@ func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hub.DisconnectNode(node.ID, "agent token rotated")
 
-	installCmd := s.buildAgentInstallCommand(r, plainToken)
+	savedSwarmMode := normalizeSwarmNetworkMode(s.store.GetSetting(r.Context(), "node_swarm_mode:"+node.ID))
+	installCmd := s.buildAgentInstallCommand(r, plainToken, savedSwarmMode)
 	reinstallCmd := "docker rm -f tinypass-agent >/dev/null 2>&1 || true\n" + installCmd
 	s.audit(r, "node.token_rotate", "node", node.ID, map[string]any{"name": node.Name})
 	writeJSON(w, http.StatusOK, map[string]any{

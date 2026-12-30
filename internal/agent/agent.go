@@ -77,8 +77,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	// so the built-in edge reverse proxy can immediately dial Swarm service containers.
 	if !r.cfg.SwarmMember {
 		go func() {
-			nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			nCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
+			if r.cfg.SwarmMode == "public" || r.cfg.SwarmMode == "private" {
+				r.autoInitSwarmIfNeeded(nCtx, r.cfg.SwarmMode)
+			}
 			r.exec.Client().EnsureSelfConnectedToManagedNetworks(nCtx, r.cfg.NetworkName)
 		}()
 	}
@@ -550,8 +553,16 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}
-		aCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		aCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
+		if strings.EqualFold(strings.TrimSpace(req.Action), "rejoin") && r.cfg.SwarmMember {
+			if err := r.rejoinSwarmViaHelper(aCtx, req); err != nil {
+				reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+				return
+			}
+			reply(hub.CommandResultPayload{OK: true})
+			return
+		}
 		if err := r.exec.ExecuteSwarmAction(aCtx, req); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return

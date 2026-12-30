@@ -1231,6 +1231,22 @@ func (h *Hub) ExecuteNodeSwarmAction(ctx context.Context, nodeID string, req doc
 	return err
 }
 
+// SupportsSwarmRejoin reports whether the connected node agent supports atomic Swarm rejoin.
+func (h *Hub) SupportsSwarmRejoin(nodeID string) bool {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return true
+	}
+	h.mu.RLock()
+	ac, ok := h.agents[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	ac.metaMu.RLock()
+	defer ac.metaMu.RUnlock()
+	return ac.hasCapabilities && ac.capabilities[CapSwarmRejoin]
+}
+
 // EnsureSwarmNodeAgent idempotently deploys or removes the automatic Swarm global-mode member agent
 // service on a Swarm Manager node (local or remote).
 func (h *Hub) EnsureSwarmNodeAgent(ctx context.Context, clusterNodeID string, spec docker.SwarmNodeAgentSpec, remove bool) (bool, error) {
