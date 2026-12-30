@@ -569,6 +569,41 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true})
 
+	case hub.MsgWireGuardMesh:
+		var req docker.WireGuardSetupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		wCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		client := r.exec.Client()
+		var (
+			st  *docker.WireGuardNodeStatus
+			err error
+		)
+		switch strings.ToLower(strings.TrimSpace(req.Action)) {
+		case "up":
+			st, err = client.ApplyWireGuardMesh(wCtx, r.cfg.AgentImage, req)
+		case "down":
+			if derr := client.TeardownWireGuardMesh(wCtx, r.cfg.AgentImage, req.InterfaceName); derr != nil {
+				err = derr
+			} else {
+				iface, _ := docker.NormalizeWireGuardInterface(req.InterfaceName)
+				st = &docker.WireGuardNodeStatus{InterfaceName: iface, Active: false}
+			}
+		case "status", "":
+			st, err = client.InspectWireGuardStatus(wCtx, req.InterfaceName, req.VerifyPeers)
+		default:
+			err = fmt.Errorf("unsupported wireguard action %q", req.Action)
+		}
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(st)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
 	case hub.MsgEnsureSwarmAgent:
 		var req hub.EnsureSwarmAgentPayload
 		if err := json.Unmarshal(env.Payload, &req); err != nil {

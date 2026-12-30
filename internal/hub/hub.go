@@ -1247,6 +1247,54 @@ func (h *Hub) SupportsSwarmRejoin(nodeID string) bool {
 	return ac.hasCapabilities && ac.capabilities[CapSwarmRejoin]
 }
 
+// SupportsWireGuardMesh reports whether the connected node agent supports automated WireGuard mesh management.
+func (h *Hub) SupportsWireGuardMesh(nodeID string) bool {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return true
+	}
+	h.mu.RLock()
+	ac, ok := h.agents[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	ac.metaMu.RLock()
+	defer ac.metaMu.RUnlock()
+	return ac.hasCapabilities && ac.capabilities[MsgWireGuardMesh]
+}
+
+// ManageNodeWireGuard configures, queries, or tears down the WireGuard mesh container on a local or remote node.
+func (h *Hub) ManageNodeWireGuard(ctx context.Context, nodeID, fallbackImage string, req docker.WireGuardSetupRequest) (*docker.WireGuardNodeStatus, error) {
+	if nodeID == "" || nodeID == h.localNodeID {
+		client := h.localExec.Client()
+		switch strings.ToLower(strings.TrimSpace(req.Action)) {
+		case "up":
+			return client.ApplyWireGuardMesh(ctx, fallbackImage, req)
+		case "down":
+			if err := client.TeardownWireGuardMesh(ctx, fallbackImage, req.InterfaceName); err != nil {
+				return nil, err
+			}
+			iface, _ := docker.NormalizeWireGuardInterface(req.InterfaceName)
+			return &docker.WireGuardNodeStatus{InterfaceName: iface, Active: false}, nil
+		case "status", "":
+			return client.InspectWireGuardStatus(ctx, req.InterfaceName, req.VerifyPeers)
+		default:
+			return nil, fmt.Errorf("unsupported wireguard action %q", req.Action)
+		}
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgWireGuardMesh, req)
+	if err != nil {
+		return nil, err
+	}
+	var st docker.WireGuardNodeStatus
+	if len(res.Data) > 0 {
+		if err := json.Unmarshal(res.Data, &st); err != nil {
+			return nil, err
+		}
+	}
+	return &st, nil
+}
+
 // EnsureSwarmNodeAgent idempotently deploys or removes the automatic Swarm global-mode member agent
 // service on a Swarm Manager node (local or remote).
 func (h *Hub) EnsureSwarmNodeAgent(ctx context.Context, clusterNodeID string, spec docker.SwarmNodeAgentSpec, remove bool) (bool, error) {

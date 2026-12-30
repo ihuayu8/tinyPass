@@ -37,27 +37,41 @@ type SwarmNodeInfo struct {
 	IsSelf        bool              `json:"is_self"`
 }
 
+// WireGuardClusterSummary exposes a lightweight overview of a cluster's WireGuard mesh in Swarm status responses.
+type WireGuardClusterSummary struct {
+	Configured    bool   `json:"configured"`
+	Active        bool   `json:"active"`
+	InterfaceName string `json:"interface_name,omitempty"`
+	SubnetCIDR    string `json:"subnet_cidr,omitempty"`
+	ListenPort    int    `json:"listen_port,omitempty"`
+	PeerCount     int    `json:"peer_count,omitempty"`
+	SwarmUsingWG  bool   `json:"swarm_using_wg,omitempty"`
+}
+
 // SwarmClusterInfo captures Docker Swarm membership, join tokens, and member nodes for a host.
 type SwarmClusterInfo struct {
-	LocalNodeState           string          `json:"local_node_state"` // active | inactive | pending | error | locked
-	ControlAvailable         bool            `json:"control_available"`
-	NodeID                   string          `json:"node_id,omitempty"`
-	NodeAddr                 string          `json:"node_addr,omitempty"`
-	ClusterID                string          `json:"cluster_id,omitempty"`
-	Error                    string          `json:"error,omitempty"`
-	Managers                 int             `json:"managers"`
-	NodesCount               int             `json:"nodes_count"`
-	RemoteManagers           []string        `json:"remote_managers,omitempty"`
-	AdvertiseAddr            string          `json:"advertise_addr,omitempty"`
-	PublicAdvertiseAddr      string          `json:"public_advertise_addr,omitempty"`
-	PrivateAdvertiseAddr     string          `json:"private_advertise_addr,omitempty"`
-	NetworkMode              string          `json:"network_mode,omitempty"` // public | private | loopback | mixed
-	LoopbackAdvertiseWarning bool            `json:"loopback_advertise_warning,omitempty"`
-	WorkerToken              string          `json:"worker_token,omitempty"`
-	ManagerToken             string          `json:"manager_token,omitempty"`
-	JoinWorkerCmd            string          `json:"join_worker_cmd,omitempty"`
-	JoinManagerCmd           string          `json:"join_manager_cmd,omitempty"`
-	SwarmNodes               []SwarmNodeInfo `json:"swarm_nodes"`
+	LocalNodeState           string                   `json:"local_node_state"` // active | inactive | pending | error | locked
+	ControlAvailable         bool                     `json:"control_available"`
+	NodeID                   string                   `json:"node_id,omitempty"`
+	NodeAddr                 string                   `json:"node_addr,omitempty"`
+	ClusterID                string                   `json:"cluster_id,omitempty"`
+	Error                    string                   `json:"error,omitempty"`
+	Managers                 int                      `json:"managers"`
+	NodesCount               int                      `json:"nodes_count"`
+	RemoteManagers           []string                 `json:"remote_managers,omitempty"`
+	AdvertiseAddr            string                   `json:"advertise_addr,omitempty"`
+	PublicAdvertiseAddr      string                   `json:"public_advertise_addr,omitempty"`
+	PrivateAdvertiseAddr     string                   `json:"private_advertise_addr,omitempty"`
+	NetworkMode              string                   `json:"network_mode,omitempty"` // public | private | loopback | mixed
+	LoopbackAdvertiseWarning bool                     `json:"loopback_advertise_warning,omitempty"`
+	NATVXLANWarning          bool                     `json:"nat_vxlan_warning,omitempty"`
+	NATVXLANReason           string                   `json:"nat_vxlan_reason,omitempty"`
+	WireGuardMesh            *WireGuardClusterSummary `json:"wireguard_mesh,omitempty"`
+	WorkerToken              string                   `json:"worker_token,omitempty"`
+	ManagerToken             string                   `json:"manager_token,omitempty"`
+	JoinWorkerCmd            string                   `json:"join_worker_cmd,omitempty"`
+	JoinManagerCmd           string                   `json:"join_manager_cmd,omitempty"`
+	SwarmNodes               []SwarmNodeInfo          `json:"swarm_nodes"`
 }
 
 // SwarmActionRequest describes a Swarm cluster or member-node management operation.

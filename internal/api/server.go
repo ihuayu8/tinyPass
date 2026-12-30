@@ -43,6 +43,7 @@ type Server struct {
 	aiSvc         *ai.Service
 	agentUpdates  *agentUpdateTracker
 	swarmSwitches *swarmSwitchTracker
+	wgMeshes      *wireGuardMeshTracker
 	topology      *clusterTopologyState
 	webFS        fs.FS
 	logger       *slog.Logger
@@ -78,6 +79,7 @@ func NewServer(
 		aiSvc:         ai.NewService(st, mcpEng),
 		agentUpdates:  newAgentUpdateTracker(),
 		swarmSwitches: newSwarmSwitchTracker(),
+		wgMeshes:      newWireGuardMeshTracker(),
 		topology:      newClusterTopologyState(),
 		webFS:        webFS,
 		logger:       logger,
@@ -266,6 +268,11 @@ func (s *Server) Router() http.Handler {
 			r.Get("/nodes/{id}/swarm/switch-mode/plan", s.handleGetSwarmSwitchPlan)
 			r.Post("/nodes/{id}/swarm/switch-mode", s.handleSwitchSwarmNetworkMode)
 			r.Get("/nodes/{id}/swarm/switch-mode/status", s.handleGetSwarmSwitchStatus)
+			r.Get("/nodes/{id}/swarm/wireguard/plan", s.handleGetWireGuardMeshPlan)
+			r.Post("/nodes/{id}/swarm/wireguard/apply", s.handleApplyWireGuardMesh)
+			r.Get("/nodes/{id}/swarm/wireguard/status", s.handleGetWireGuardMeshStatus)
+			r.Post("/nodes/{id}/swarm/wireguard/verify", s.handleVerifyWireGuardMesh)
+			r.Post("/nodes/{id}/swarm/wireguard/teardown", s.handleTeardownWireGuardMesh)
 			r.Patch("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmUpdateNode)
 			r.Delete("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmRemoveNode)
 

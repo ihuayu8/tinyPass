@@ -105,26 +105,34 @@ func TestCertificateStatusLifecycle(t *testing.T) {
 	// RetryHostCertificates must clear prior error state and cancel any old per-host retry job.
 	canceledOld := false
 	oldDone := make(chan struct{})
-	eng.manageMu.Lock()
-	eng.hostJobs["retry.example.com"] = &certHostJob{
+	oldJob := &certHostJob{
 		cancel: func() {
 			canceledOld = true
-			close(oldDone)
+			// Hold the replacement here until it is canceled, before it can contact ACME.
+			<-oldDone
 		},
 		done: oldDone,
 	}
+	eng.manageMu.Lock()
+	eng.hostJobs["retry.example.com"] = oldJob
 	eng.manageMu.Unlock()
 	eng.RecordCertError("retry.example.com", "temporary dns failure")
 	eng.RetryHostCertificates([]string{"retry.example.com"})
+	eng.manageMu.Lock()
+	job := eng.hostJobs["retry.example.com"]
+	eng.manageMu.Unlock()
+	if job == nil || job == oldJob {
+		t.Fatal("expected a replacement certificate job")
+	}
+	job.cancel()
+	close(oldDone)
+	<-job.done
+	if !canceledOld {
+		t.Fatal("expected the previous certificate job to be canceled")
+	}
 	if status, _, lastErr := eng.CertificateStatus("retry.example.com"); status != "pending" || lastErr != "" {
 		t.Fatalf("expected RetryHostCertificates to reset error to pending, got status=%q err=%q", status, lastErr)
 	}
-	eng.manageMu.Lock()
-	if job, ok := eng.hostJobs["retry.example.com"]; ok {
-		job.cancel()
-	}
-	eng.manageMu.Unlock()
-	_ = canceledOld
 
 	// Listen error on HTTPS port must immediately surface via CertificateStatus.
 	eng.setListenErr(true, "bind: address already in use")

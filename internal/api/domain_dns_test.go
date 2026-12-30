@@ -308,6 +308,22 @@ func TestResolveClusterEdgeUpstreamsPrefersPrivateThenPublic(t *testing.T) {
 	}
 }
 
+// Record the hub's local proxy calls without starting ACME jobs for test domains.
+type tlsRetryProxy struct {
+	routes  []hub.ProxyRouteSpec
+	retried []string
+}
+
+func (p *tlsRetryProxy) UpdateRoutes(routes []hub.ProxyRouteSpec) { p.routes = routes }
+
+func (p *tlsRetryProxy) RetryHostCertificates(hosts []string) {
+	p.retried = append(p.retried, hosts...)
+}
+
+func (*tlsRetryProxy) RetryPendingCertificates()                     {}
+func (*tlsRetryProxy) ListenErrors() (string, string)                { return "", "" }
+func (*tlsRetryProxy) AllCertificateStatuses() []hub.DomainTLSReport { return nil }
+
 func TestRetryDomainTLSHandlesTypedNilProxyOfflineNodeWildcardAndLocalProxy(t *testing.T) {
 	s, st, _, localID, token := setupNodeVisibilityServer(t, true)
 	ctx := t.Context()
@@ -412,11 +428,19 @@ func TestRetryDomainTLSHandlesTypedNilProxyOfflineNodeWildcardAndLocalProxy(t *t
 		t.Fatalf("expected stale domain.NodeID to auto-heal to %s, got %+v err=%v", remoteNode.ID, healed, err)
 	}
 
-	// 4. With a real local proxy.Engine, retry returns 202 Accepted JSON.
-	realProxy := proxy.NewEngine(":0", ":0", "", true, t.TempDir(), logger)
-	s.hub = hub.New(st, localID, exec, realProxy, logger)
+	// 4. An enabled local proxy receives the HTTPS route and a targeted retry.
+	localProxy := &tlsRetryProxy{}
+	s.hub = hub.New(st, localID, exec, localProxy, logger)
 	w4 := postRetry(localDom.ID)
 	if w4.Code != 202 {
 		t.Fatalf("expected 202 Accepted with active local proxy, got %d: %s", w4.Code, w4.Body.String())
+	}
+	if !slices.ContainsFunc(localProxy.routes, func(r hub.ProxyRouteSpec) bool {
+		return r.Host == localDom.Host && r.HTTPSEnabled
+	}) {
+		t.Fatalf("expected HTTPS route for %s", localDom.Host)
+	}
+	if !slices.Equal(localProxy.retried, []string{localDom.Host}) {
+		t.Fatalf("expected retry only for %s, got %v", localDom.Host, localProxy.retried)
 	}
 }

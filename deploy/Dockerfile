@@ -21,9 +21,9 @@ ARG TARGETARCH=amd64
 ARG VERSION=0.5.0
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/tinypass ./cmd/tinypass
 
-# Stage 3: Minimal single-container runtime (~35MB) supporting both server & agent modes
+# Stage 3: Minimal single-container runtime (~36MB) supporting server, agent & WireGuard mesh modes
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata git docker-cli docker-cli-compose && \
+RUN apk add --no-cache ca-certificates tzdata git docker-cli docker-cli-compose wireguard-tools-wg iproute2 && \
     mkdir -p /var/lib/tinypass
 
 COPY --from=go-builder /out/tinypass /usr/local/bin/tinypass

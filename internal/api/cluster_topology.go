@@ -232,6 +232,7 @@ func (s *Server) refreshAllSwarmClusters(ctx context.Context) {
 				return
 			}
 			enrichSwarmClusterInfo(info, &node)
+			s.attachSwarmWireGuardAndNAT(iCtx, &node, info)
 			s.cacheSwarmClusterInfo(node.ID, info)
 			s.reconcileSwarmMemberAgentsForNode(node.ID, info)
 		}(n)
@@ -251,6 +252,7 @@ func (s *Server) refreshSwarmClusterCacheForNode(nodeID string) {
 		return
 	}
 	enrichSwarmClusterInfo(info, node)
+	s.attachSwarmWireGuardAndNAT(ctx, node, info)
 	s.cacheSwarmClusterInfo(nodeID, info)
 	s.reconcileSwarmMemberAgentsForNode(nodeID, info)
 }
@@ -594,6 +596,7 @@ func (s *Server) handleSyncSwarmAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enrichSwarmClusterInfo(info, node)
+	s.attachSwarmWireGuardAndNAT(ctx, node, info)
 	s.cacheSwarmClusterInfo(nodeID, info)
 	if _, rerr := s.reconcileSwarmMemberAgentsForNodeOpts(ctx, nodeID, info, true); rerr != nil {
 		writeErr(w, http.StatusBadGateway, rerr.Error())

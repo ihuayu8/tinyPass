@@ -569,6 +569,7 @@ type RunSpec struct {
 	Network       string
 	NetworkMode   string // e.g. "host"
 	NetworkAlias  string
+	CapAdd        []string
 	CPULimit      float64 // cores, e.g. 0.5 or 2
 	MemLimitBytes int64
 	RestartPolicy string
@@ -595,6 +596,9 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, spec RunSpec) (str
 	}
 	if spec.NetworkMode != "" {
 		hostCfg["NetworkMode"] = spec.NetworkMode
+	}
+	if len(spec.CapAdd) > 0 {
+		hostCfg["CapAdd"] = spec.CapAdd
 	}
 	if len(spec.PortBindings) > 0 {
 		hostCfg["PortBindings"] = spec.PortBindings

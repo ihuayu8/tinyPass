@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -114,6 +115,55 @@ func (c *Client) StartExecPTY(ctx context.Context, containerIDOrName, shell stri
 		Reader: br,
 		client: c,
 	}, nil
+}
+
+// ExecCommandOutput runs a non-interactive command inside a running container and returns its
+// combined output (with CRLF normalized to LF) and exit code.
+func (c *Client) ExecCommandOutput(ctx context.Context, containerIDOrName string, cmd []string) (string, int, error) {
+	if strings.TrimSpace(containerIDOrName) == "" || len(cmd) == 0 {
+		return "", -1, fmt.Errorf("container and command are required")
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	createBody := map[string]any{
+		"AttachStdin":  false,
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Tty":          true,
+		"Cmd":          cmd,
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(containerIDOrName)+"/exec", createBody, &created); err != nil {
+		return "", -1, fmt.Errorf("create exec: %w", err)
+	}
+	startPayload, _ := json.Marshal(map[string]any{
+		"Detach": false,
+		"Tty":    true,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://docker/"+apiVersion+"/exec/"+url.PathEscape(created.ID)+"/start", bytes.NewReader(startPayload))
+	if err != nil {
+		return "", -1, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", -1, fmt.Errorf("start exec: %w", err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return strings.TrimSpace(string(raw)), -1, fmt.Errorf("exec start failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if readErr != nil {
+		return "", -1, readErr
+	}
+
+	var inspect struct {
+		ExitCode int `json:"ExitCode"`
+	}
+	_ = c.doJSON(ctx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil, &inspect)
+	out := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	return out, inspect.ExitCode, nil
 }
 
 // ResolvePrimaryContainer returns an active running container ID for a Swarm Service or Compose stack.

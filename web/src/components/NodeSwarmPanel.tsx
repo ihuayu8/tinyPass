@@ -17,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Tag,
   Trash2,
   TriangleAlert,
@@ -32,6 +33,7 @@ import {
 import { formatBytes } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
+import { WireGuardMeshDialog } from '@/components/WireGuardMeshDialog'
 import { Badge, Button, Input, Label, StatusDot, Switch } from '@/components/ui/primitives'
 import {
   Dialog,
@@ -100,6 +102,9 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
   const [memberOverrides, setMemberOverrides] = useState<Record<string, string>>({})
   const [switchJob, setSwitchJob] = useState<SwarmSwitchJob | null>(null)
   const [startingSwitch, setStartingSwitch] = useState(false)
+
+  // One-click WireGuard mesh dialog
+  const [wgOpen, setWgOpen] = useState(false)
 
   // Join Swarm dialog
   const [joinOpen, setJoinOpen] = useState(false)
@@ -499,6 +504,21 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
                           : 'Mixed Addr'}
                 </Badge>
               )}
+              {isActive && info.wireguard_mesh?.configured && (
+                <Badge
+                  variant={info.wireguard_mesh.swarm_using_wg ? 'success' : 'info'}
+                  className="text-[10px]"
+                >
+                  <ShieldCheck className="h-2.5 w-2.5" />
+                  {info.wireguard_mesh.swarm_using_wg
+                    ? lang === 'zh'
+                      ? `WireGuard 内网 (${info.wireguard_mesh.subnet_cidr})`
+                      : `WireGuard (${info.wireguard_mesh.subnet_cidr})`
+                    : lang === 'zh'
+                      ? 'WireGuard 已配置'
+                      : 'WireGuard Ready'}
+                </Badge>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
               {isActive ? (
@@ -522,7 +542,7 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isActive && info.control_available && <NetworkDiagnostics node={node} />}
+          {isActive && info.control_available && <NetworkDiagnostics node={node} onOpenWireGuard={() => setWgOpen(true)} />}
           <Button size="sm" variant="outline" onClick={loadSwarm} disabled={loading}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             {lang === 'zh' ? '刷新' : 'Refresh'}
@@ -555,6 +575,22 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
             </>
           ) : (
             <>
+              {info.control_available && info.swarm_nodes.length > 1 && (
+                <Button
+                  size="sm"
+                  variant={info.nat_vxlan_warning ? 'default' : 'outline'}
+                  onClick={() => setWgOpen(true)}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {info.wireguard_mesh?.configured
+                    ? lang === 'zh'
+                      ? 'WireGuard 内网'
+                      : 'WireGuard Mesh'
+                    : lang === 'zh'
+                      ? '一键 WireGuard 组网'
+                      : 'WireGuard Mesh'}
+                </Button>
+              )}
               {info.control_available && (
                 <Button
                   size="sm"
@@ -604,6 +640,32 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
           )}
         </div>
       </div>
+
+      {/* Proactive 1:1 NAT VXLAN Warning Banner */}
+      {isActive && info.control_available && info.nat_vxlan_warning && (
+        <div className="flex flex-col gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+            <div className="space-y-1">
+              <div className="font-semibold text-amber-700 dark:text-amber-300">
+                {lang === 'zh'
+                  ? '检测到公网 1:1 NAT 集群 VXLAN 风险'
+                  : '1:1 NAT Public Swarm VXLAN Risk Detected'}
+              </div>
+              <div className="leading-relaxed text-muted-foreground">
+                {info.nat_vxlan_reason ||
+                  (lang === 'zh'
+                    ? '云主机公网 IP 不在本机网卡上，Docker Swarm VXLAN 跨节点 Overlay 容器互访与端口网格可能失效。建议使用一键 WireGuard 组网自动打通加密虚拟内网。'
+                    : 'Cloud public IPs are behind 1:1 NAT and not bound to local NICs, breaking Swarm VXLAN overlay and ingress mesh. Use One-Click WireGuard Mesh to build a private virtual network.')}
+              </div>
+            </div>
+          </div>
+          <Button size="sm" className="shrink-0" onClick={() => setWgOpen(true)}>
+            <ShieldCheck className="h-3.5 w-3.5" />
+            {lang === 'zh' ? '一键 WireGuard 组网' : 'One-Click WireGuard Mesh'}
+          </Button>
+        </div>
+      )}
 
       {/* Copyable Join Tokens panel (Manager only) */}
       {isActive && info.control_available && showTokens && (
@@ -1521,6 +1583,18 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* One-Click WireGuard Mesh Dialog */}
+      <WireGuardMeshDialog
+        nodeId={node.id}
+        nodeName={node.name}
+        open={wgOpen}
+        onOpenChange={setWgOpen}
+        onCompleted={(sw) => {
+          if (sw) setInfo(sw)
+          else loadSwarm()
+        }}
+      />
     </div>
   )
 }

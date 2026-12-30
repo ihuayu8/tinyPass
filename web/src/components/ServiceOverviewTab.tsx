@@ -120,9 +120,10 @@ export function ServiceOverviewTab({
   }
 
   const runningTasks = tasks.filter((t) => t.state === 'running').length
-  const nonShutdownTasks = tasks.filter((t) => t.state !== 'shutdown')
-  const hasShutdownTasks = tasks.length > nonShutdownTasks.length
-  const visibleTasks = showShutdown && hasShutdownTasks ? tasks : nonShutdownTasks.slice(0, 12)
+  const tableTasks = tasks.filter((t) => !(t.state === 'orphaned' && t.desired_state === 'shutdown'))
+  const nonShutdownTasks = tableTasks.filter((t) => t.state !== 'shutdown')
+  const hasShutdownTasks = tableTasks.length > nonShutdownTasks.length
+  const visibleTasks = showShutdown && hasShutdownTasks ? tableTasks : nonShutdownTasks.slice(0, 12)
   const latestDep = deployments[0]
   const totalMounts = (svc.volumes?.length ?? 0) + (svc.file_mounts?.length ?? 0)
 

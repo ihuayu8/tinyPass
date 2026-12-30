@@ -287,7 +287,7 @@ func (e *Executor) DiscoverHostApps(ctx context.Context) ([]DiscoveredApp, error
 }
 
 func isSelfContainer(c ContainerSummary, hostname string) bool {
-	if c.Labels["tinypass.internal"] == "swarm-agent" {
+	if c.Labels["tinypass.internal"] != "" {
 		return true
 	}
 	id := strings.ToLower(c.ID)
@@ -297,7 +297,7 @@ func isSelfContainer(c ContainerSummary, hostname string) bool {
 	}
 	for _, rawName := range c.Names {
 		name := strings.TrimPrefix(strings.ToLower(rawName), "/")
-		if name == "tinypass" || name == "tinypass-agent" || strings.HasPrefix(name, "tinypass-node-agent") {
+		if name == "tinypass" || name == "tinypass-agent" || name == "tinypass-wg-mesh" || strings.HasPrefix(name, "tinypass-node-agent") {
 			return true
 		}
 	}

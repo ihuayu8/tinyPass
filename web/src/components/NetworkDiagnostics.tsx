@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, Cable, CheckCircle2, CircleAlert, CircleMinus, Download, Loader2, Play, RefreshCw } from 'lucide-react'
+import { ArrowRight, Cable, CheckCircle2, CircleAlert, CircleMinus, Download, Loader2, Play, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { api, type NetworkCheck, type NetworkReport, type NodeItem, type PortMapping, type Service } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { diagnosticAdvice, skipped } from '@/lib/networkDiagnostics'
 import { cn } from '@/lib/utils'
 import { Badge, Button } from '@/components/ui/primitives'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/overlays'
+import { WireGuardMeshDialog } from '@/components/WireGuardMeshDialog'
 
-type Props = { node: NodeItem; service?: Service; port?: PortMapping }
+type Props = { node: NodeItem; service?: Service; port?: PortMapping; onOpenWireGuard?: () => void }
 
 const statusText: Record<string, [string, string]> = {
   ok: ['可达', 'Connected'], refused: ['连接被拒绝', 'Refused'], timeout: ['超时', 'Timeout'],
@@ -41,9 +42,9 @@ function download(report: NetworkReport) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function CheckTable({ report, zh }: { report: NetworkReport; zh: boolean }) {
+function CheckTable({ report, zh, onOpenWireGuard }: { report: NetworkReport; zh: boolean; onOpenWireGuard?: () => void }) {
   const [issuesOnly, setIssuesOnly] = useState(false)
-  const { nodes, checks, service } = report
+  const { nodes, checks, service, nat_vxlan: natVxlan } = report
   const kinds: Record<NetworkCheck['kind'], string> = {
     gossip: zh ? '节点发现' : 'Discovery', manager: zh ? '管理端口' : 'Management',
     task: zh ? '副本直连' : 'Task', published: zh ? '发布端口' : 'Published', public: zh ? '公网入口' : 'Public',
@@ -79,6 +80,51 @@ function CheckTable({ report, zh }: { report: NetworkReport; zh: boolean }) {
         </div>
       )}
 
+      {natVxlan?.detected && (
+        <section
+          className={cn(
+            'rounded-lg border px-3 py-2.5 space-y-2',
+            natVxlan.status === 'detected'
+              ? 'border-rose-500/40 bg-rose-500/10'
+              : 'border-amber-500/40 bg-amber-500/10',
+          )}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className={cn('mt-0.5 size-4 shrink-0', natVxlan.status === 'detected' ? 'text-rose-500' : 'text-amber-500')} />
+              <div className="space-y-1">
+                <h4 className={cn('font-semibold', natVxlan.status === 'detected' ? 'text-rose-600 dark:text-rose-300' : 'text-amber-700 dark:text-amber-300')}>
+                  {zh ? '检测到公网 1:1 NAT VXLAN 失效风险' : '1:1 NAT VXLAN Failure Detected'}
+                </h4>
+                <p className="leading-relaxed text-foreground/90">
+                  {zh ? natVxlan.summary_zh : natVxlan.summary_en}
+                </p>
+              </div>
+            </div>
+            {onOpenWireGuard && (
+              <Button type="button" size="sm" onClick={onOpenWireGuard} className="shrink-0">
+                <ShieldCheck className="size-3.5" />
+                {zh ? '一键 WireGuard 组网' : 'One-Click WireGuard Mesh'}
+              </Button>
+            )}
+          </div>
+          {natVxlan.evidence && natVxlan.evidence.length > 0 && (
+            <ul className="list-disc space-y-0.5 pl-6 text-[11px] leading-relaxed text-muted-foreground">
+              {natVxlan.evidence.map((ev) => (
+                <li key={ev}>{ev}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {natVxlan?.wireguard_active && !natVxlan.detected && (
+        <section className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-700 dark:text-emerald-300">
+          <ShieldCheck className="size-4 shrink-0 text-emerald-500" />
+          <span>{zh ? natVxlan.summary_zh : natVxlan.summary_en}</span>
+        </section>
+      )}
+
       {hints.length > 0 && (
         <section className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2.5">
           <h4 className="mb-1.5 font-medium text-amber-700 dark:text-amber-300">{zh ? '排查建议' : 'Troubleshooting'}</h4>
@@ -98,7 +144,15 @@ function CheckTable({ report, zh }: { report: NetworkReport; zh: boolean }) {
               {service && service.running >= 0 && <span>{n.running} {zh ? '个运行副本' : 'running'}</span>}
               {n.unhealthy > 0 && <span className="text-rose-500">{n.unhealthy} unhealthy</span>}
             </div>
-            <div className="break-all font-mono text-[11px]">Swarm {n.ip || '—'}</div>
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              <span className="break-all">Swarm {n.ip || '—'}</span>
+              {n.swarm_addr_local === false && (
+                <Badge variant="destructive" className="px-1.5 py-0 text-[9px]">1:1 NAT</Badge>
+              )}
+              {n.wireguard_ready && n.wireguard_ip && (
+                <Badge variant="success" className="px-1.5 py-0 text-[9px]">WG {n.wireguard_ip}</Badge>
+              )}
+            </div>
             <div className="break-all font-mono text-[11px] text-muted-foreground">{zh ? '公网' : 'Public'} {n.public_ip || '—'}</div>
           </div>
         ))}
@@ -132,10 +186,11 @@ function CheckTable({ report, zh }: { report: NetworkReport; zh: boolean }) {
   )
 }
 
-export function NetworkDiagnostics({ node, service, port }: Props) {
+export function NetworkDiagnostics({ node, service, port, onOpenWireGuard }: Props) {
   const { lang } = useI18n()
   const zh = lang === 'zh'
   const [open, setOpen] = useState(false)
+  const [wgOpen, setWgOpen] = useState(false)
   const [selected, setSelected] = useState<string[] | null>(null)
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
@@ -166,8 +221,19 @@ export function NetworkDiagnostics({ node, service, port }: Props) {
     }
   }
 
+  const handleLaunchWireGuard = () => {
+    if (onOpenWireGuard) {
+      setOpen(false)
+      onOpenWireGuard()
+    } else {
+      setOpen(false)
+      setWgOpen(true)
+    }
+  }
+
   const label = service ? (zh ? '端口诊断' : 'Test port') : (zh ? '节点互测' : 'Test peers')
   return (
+    <>
     <Dialog open={open} onOpenChange={(next) => {
       setOpen(next)
       if (!next) {
@@ -220,11 +286,20 @@ export function NetworkDiagnostics({ node, service, port }: Props) {
           </Button>
         </div>
         {error && <p role="alert" className="rounded-md bg-rose-500/10 p-3 text-xs text-rose-500">{error}</p>}
-        {report && <CheckTable report={report} zh={zh} />}
+        {report && <CheckTable report={report} zh={zh} onOpenWireGuard={handleLaunchWireGuard} />}
         <p className="text-[11px] leading-relaxed text-muted-foreground">
           {zh ? 'TCP 握手成功不能确认 HTTP 响应。UDP 未直接检测，请在受信任的节点之间核对 UDP 7946 和 VXLAN 端口（默认 UDP 4789）。' : 'A TCP handshake does not verify HTTP responses. UDP is untested. Check UDP 7946 and VXLAN (default UDP 4789) between trusted peers only.'}
         </p>
       </DialogContent>
     </Dialog>
+    {!onOpenWireGuard && (
+      <WireGuardMeshDialog
+        nodeId={node.id}
+        nodeName={node.name}
+        open={wgOpen}
+        onOpenChange={setWgOpen}
+      />
+    )}
+    </>
   )
 }

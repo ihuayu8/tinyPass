@@ -46,7 +46,7 @@ export function diagnosticAdvice(report: NetworkReport, zh: boolean) {
   if (outsideOnly) hints.push(naming(outsideOnly.target) + (zh ? ' 节点地址可达，公网入口失败。检查公网 IP、NAT、来源限制和云安全组。' : ' works internally but fails from the control plane. Check the public IP, NAT, allowed sources and cloud firewall.'))
   if (local.some(failed)) hints.push(zh ? '节点自身的发布端口不可达。检查容器是否监听目标端口及非回环地址，再检查 Docker 转发规则。' : 'A node cannot reach its published port. Check the application bind address, target port and Docker forwarding.')
   if (checks.some((c) => c.kind === 'published' && c.source !== c.target && failed(c))) hints.push(zh ? '跨节点访问发布端口失败。对比目标节点自测结果，检查节点间规则和 Swarm 路由网格。' : 'Compare cross-node failures with local checks and review peer rules and Swarm routing mesh.')
-  if (checks.some((c) => c.kind === 'task' && failed(c))) {
+  if (checks.some((c) => c.kind === 'task' && failed(c)) && !report.nat_vxlan?.detected) {
     hints.push(
       zh
         ? '副本直连超时/失败。请检查各节点防火墙/安全组是否双向放行 UDP 4789（VXLAN Overlay）与 TCP/UDP 7946，且所有节点的 Swarm --advertise-addr 均为彼此可达的公网或内网 IP（不能为 127.0.0.1）。'

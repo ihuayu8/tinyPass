@@ -423,6 +423,19 @@ export interface NetworkCheck {
   latency_ms: number
 }
 
+export interface NATVXLANAssessment {
+  status: 'ok' | 'warning' | 'detected' | string
+  detected: boolean
+  confirmed_by_host_nat?: boolean
+  confirmed_by_traffic?: boolean
+  affected_nodes?: string[]
+  evidence?: string[]
+  wireguard_active?: boolean
+  wireguard_recommended?: boolean
+  summary_zh?: string
+  summary_en?: string
+}
+
 export interface NetworkReport {
   checked_at: number
   cached: boolean
@@ -433,6 +446,10 @@ export interface NetworkReport {
     state: string
     ip: string
     public_ip: string
+    private_ip?: string
+    swarm_addr_local?: boolean
+    wireguard_ip?: string
+    wireguard_ready?: boolean
     agent: string
     running: number
     unhealthy: number
@@ -445,6 +462,7 @@ export interface NetworkReport {
     running: number
   }
   checks: NetworkCheck[]
+  nat_vxlan?: NATVXLANAssessment
 }
 
 export interface SwarmNodeInfo {
@@ -467,6 +485,16 @@ export interface SwarmNodeInfo {
   is_self: boolean
 }
 
+export interface WireGuardClusterSummary {
+  configured: boolean
+  active: boolean
+  interface_name?: string
+  subnet_cidr?: string
+  listen_port?: number
+  peer_count?: number
+  swarm_using_wg?: boolean
+}
+
 export interface SwarmClusterInfo {
   local_node_state: 'active' | 'inactive' | 'pending' | 'error' | 'locked' | string
   control_available: boolean
@@ -482,11 +510,135 @@ export interface SwarmClusterInfo {
   private_advertise_addr?: string
   network_mode?: 'public' | 'private' | 'loopback' | 'mixed' | string
   loopback_advertise_warning?: boolean
+  nat_vxlan_warning?: boolean
+  nat_vxlan_reason?: string
+  wireguard_mesh?: WireGuardClusterSummary
   worker_token?: string
   manager_token?: string
   join_worker_cmd?: string
   join_manager_cmd?: string
   swarm_nodes: SwarmNodeInfo[]
+}
+
+export interface WireGuardPeerStatus {
+  public_key: string
+  endpoint?: string
+  allowed_ips?: string
+  peer_ip?: string
+  latest_handshake: number
+  rx_bytes: number
+  tx_bytes: number
+  handshake_recent: boolean
+  ping_ok: boolean
+  ping_latency_ms?: number
+}
+
+export interface WireGuardNodeStatus {
+  active: boolean
+  container_running: boolean
+  interface_name: string
+  address_cidr?: string
+  ip?: string
+  public_key?: string
+  listen_port?: number
+  mtu?: number
+  peers?: WireGuardPeerStatus[]
+  error?: string
+}
+
+export interface WireGuardMeshMemberPlan {
+  swarm_node_id: string
+  hostname: string
+  role: string
+  is_self: boolean
+  state: string
+  current_swarm_addr: string
+  public_ip?: string
+  private_ip?: string
+  endpoint_ip: string
+  mesh_ip: string
+  public_key?: string
+  agent_rpc_id?: string
+  agent_online: boolean
+  can_auto_setup: boolean
+  can_auto_rejoin: boolean
+  agent_version?: string
+  unavailable_msg?: string
+  live_status?: WireGuardNodeStatus
+}
+
+export interface WireGuardMeshPlan {
+  cluster_node_id: string
+  cluster_name: string
+  configured: boolean
+  swarm_using_wg: boolean
+  current_swarm_mode: string
+  interface_name: string
+  subnet_cidr: string
+  listen_port: number
+  mtu: number
+  nat_vxlan_warning: boolean
+  nat_vxlan_reason?: string
+  stateful_services?: string[]
+  members: WireGuardMeshMemberPlan[]
+}
+
+export interface WireGuardPeerCheckResult {
+  peer_hostname: string
+  peer_mesh_ip: string
+  handshake_recent: boolean
+  ping_ok: boolean
+  ping_latency_ms?: number
+  rx_bytes?: number
+  tx_bytes?: number
+}
+
+export interface WireGuardMeshMemberStatus {
+  swarm_node_id: string
+  hostname: string
+  role: string
+  is_self: boolean
+  endpoint_ip: string
+  mesh_ip: string
+  public_key?: string
+  status: 'pending' | 'deploying' | 'verifying' | 'ready' | 'switched' | 'manual_required' | 'failed' | string
+  message: string
+  error?: string
+  manual_command?: string
+  peer_checks?: WireGuardPeerCheckResult[]
+}
+
+export interface WireGuardMeshJob {
+  id: string
+  cluster_node_id: string
+  cluster_name: string
+  interface_name: string
+  subnet_cidr: string
+  listen_port: number
+  mtu: number
+  auto_switch_swarm: boolean
+  status: 'running' | 'completed' | 'partial' | 'failed' | string
+  phase: 'preparing' | 'deploying' | 'verifying' | 'switching_swarm' | 'done' | string
+  progress_pct: number
+  message: string
+  error?: string
+  tunnel_verified: boolean
+  swarm_switched: boolean
+  logs: string[]
+  members: WireGuardMeshMemberStatus[]
+  swarm_switch_job?: SwarmSwitchJob
+  swarm?: SwarmClusterInfo
+  started_at: number
+  finished_at?: number
+}
+
+export interface WireGuardVerifyResult {
+  ok: boolean
+  interface_name: string
+  subnet_cidr: string
+  listen_port: number
+  swarm_using_wg: boolean
+  members: WireGuardMeshMemberStatus[]
 }
 
 export interface SwarmSwitchMemberPlan {
@@ -1210,6 +1362,43 @@ export const api = {
     request<{ job: SwarmSwitchJob | null }>(
       `/api/v1/nodes/${nodeId}/swarm/switch-mode/status${jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''}`,
     ),
+  getWireGuardMeshPlan: (nodeId: string, opts?: { subnet_cidr?: string; live?: boolean }) => {
+    const params = new URLSearchParams()
+    if (opts?.subnet_cidr) params.set('subnet_cidr', opts.subnet_cidr)
+    if (opts?.live) params.set('live', 'true')
+    const qs = params.toString()
+    return request<WireGuardMeshPlan>(`/api/v1/nodes/${nodeId}/swarm/wireguard/plan${qs ? `?${qs}` : ''}`)
+  },
+  applyWireGuardMesh: (
+    nodeId: string,
+    body: {
+      interface_name?: string
+      subnet_cidr?: string
+      listen_port?: number
+      mtu?: number
+      auto_switch_swarm?: boolean
+      endpoint_ips?: Record<string, string>
+      mesh_ips?: Record<string, string>
+    },
+  ) =>
+    request<WireGuardMeshJob>(`/api/v1/nodes/${nodeId}/swarm/wireguard/apply`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getWireGuardMeshStatus: (nodeId: string, jobId?: string) =>
+    request<{ job: WireGuardMeshJob | null; summary: WireGuardClusterSummary | null }>(
+      `/api/v1/nodes/${nodeId}/swarm/wireguard/status${jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''}`,
+    ),
+  verifyWireGuardMesh: (nodeId: string) =>
+    request<WireGuardVerifyResult>(`/api/v1/nodes/${nodeId}/swarm/wireguard/verify`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  teardownWireGuardMesh: (nodeId: string, force = false) =>
+    request<{ status: string; errors?: string[]; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/wireguard/teardown`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
   swarmJoin: (
     nodeId: string,
     body: {

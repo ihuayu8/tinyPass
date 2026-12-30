@@ -106,9 +106,12 @@ func TestSwarmNetworkModeDetectionAndAutomatedSwitch(t *testing.T) {
 	var mu sync.Mutex
 	currentAddr := "127.0.0.1"
 	sawForceNewCluster := false
+	hasGhostUnknown := true
+	removedGhostID := ""
 	mockDocker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		addr := currentAddr
+		ghost := hasGhostUnknown
 		mu.Unlock()
 		p := r.URL.Path
 		switch {
@@ -126,7 +129,7 @@ func TestSwarmNetworkModeDetectionAndAutomatedSwitch(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(p, "/nodes"):
-			_ = json.NewEncoder(w).Encode([]map[string]any{
+			nodes := []map[string]any{
 				{
 					"ID":      "mgr-node-1",
 					"Version": map[string]any{"Index": 1},
@@ -138,7 +141,26 @@ func TestSwarmNetworkModeDetectionAndAutomatedSwitch(t *testing.T) {
 					"Status":        map[string]any{"State": "ready", "Addr": addr},
 					"ManagerStatus": map[string]any{"Leader": true, "Reachability": "reachable", "Addr": addr + ":2377"},
 				},
-			})
+			}
+			if ghost {
+				nodes = append(nodes, map[string]any{
+					"ID":      "old-worker-unknown",
+					"Version": map[string]any{"Index": 1},
+					"Spec":    map[string]any{"Role": "worker", "Availability": "active"},
+					"Description": map[string]any{
+						"Hostname": "ip-172-26-5-187",
+						"Platform": map[string]any{"OS": "linux", "Architecture": "amd64"},
+					},
+					"Status": map[string]any{"State": "unknown", "Addr": "13.239.97.149"},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(nodes)
+		case r.Method == http.MethodDelete && strings.Contains(p, "/nodes/old-worker-unknown"):
+			mu.Lock()
+			hasGhostUnknown = false
+			removedGhostID = "old-worker-unknown"
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
 		case strings.HasSuffix(p, "/swarm"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ID":         "cluster-xyz",
@@ -229,6 +251,12 @@ func TestSwarmNetworkModeDetectionAndAutomatedSwitch(t *testing.T) {
 			}
 			if !sawForceNewCluster {
 				t.Fatal("expected ForceNewCluster=true on Manager /swarm/init")
+			}
+			mu.Lock()
+			gotRemoved := removedGhostID
+			mu.Unlock()
+			if gotRemoved != "old-worker-unknown" {
+				t.Fatalf("expected stale unknown worker node to be cleaned up, removed=%q cleaned=%v", gotRemoved, out.Job.CleanedOldIDs)
 			}
 			if out.Job.Swarm == nil || out.Job.Swarm.NetworkMode != "public" || out.Job.Swarm.NodeAddr != "3.106.114.51" {
 				t.Fatalf("expected rebuilt swarm in public mode at 3.106.114.51, got %+v", out.Job.Swarm)

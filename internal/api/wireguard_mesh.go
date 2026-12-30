@@ -1,0 +1,1579 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/tinypass/tinypass/internal/auth"
+	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/monitor"
+	"github.com/tinypass/tinypass/internal/netutil"
+	"github.com/tinypass/tinypass/internal/store"
+)
+
+const wgMeshSettingPrefix = "wg_mesh:"
+
+type wireGuardMeshPeerRecord struct {
+	Key         string `json:"key"`
+	Hostname    string `json:"hostname"`
+	SwarmNodeID string `json:"swarm_node_id,omitempty"`
+	MeshIP      string `json:"mesh_ip"`
+	EndpointIP  string `json:"endpoint_ip"`
+	PrivateKey  string `json:"private_key"`
+	PublicKey   string `json:"public_key"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+type wireGuardMeshState struct {
+	InterfaceName string                              `json:"interface_name"`
+	SubnetCIDR    string                              `json:"subnet_cidr"`
+	ListenPort    int                                 `json:"listen_port"`
+	MTU           int                                 `json:"mtu"`
+	PresharedKey  string                              `json:"preshared_key"`
+	Peers         map[string]*wireGuardMeshPeerRecord `json:"peers"`
+	UpdatedAt     int64                               `json:"updated_at"`
+}
+
+// WireGuardMeshMemberPlan previews how each Swarm node will participate in the WireGuard mesh.
+type WireGuardMeshMemberPlan struct {
+	SwarmNodeID      string                       `json:"swarm_node_id"`
+	Hostname         string                       `json:"hostname"`
+	Role             string                       `json:"role"`
+	IsSelf           bool                         `json:"is_self"`
+	State            string                       `json:"state"`
+	CurrentSwarmAddr string                       `json:"current_swarm_addr"`
+	PublicIP         string                       `json:"public_ip,omitempty"`
+	PrivateIP        string                       `json:"private_ip,omitempty"`
+	EndpointIP       string                       `json:"endpoint_ip"`
+	MeshIP           string                       `json:"mesh_ip"`
+	PublicKey        string                       `json:"public_key,omitempty"`
+	AgentRPCID       string                       `json:"agent_rpc_id,omitempty"`
+	AgentOnline      bool                         `json:"agent_online"`
+	CanAutoSetup     bool                         `json:"can_auto_setup"`
+	CanAutoRejoin    bool                         `json:"can_auto_rejoin"`
+	AgentVersion     string                       `json:"agent_version,omitempty"`
+	UnavailableMsg   string                       `json:"unavailable_msg,omitempty"`
+	LiveStatus       *docker.WireGuardNodeStatus  `json:"live_status,omitempty"`
+}
+
+// WireGuardMeshPlan is returned by GET /api/v1/nodes/{id}/swarm/wireguard/plan.
+type WireGuardMeshPlan struct {
+	ClusterNodeID    string                    `json:"cluster_node_id"`
+	ClusterName      string                    `json:"cluster_name"`
+	Configured       bool                      `json:"configured"`
+	SwarmUsingWG     bool                      `json:"swarm_using_wg"`
+	CurrentSwarmMode string                    `json:"current_swarm_mode"`
+	InterfaceName    string                    `json:"interface_name"`
+	SubnetCIDR       string                    `json:"subnet_cidr"`
+	ListenPort       int                       `json:"listen_port"`
+	MTU              int                       `json:"mtu"`
+	NATVXLANWarning  bool                      `json:"nat_vxlan_warning"`
+	NATVXLANReason   string                    `json:"nat_vxlan_reason,omitempty"`
+	StatefulServices []string                  `json:"stateful_services,omitempty"`
+	Members          []WireGuardMeshMemberPlan `json:"members"`
+}
+
+// WireGuardPeerCheckResult captures a single peer tunnel verification outcome on a node.
+type WireGuardPeerCheckResult struct {
+	PeerHostname    string  `json:"peer_hostname"`
+	PeerMeshIP      string  `json:"peer_mesh_ip"`
+	HandshakeRecent bool    `json:"handshake_recent"`
+	PingOK          bool    `json:"ping_ok"`
+	PingLatencyMS   float64 `json:"ping_latency_ms,omitempty"`
+	RxBytes         uint64  `json:"rx_bytes,omitempty"`
+	TxBytes         uint64  `json:"tx_bytes,omitempty"`
+}
+
+// WireGuardMeshMemberStatus tracks per-node progress during WireGuard deployment & verification.
+type WireGuardMeshMemberStatus struct {
+	SwarmNodeID   string                     `json:"swarm_node_id"`
+	Hostname      string                     `json:"hostname"`
+	Role          string                     `json:"role"`
+	IsSelf        bool                       `json:"is_self"`
+	EndpointIP    string                     `json:"endpoint_ip"`
+	MeshIP        string                     `json:"mesh_ip"`
+	PublicKey     string                     `json:"public_key,omitempty"`
+	Status        string                     `json:"status"` // pending | deploying | verifying | ready | switched | manual_required | failed
+	Message       string                     `json:"message"`
+	Error         string                     `json:"error,omitempty"`
+	ManualCommand string                     `json:"manual_command,omitempty"`
+	PeerChecks    []WireGuardPeerCheckResult `json:"peer_checks,omitempty"`
+}
+
+// WireGuardMeshJob represents an async one-click WireGuard mesh deployment, verification, and optional Swarm switch job.
+type WireGuardMeshJob struct {
+	ID              string                       `json:"id"`
+	ClusterNodeID   string                       `json:"cluster_node_id"`
+	ClusterName     string                       `json:"cluster_name"`
+	InterfaceName   string                       `json:"interface_name"`
+	SubnetCIDR      string                       `json:"subnet_cidr"`
+	ListenPort      int                          `json:"listen_port"`
+	MTU             int                          `json:"mtu"`
+	AutoSwitchSwarm bool                         `json:"auto_switch_swarm"`
+	Status          string                       `json:"status"` // running | completed | partial | failed
+	Phase           string                       `json:"phase"`  // preparing | deploying | verifying | switching_swarm | done
+	ProgressPct     int                          `json:"progress_pct"`
+	Message         string                       `json:"message"`
+	Error           string                       `json:"error,omitempty"`
+	TunnelVerified  bool                         `json:"tunnel_verified"`
+	SwarmSwitched   bool                         `json:"swarm_switched"`
+	Logs            []string                     `json:"logs"`
+	Members         []*WireGuardMeshMemberStatus `json:"members"`
+	SwarmSwitchJob  *SwarmSwitchJob              `json:"swarm_switch_job,omitempty"`
+	Swarm           *docker.SwarmClusterInfo     `json:"swarm,omitempty"`
+	StartedAt       int64                        `json:"started_at"`
+	FinishedAt      int64                        `json:"finished_at,omitempty"`
+}
+
+type wireGuardMeshTracker struct {
+	mu         sync.RWMutex
+	latestByCl map[string]string
+	jobs       map[string]*WireGuardMeshJob
+}
+
+func newWireGuardMeshTracker() *wireGuardMeshTracker {
+	return &wireGuardMeshTracker{
+		latestByCl: make(map[string]string),
+		jobs:       make(map[string]*WireGuardMeshJob),
+	}
+}
+
+func (t *wireGuardMeshTracker) cloneJob(j *WireGuardMeshJob) *WireGuardMeshJob {
+	if j == nil {
+		return nil
+	}
+	cp := *j
+	if len(j.Logs) > 0 {
+		cp.Logs = append([]string(nil), j.Logs...)
+	}
+	cp.Members = make([]*WireGuardMeshMemberStatus, len(j.Members))
+	for i, m := range j.Members {
+		mc := *m
+		if len(m.PeerChecks) > 0 {
+			mc.PeerChecks = append([]WireGuardPeerCheckResult(nil), m.PeerChecks...)
+		}
+		cp.Members[i] = &mc
+	}
+	if j.Swarm != nil {
+		sw := *j.Swarm
+		cp.Swarm = &sw
+	}
+	return &cp
+}
+
+func (t *wireGuardMeshTracker) getLatestForCluster(clusterNodeID string) *WireGuardMeshJob {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	id := t.latestByCl[clusterNodeID]
+	if id == "" {
+		return nil
+	}
+	return t.cloneJob(t.jobs[id])
+}
+
+func (t *wireGuardMeshTracker) getByID(id string) *WireGuardMeshJob {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.cloneJob(t.jobs[id])
+}
+
+func wgPeerIdentityKey(hostname, swarmNodeID string) string {
+	if h := strings.ToLower(strings.TrimSpace(hostname)); h != "" {
+		return "host:" + h
+	}
+	return "node:" + strings.TrimSpace(swarmNodeID)
+}
+
+func (s *Server) loadWireGuardMeshState(ctx context.Context, clusterNodeID string) *wireGuardMeshState {
+	if s.store == nil || clusterNodeID == "" {
+		return nil
+	}
+	raw := strings.TrimSpace(s.store.GetSetting(ctx, wgMeshSettingPrefix+clusterNodeID))
+	if raw == "" {
+		return nil
+	}
+	var st wireGuardMeshState
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return nil
+	}
+	if st.Peers == nil {
+		st.Peers = map[string]*wireGuardMeshPeerRecord{}
+	}
+	if st.InterfaceName == "" {
+		st.InterfaceName = docker.DefaultWireGuardInterface
+	}
+	if st.SubnetCIDR == "" {
+		st.SubnetCIDR = docker.DefaultWireGuardSubnet
+	}
+	if st.ListenPort == 0 {
+		st.ListenPort = docker.DefaultWireGuardPort
+	}
+	if st.MTU == 0 {
+		st.MTU = docker.DefaultWireGuardMTU
+	}
+	return &st
+}
+
+func (s *Server) saveWireGuardMeshState(ctx context.Context, clusterNodeID string, st *wireGuardMeshState) error {
+	if s.store == nil || clusterNodeID == "" || st == nil {
+		return nil
+	}
+	st.UpdatedAt = time.Now().Unix()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return s.store.SetSetting(ctx, wgMeshSettingPrefix+clusterNodeID, string(raw))
+}
+
+func (s *Server) clearWireGuardMeshState(ctx context.Context, clusterNodeID string) error {
+	if s.store == nil || clusterNodeID == "" {
+		return nil
+	}
+	return s.store.SetSetting(ctx, wgMeshSettingPrefix+clusterNodeID, "")
+}
+
+// attachSwarmWireGuardAndNAT enriches SwarmClusterInfo with saved WireGuard mesh metadata
+// and proactive 1:1 NAT VXLAN warnings for multi-node public-IP Swarm clusters.
+func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Node, info *docker.SwarmClusterInfo) {
+	if info == nil || node == nil {
+		return
+	}
+	info.NATVXLANWarning = false
+	info.NATVXLANReason = ""
+	info.WireGuardMesh = nil
+
+	readyNodes := make([]docker.SwarmNodeInfo, 0, len(info.SwarmNodes))
+	for _, sn := range info.SwarmNodes {
+		if sn.State == "" || sn.State == "ready" {
+			readyNodes = append(readyNodes, sn)
+		}
+	}
+
+	swarmUsingWG := false
+	if saved := s.loadWireGuardMeshState(ctx, node.ID); saved != nil && len(saved.Peers) > 0 {
+		pfx, pfxErr := netip.ParsePrefix(saved.SubnetCIDR)
+		allInWG := pfxErr == nil && len(readyNodes) > 0
+		if allInWG {
+			for _, sn := range readyNodes {
+				ip, err := netip.ParseAddr(strings.TrimSpace(sn.Addr))
+				if err != nil || !pfx.Contains(ip) {
+					allInWG = false
+					break
+				}
+			}
+		}
+		swarmUsingWG = allInWG
+		info.WireGuardMesh = &docker.WireGuardClusterSummary{
+			Configured:    true,
+			Active:        true,
+			InterfaceName: saved.InterfaceName,
+			SubnetCIDR:    saved.SubnetCIDR,
+			ListenPort:    saved.ListenPort,
+			PeerCount:     len(saved.Peers),
+			SwarmUsingWG:  swarmUsingWG,
+		}
+	}
+
+	if swarmUsingWG || info.LocalNodeState != "active" || len(readyNodes) < 2 {
+		return
+	}
+
+	// Detect multi-node public/mixed Swarm running on 1:1 NAT cloud VMs (where Swarm advertises
+	// a public IP while the host itself also has a distinct RFC1918 private LAN IP).
+	hasPublicSwarm := info.NetworkMode == "public" || info.NetworkMode == "mixed"
+	if !hasPublicSwarm {
+		return
+	}
+	mgrPriv := netutil.PrivateIP(node.SystemInfo.PrivateIP)
+	mgrPub := node.PublicIP()
+	if mgrPriv != "" && mgrPriv != mgrPub {
+		info.NATVXLANWarning = true
+		info.NATVXLANReason = fmt.Sprintf(
+			"检测到公网多节点集群疑似运行在云主机 1:1 NAT 环境下（宿主机网卡内网 IP 为 %s，公网 IP %s 位于云网关 NAT 上）。即使放通所有端口，Linux 内核 VXLAN (UDP 4789) 也可能无法建立跨节点容器 Overlay 网络与端口路由网格；推荐使用「一键 WireGuard 组网」自动建立加密虚拟内网。",
+			mgrPriv, mgrPub,
+		)
+	}
+}
+
+func chooseDefaultWireGuardSubnet(avoidIPs []string) string {
+	candidates := []string{
+		"10.200.0.0/24",
+		"10.201.0.0/24",
+		"10.250.0.0/24",
+		"172.30.200.0/24",
+		"100.120.0.0/24",
+	}
+	parsedAvoid := make([]netip.Addr, 0, len(avoidIPs))
+	for _, raw := range avoidIPs {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.Is4() {
+			parsedAvoid = append(parsedAvoid, ip)
+		}
+	}
+	for _, cand := range candidates {
+		pfx, err := netip.ParsePrefix(cand)
+		if err != nil {
+			continue
+		}
+		conflict := false
+		for _, ip := range parsedAvoid {
+			if pfx.Contains(ip) {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			return cand
+		}
+	}
+	return docker.DefaultWireGuardSubnet
+}
+
+func parseWireGuardSubnet(raw string) (netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		raw = docker.DefaultWireGuardSubnet
+	}
+	pfx, err := netip.ParsePrefix(raw)
+	if err != nil || !pfx.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("无效的 IPv4 网段 %q（示例：10.200.0.0/24）", raw)
+	}
+	if pfx.Bits() < 16 || pfx.Bits() > 29 {
+		return netip.Prefix{}, fmt.Errorf("网段掩码长度需在 /16 到 /29 之间（当前 /%d）", pfx.Bits())
+	}
+	return pfx.Masked(), nil
+}
+
+func allocateNextMeshIP(pfx netip.Prefix, used map[string]bool) string {
+	base := pfx.Addr().As4()
+	hostBits := 32 - pfx.Bits()
+	maxHosts := (1 << hostBits) - 2 // exclude network & broadcast
+	if maxHosts > 250 {
+		maxHosts = 250
+	}
+	baseU32 := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+	for offset := 1; offset <= maxHosts; offset++ {
+		v := baseU32 + uint32(offset)
+		ip := netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}).String()
+		if !used[ip] {
+			used[ip] = true
+			return ip
+		}
+	}
+	return ""
+}
+
+func (s *Server) buildWireGuardMeshPlan(ctx context.Context, node *store.Node, sw *docker.SwarmClusterInfo, overrideSubnet string, inspectLive bool) (*WireGuardMeshPlan, error) {
+	saved := s.loadWireGuardMeshState(ctx, node.ID)
+
+	allNodes, _ := s.store.ListNodes(ctx)
+	allNodes = store.FilterVisibleNodes(allNodes)
+	agg := s.aggregateSwarm(*node, allNodes, monitor.LiveSnapshot{}, sw)
+	bySwarmID := make(map[string]ServerMonitorItem, len(agg.MemberServers))
+	for _, ms := range agg.MemberServers {
+		if ms.SwarmNodeID != "" {
+			bySwarmID[ms.SwarmNodeID] = ms
+		}
+	}
+
+	var avoidIPs []string
+	for _, sn := range sw.SwarmNodes {
+		if !sn.IsSelf && sn.State != "ready" {
+			continue
+		}
+		if item, ok := bySwarmID[sn.ID]; ok {
+			avoidIPs = append(avoidIPs, item.PrivateIP, item.SystemInfo.PrivateIP)
+		}
+		avoidIPs = append(avoidIPs, sn.Addr)
+	}
+	avoidIPs = append(avoidIPs, node.SystemInfo.PrivateIP)
+
+	ifaceName := docker.DefaultWireGuardInterface
+	subnetCIDR := chooseDefaultWireGuardSubnet(avoidIPs)
+	listenPort := docker.DefaultWireGuardPort
+	mtu := docker.DefaultWireGuardMTU
+	if saved != nil {
+		ifaceName = saved.InterfaceName
+		subnetCIDR = saved.SubnetCIDR
+		listenPort = saved.ListenPort
+		mtu = saved.MTU
+	}
+	if strings.TrimSpace(overrideSubnet) != "" {
+		subnetCIDR = strings.TrimSpace(overrideSubnet)
+	}
+	subnetPfx, err := parseWireGuardSubnet(subnetCIDR)
+	if err != nil {
+		return nil, err
+	}
+	subnetCIDR = subnetPfx.String()
+
+	plan := &WireGuardMeshPlan{
+		ClusterNodeID:    node.ID,
+		ClusterName:      node.Name,
+		Configured:       saved != nil && len(saved.Peers) > 0,
+		SwarmUsingWG:     sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
+		CurrentSwarmMode: docker.DetectSwarmNetworkMode(sw),
+		InterfaceName:    ifaceName,
+		SubnetCIDR:       subnetCIDR,
+		ListenPort:       listenPort,
+		MTU:              mtu,
+		NATVXLANWarning:  sw.NATVXLANWarning,
+		NATVXLANReason:   sw.NATVXLANReason,
+		Members:          make([]WireGuardMeshMemberPlan, 0, len(sw.SwarmNodes)),
+	}
+
+	if svcs, err := s.store.ListAllServices(ctx, node.ID); err == nil {
+		for _, sv := range svcs {
+			if sv.Type == "compose" {
+				continue
+			}
+			if sv.DBEngine != "" || len(sv.Volumes) > 0 {
+				plan.StatefulServices = append(plan.StatefulServices, sv.Name)
+			}
+		}
+	}
+
+	// Reserve existing saved Mesh IPs inside this subnet so IP assignments never drift.
+	usedIPs := map[string]bool{}
+	if saved != nil {
+		for _, rec := range saved.Peers {
+			if ip, err := netip.ParseAddr(strings.TrimSpace(rec.MeshIP)); err == nil && subnetPfx.Contains(ip) {
+				usedIPs[ip.String()] = true
+			}
+		}
+	}
+
+	// Order self (Manager) first so Manager reliably gets .1 on fresh setup.
+	ordered := make([]docker.SwarmNodeInfo, 0, len(sw.SwarmNodes))
+	for _, sn := range sw.SwarmNodes {
+		if !sn.IsSelf && sn.State != "ready" {
+			continue
+		}
+		ordered = append(ordered, sn)
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].IsSelf != ordered[j].IsSelf {
+			return ordered[i].IsSelf
+		}
+		return ordered[i].Hostname < ordered[j].Hostname
+	})
+
+	for _, sn := range ordered {
+		item, hasItem := bySwarmID[sn.ID]
+		pubIP := netutil.PreferPublicIPv4(item.PublicIP, sn.Addr)
+		privIP := netutil.PrivateIP(item.PrivateIP)
+		if privIP == "" {
+			privIP = netutil.PrivateIP(item.SystemInfo.PrivateIP)
+		}
+		if privIP == "" {
+			privIP = netutil.PrivateIP(sn.Addr)
+		}
+		if sn.IsSelf {
+			pubIP = netutil.PreferPublicIPv4(node.PublicIP(), pubIP)
+			if p := netutil.PrivateIP(node.SystemInfo.PrivateIP); p != "" {
+				privIP = p
+			}
+		}
+
+		hostname := sn.Hostname
+		if hostname == "" && hasItem {
+			hostname = item.NodeName
+		}
+
+		var savedRec *wireGuardMeshPeerRecord
+		if saved != nil {
+			key := wgPeerIdentityKey(hostname, sn.ID)
+			if r, ok := saved.Peers[key]; ok {
+				savedRec = r
+			} else {
+				for _, r := range saved.Peers {
+					if r.SwarmNodeID != "" && r.SwarmNodeID == sn.ID {
+						savedRec = r
+						break
+					}
+				}
+			}
+		}
+
+		endpointIP := pubIP
+		if endpointIP == "" && savedRec != nil {
+			endpointIP = netutil.ReachableIP(savedRec.EndpointIP)
+		}
+		if endpointIP == "" {
+			endpointIP = netutil.ReachableIP(sn.Addr)
+		}
+
+		meshIP := ""
+		pubKey := ""
+		if savedRec != nil {
+			pubKey = savedRec.PublicKey
+			if ip, err := netip.ParseAddr(strings.TrimSpace(savedRec.MeshIP)); err == nil && subnetPfx.Contains(ip) {
+				meshIP = ip.String()
+			}
+		}
+		if meshIP == "" {
+			meshIP = allocateNextMeshIP(subnetPfx, usedIPs)
+		}
+
+		rpcID := ""
+		agentOnline := false
+		canAutoWG := false
+		canAutoRejoin := false
+		agentVer := ""
+		unavailMsg := ""
+
+		if sn.IsSelf {
+			rpcID = node.ID
+			agentOnline = s.hub.IsNodeOnline(node.ID)
+			agentVer = node.AgentVersion
+			canAutoRejoin = agentOnline
+			if !agentOnline {
+				unavailMsg = "管理节点 Agent 离线"
+			} else if !s.hub.SupportsWireGuardMesh(node.ID) {
+				unavailMsg = "管理节点 Agent 版本较旧，请先执行「一键更新版本」以支持自动 WireGuard 组网"
+			} else {
+				canAutoWG = true
+			}
+		} else if hasItem {
+			rpcID = item.ID
+			agentOnline = s.hub.IsNodeOnline(rpcID)
+			agentVer = item.AgentVersion
+			if !agentOnline {
+				unavailMsg = "成员节点 Agent 未在线，将提供手动 docker run 组网命令"
+			} else if !s.hub.SupportsWireGuardMesh(rpcID) {
+				unavailMsg = "成员节点 Agent 版本较旧，请先执行「一键更新版本」（或使用手动组网命令）"
+			} else {
+				canAutoWG = true
+				canAutoRejoin = s.hub.SupportsSwarmRejoin(rpcID)
+			}
+		} else {
+			unavailMsg = "未检测到该节点的 Agent 连接，将提供手动 docker run 组网命令"
+		}
+
+		plan.Members = append(plan.Members, WireGuardMeshMemberPlan{
+			SwarmNodeID:      sn.ID,
+			Hostname:         hostname,
+			Role:             sn.Role,
+			IsSelf:           sn.IsSelf,
+			State:            sn.State,
+			CurrentSwarmAddr: sn.Addr,
+			PublicIP:         pubIP,
+			PrivateIP:        privIP,
+			EndpointIP:       endpointIP,
+			MeshIP:           meshIP,
+			PublicKey:        pubKey,
+			AgentRPCID:       rpcID,
+			AgentOnline:      agentOnline,
+			CanAutoSetup:     canAutoWG,
+			CanAutoRejoin:    canAutoRejoin,
+			AgentVersion:     agentVer,
+			UnavailableMsg:   unavailMsg,
+		})
+	}
+
+	if inspectLive && plan.Configured {
+		var wg sync.WaitGroup
+		for i := range plan.Members {
+			if !plan.Members[i].CanAutoSetup || plan.Members[i].AgentRPCID == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				lCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				st, err := s.hub.ManageNodeWireGuard(lCtx, plan.Members[idx].AgentRPCID, s.cfg.AgentImage, docker.WireGuardSetupRequest{
+					Action:        "status",
+					InterfaceName: ifaceName,
+				})
+				if err == nil && st != nil {
+					plan.Members[idx].LiveStatus = st
+				}
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	return plan, nil
+}
+
+func (s *Server) handleGetWireGuardMeshPlan(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	nodeID := chi.URLParam(r, "id")
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	sw, err := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if err != nil {
+		writeMigrateErr(w, err)
+		return
+	}
+	if sw.LocalNodeState != "active" || !sw.ControlAvailable {
+		writeErr(w, http.StatusBadRequest, "仅支持在活跃的 Swarm Manager 节点上规划 WireGuard 组网")
+		return
+	}
+	enrichSwarmClusterInfo(sw, node)
+	s.attachSwarmWireGuardAndNAT(ctx, node, sw)
+	s.cacheSwarmClusterInfo(nodeID, sw)
+
+	plan, err := s.buildWireGuardMeshPlan(ctx, node, sw, r.URL.Query().Get("subnet_cidr"), r.URL.Query().Get("live") == "true")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleGetWireGuardMeshStatus(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	nodeID := chi.URLParam(r, "id")
+	jobID := strings.TrimSpace(r.URL.Query().Get("job_id"))
+	var job *WireGuardMeshJob
+	if jobID != "" {
+		job = s.wgMeshes.getByID(jobID)
+	} else {
+		job = s.wgMeshes.getLatestForCluster(nodeID)
+	}
+	var summary *docker.WireGuardClusterSummary
+	if saved := s.loadWireGuardMeshState(r.Context(), nodeID); saved != nil && len(saved.Peers) > 0 {
+		summary = &docker.WireGuardClusterSummary{
+			Configured:    true,
+			Active:        true,
+			InterfaceName: saved.InterfaceName,
+			SubnetCIDR:    saved.SubnetCIDR,
+			ListenPort:    saved.ListenPort,
+			PeerCount:     len(saved.Peers),
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job":     job,
+		"summary": summary,
+	})
+}
+
+func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	nodeID := chi.URLParam(r, "id")
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+
+	var req struct {
+		InterfaceName   string            `json:"interface_name"`
+		SubnetCIDR      string            `json:"subnet_cidr"`
+		ListenPort      int               `json:"listen_port"`
+		MTU             int               `json:"mtu"`
+		AutoSwitchSwarm *bool             `json:"auto_switch_swarm"`
+		EndpointIPs     map[string]string `json:"endpoint_ips"` // swarm_node_id -> public endpoint IP
+		MeshIPs         map[string]string `json:"mesh_ips"`     // swarm_node_id -> mesh IP
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	if active := s.wgMeshes.getLatestForCluster(nodeID); active != nil && active.Status == "running" {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "该集群正在执行 WireGuard 组网任务，请等待完成",
+			"job":   active,
+		})
+		return
+	}
+	if activeSw := s.swarmSwitches.getLatestForCluster(nodeID); activeSw != nil && activeSw.Status == "running" {
+		writeErr(w, http.StatusConflict, "该集群正在执行 Swarm 网络切换，请等待完成后再操作")
+		return
+	}
+
+	ifaceName, err := docker.NormalizeWireGuardInterface(req.InterfaceName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	listenPort := req.ListenPort
+	if listenPort == 0 {
+		listenPort = docker.DefaultWireGuardPort
+	}
+	if listenPort < 1 || listenPort > 65535 {
+		writeErr(w, http.StatusBadRequest, "UDP 监听端口必须在 1-65535 之间")
+		return
+	}
+	mtu := req.MTU
+	if mtu == 0 {
+		mtu = docker.DefaultWireGuardMTU
+	}
+	if mtu < 1280 || mtu > 1500 {
+		writeErr(w, http.StatusBadRequest, "MTU 必须在 1280-1500 之间")
+		return
+	}
+	autoSwitch := true
+	if req.AutoSwitchSwarm != nil {
+		autoSwitch = *req.AutoSwitchSwarm
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	sw, err := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if err != nil {
+		writeMigrateErr(w, err)
+		return
+	}
+	if sw.LocalNodeState != "active" || !sw.ControlAvailable {
+		writeErr(w, http.StatusBadRequest, "仅支持在活跃的 Swarm Manager 节点上配置 WireGuard 组网")
+		return
+	}
+	enrichSwarmClusterInfo(sw, node)
+	s.attachSwarmWireGuardAndNAT(ctx, node, sw)
+
+	plan, err := s.buildWireGuardMeshPlan(ctx, node, sw, req.SubnetCIDR, false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(plan.Members) < 2 {
+		writeErr(w, http.StatusBadRequest, "集群至少需要 2 台就绪节点才能组建 WireGuard 内网")
+		return
+	}
+	subnetPfx, err := parseWireGuardSubnet(plan.SubnetCIDR)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	plan.InterfaceName = ifaceName
+	plan.ListenPort = listenPort
+	plan.MTU = mtu
+
+	// Apply user overrides & validate uniqueness and reachability.
+	seenMeshIPs := map[string]string{}
+	for i := range plan.Members {
+		m := &plan.Members[i]
+		if ov := stripPortFromIP(req.EndpointIPs[m.SwarmNodeID]); ov != "" {
+			m.EndpointIP = ov
+		}
+		if ov := stripPortFromIP(req.MeshIPs[m.SwarmNodeID]); ov != "" {
+			m.MeshIP = ov
+		}
+		if ip := netutil.ReachableIP(m.EndpointIP); ip == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("节点 %s 缺少有效的公网/互通 Endpoint IP", m.Hostname))
+			return
+		} else {
+			m.EndpointIP = ip
+		}
+		mip, perr := netip.ParseAddr(strings.TrimSpace(m.MeshIP))
+		if perr != nil || !mip.Is4() || !subnetPfx.Contains(mip) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("节点 %s 的 WireGuard IP %q 不在网段 %s 内", m.Hostname, m.MeshIP, subnetPfx.String()))
+			return
+		}
+		m.MeshIP = mip.String()
+		if prev, dup := seenMeshIPs[m.MeshIP]; dup {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("节点 %s 与 %s 分配了重复的 WireGuard IP %s", prev, m.Hostname, m.MeshIP))
+			return
+		}
+		seenMeshIPs[m.MeshIP] = m.Hostname
+	}
+
+	now := time.Now().Unix()
+	job := &WireGuardMeshJob{
+		ID:              store.NewID(),
+		ClusterNodeID:   nodeID,
+		ClusterName:     node.Name,
+		InterfaceName:   ifaceName,
+		SubnetCIDR:      subnetPfx.String(),
+		ListenPort:      listenPort,
+		MTU:             mtu,
+		AutoSwitchSwarm: autoSwitch,
+		Status:          "running",
+		Phase:           "preparing",
+		ProgressPct:     8,
+		Message:         fmt.Sprintf("正在为 %d 台节点生成 WireGuard 密钥与组网配置...", len(plan.Members)),
+		Logs:            []string{fmt.Sprintf("开始一键 WireGuard 组网：接口=%s，网段=%s，UDP 端口=%d，MTU=%d，自动切换 Swarm=%v", ifaceName, subnetPfx.String(), listenPort, mtu, autoSwitch)},
+		Members:         make([]*WireGuardMeshMemberStatus, 0, len(plan.Members)),
+		StartedAt:       now,
+	}
+	for _, m := range plan.Members {
+		job.Members = append(job.Members, &WireGuardMeshMemberStatus{
+			SwarmNodeID: m.SwarmNodeID,
+			Hostname:    m.Hostname,
+			Role:        m.Role,
+			IsSelf:      m.IsSelf,
+			EndpointIP:  m.EndpointIP,
+			MeshIP:      m.MeshIP,
+			Status:      "pending",
+			Message:     "等待下发 WireGuard 配置...",
+		})
+	}
+
+	s.wgMeshes.mu.Lock()
+	s.wgMeshes.jobs[job.ID] = job
+	s.wgMeshes.latestByCl[nodeID] = job.ID
+	if len(s.wgMeshes.jobs) > 16 {
+		for k, v := range s.wgMeshes.jobs {
+			if k != job.ID && v.Status != "running" {
+				delete(s.wgMeshes.jobs, k)
+				if len(s.wgMeshes.jobs) <= 16 {
+					break
+				}
+			}
+		}
+	}
+	snap := s.wgMeshes.cloneJob(job)
+	s.wgMeshes.mu.Unlock()
+
+	s.audit(r, "swarm.wireguard_apply", "node", nodeID, map[string]any{
+		"name":              node.Name,
+		"interface_name":    ifaceName,
+		"subnet_cidr":       subnetPfx.String(),
+		"listen_port":       listenPort,
+		"mtu":               mtu,
+		"auto_switch_swarm": autoSwitch,
+		"members":           len(plan.Members),
+		"job_id":            job.ID,
+	})
+
+	go s.runWireGuardMeshJob(job, node, plan, sw, subnetPfx)
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.Node, plan *WireGuardMeshPlan, preSwarm *docker.SwarmClusterInfo, subnetPfx netip.Prefix) {
+	update := func(fn func(j *WireGuardMeshJob)) {
+		s.wgMeshes.mu.Lock()
+		fn(job)
+		s.wgMeshes.mu.Unlock()
+	}
+	appendLog := func(line string) {
+		update(func(j *WireGuardMeshJob) {
+			j.Logs = append(j.Logs, line)
+		})
+	}
+
+	// ---- Step 1: Load/generate Curve25519 keys + PSK & save encrypted mesh state ----
+	bgCtx := context.Background()
+	meshState := s.loadWireGuardMeshState(bgCtx, clusterNode.ID)
+	if meshState == nil {
+		meshState = &wireGuardMeshState{Peers: map[string]*wireGuardMeshPeerRecord{}}
+	}
+	meshState.InterfaceName = plan.InterfaceName
+	meshState.SubnetCIDR = subnetPfx.String()
+	meshState.ListenPort = plan.ListenPort
+	meshState.MTU = plan.MTU
+	if meshState.PresharedKey == "" || docker.ValidateWireGuardKey(meshState.PresharedKey) != nil {
+		psk, err := docker.GenerateWireGuardPresharedKey()
+		if err != nil {
+			update(func(j *WireGuardMeshJob) {
+				j.Status = "failed"
+				j.Phase = "done"
+				j.ProgressPct = 100
+				j.Error = "生成 WireGuard 预共享密钥失败: " + err.Error()
+				j.Message = "密钥生成失败"
+				j.FinishedAt = time.Now().Unix()
+			})
+			return
+		}
+		meshState.PresharedKey = psk
+	}
+
+	memberRecords := make([]*wireGuardMeshPeerRecord, len(plan.Members))
+	now := time.Now().Unix()
+	for i, m := range plan.Members {
+		key := wgPeerIdentityKey(m.Hostname, m.SwarmNodeID)
+		rec := meshState.Peers[key]
+		if rec == nil {
+			for _, existing := range meshState.Peers {
+				if existing.SwarmNodeID != "" && existing.SwarmNodeID == m.SwarmNodeID {
+					rec = existing
+					break
+				}
+			}
+		}
+		if rec == nil || docker.ValidateWireGuardKey(rec.PrivateKey) != nil || docker.ValidateWireGuardKey(rec.PublicKey) != nil {
+			priv, pub, err := docker.GenerateWireGuardKeyPair()
+			if err != nil {
+				update(func(j *WireGuardMeshJob) {
+					j.Status = "failed"
+					j.Phase = "done"
+					j.ProgressPct = 100
+					j.Error = fmt.Sprintf("为节点 %s 生成密钥对失败: %v", m.Hostname, err)
+					j.Message = "密钥生成失败"
+					j.FinishedAt = time.Now().Unix()
+				})
+				return
+			}
+			rec = &wireGuardMeshPeerRecord{
+				Key:        key,
+				PrivateKey: priv,
+				PublicKey:  pub,
+			}
+		}
+		rec.Key = key
+		rec.Hostname = m.Hostname
+		rec.SwarmNodeID = m.SwarmNodeID
+		rec.MeshIP = m.MeshIP
+		rec.EndpointIP = m.EndpointIP
+		rec.UpdatedAt = now
+		meshState.Peers[key] = rec
+		memberRecords[i] = rec
+		update(func(j *WireGuardMeshJob) {
+			j.Members[i].PublicKey = rec.PublicKey
+		})
+	}
+	if err := s.saveWireGuardMeshState(bgCtx, clusterNode.ID, meshState); err != nil {
+		appendLog("WARN: 持久化 WireGuard 组网配置失败: " + err.Error())
+	} else {
+		appendLog(fmt.Sprintf("[1/4] 已生成并加密保存 %d 台节点的 X25519 密钥与虚拟 IP 映射", len(plan.Members)))
+	}
+
+	// Build full-mesh WireGuardSetupRequest per node.
+	agentImage := strings.TrimSpace(s.cfg.AgentImage)
+	if agentImage == "" {
+		agentImage = "huayu8/tinypass:latest"
+	}
+	prefixBits := subnetPfx.Bits()
+	nodeRequests := make([]docker.WireGuardSetupRequest, len(plan.Members))
+	for i, m := range plan.Members {
+		peers := make([]docker.WireGuardPeerSpec, 0, len(plan.Members)-1)
+		verifyIPs := make([]string, 0, len(plan.Members)-1)
+		for j, other := range plan.Members {
+			if i == j {
+				continue
+			}
+			peers = append(peers, docker.WireGuardPeerSpec{
+				Hostname:            other.Hostname,
+				PublicKey:           memberRecords[j].PublicKey,
+				PresharedKey:        meshState.PresharedKey,
+				Endpoint:            net.JoinHostPort(other.EndpointIP, fmt.Sprintf("%d", plan.ListenPort)),
+				AllowedIPs:          other.MeshIP + "/32",
+				PersistentKeepalive: 25,
+			})
+			verifyIPs = append(verifyIPs, other.MeshIP)
+		}
+		nodeRequests[i] = docker.WireGuardSetupRequest{
+			Action:        "up",
+			InterfaceName: plan.InterfaceName,
+			AddressCIDR:   fmt.Sprintf("%s/%d", m.MeshIP, prefixBits),
+			ListenPort:    plan.ListenPort,
+			MTU:           plan.MTU,
+			PrivateKey:    memberRecords[i].PrivateKey,
+			Peers:         peers,
+			VerifyPeers:   verifyIPs,
+		}
+	}
+
+	// ---- Step 2: Deploy/sync WireGuard container on all capable nodes in parallel ----
+	update(func(j *WireGuardMeshJob) {
+		j.Phase = "deploying"
+		j.ProgressPct = 22
+		j.Message = fmt.Sprintf("步骤 2/4：正在向 %d 台节点下发并启动 WireGuard 虚拟网卡 (%s)...", len(plan.Members), plan.InterfaceName)
+	})
+
+	deployedIndices := make([]int, 0, len(plan.Members))
+	var depMu sync.Mutex
+	var wg sync.WaitGroup
+	for i := range plan.Members {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			m := plan.Members[idx]
+			manualCmd, _ := docker.BuildManualWireGuardCommand(agentImage, nodeRequests[idx])
+
+			if !m.CanAutoSetup || m.AgentRPCID == "" {
+				reason := m.UnavailableMsg
+				if reason == "" {
+					reason = "节点 Agent 离线或版本较旧，不支持自动配置 WireGuard"
+				}
+				update(func(j *WireGuardMeshJob) {
+					j.Members[idx].Status = "manual_required"
+					j.Members[idx].Error = reason
+					j.Members[idx].Message = "需升级 Agent 或手动执行组网命令"
+					j.Members[idx].ManualCommand = manualCmd
+					j.Logs = append(j.Logs, fmt.Sprintf("[2/4] %s 需手动组网：%s", m.Hostname, reason))
+				})
+				return
+			}
+
+			update(func(j *WireGuardMeshJob) {
+				j.Members[idx].Status = "deploying"
+				j.Members[idx].Message = fmt.Sprintf("正在启动 %s (%s/%d)...", plan.InterfaceName, m.MeshIP, prefixBits)
+			})
+
+			dCtx, dCancel := context.WithTimeout(bgCtx, 28*time.Second)
+			st, err := s.hub.ManageNodeWireGuard(dCtx, m.AgentRPCID, agentImage, nodeRequests[idx])
+			dCancel()
+			if err != nil || st == nil || !st.Active {
+				errMsg := "WireGuard 网卡未能进入 UP 状态"
+				if err != nil {
+					errMsg = err.Error()
+				} else if st != nil && st.Error != "" {
+					errMsg = st.Error
+				}
+				update(func(j *WireGuardMeshJob) {
+					j.Members[idx].Status = "failed"
+					j.Members[idx].Error = errMsg
+					j.Members[idx].Message = "启动 WireGuard 失败"
+					j.Members[idx].ManualCommand = manualCmd
+					j.Logs = append(j.Logs, fmt.Sprintf("ERROR: %s 启动 WireGuard 失败: %s", m.Hostname, errMsg))
+				})
+				return
+			}
+
+			update(func(j *WireGuardMeshJob) {
+				j.Members[idx].Status = "verifying"
+				j.Members[idx].Message = fmt.Sprintf("网卡 %s (%s) 已就绪，等待全节点握手校验...", plan.InterfaceName, m.MeshIP)
+				j.Logs = append(j.Logs, fmt.Sprintf("[2/4] %s 已启动 WireGuard (%s, IP=%s, UDP:%d)", m.Hostname, plan.InterfaceName, m.MeshIP, plan.ListenPort))
+			})
+			depMu.Lock()
+			deployedIndices = append(deployedIndices, idx)
+			depMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	allDeployed := len(deployedIndices) == len(plan.Members)
+	if len(deployedIndices) == 0 {
+		update(func(j *WireGuardMeshJob) {
+			j.Status = "failed"
+			j.Phase = "done"
+			j.ProgressPct = 100
+			j.Error = "没有任何节点成功启动 WireGuard（请先执行「一键更新版本」升级各节点 Agent）"
+			j.Message = "WireGuard 组网未启动"
+			j.FinishedAt = time.Now().Unix()
+		})
+		return
+	}
+
+	// ---- Step 3: Active Tunnel Verification Gate (Handshake + ICMP Ping across ALL pairs) ----
+	update(func(j *WireGuardMeshJob) {
+		j.Phase = "verifying"
+		j.ProgressPct = 50
+		j.Message = fmt.Sprintf("步骤 3/4：正在实测 %d 台节点间的 WireGuard 加密握手与内网连通性 (UDP %d)...", len(deployedIndices), plan.ListenPort)
+	})
+	appendLog(fmt.Sprintf("[3/4] 开始双向握手与内网 Ping 连通性校验（安全闸门：全部连通后再改动 Swarm）..."))
+
+	meshIPToHost := map[string]string{}
+	for _, m := range plan.Members {
+		meshIPToHost[m.MeshIP] = m.Hostname
+	}
+
+	allVerified := false
+	for attempt := 1; attempt <= 4; attempt++ {
+		if attempt > 1 {
+			time.Sleep(2500 * time.Millisecond)
+		} else {
+			time.Sleep(1200 * time.Millisecond)
+		}
+
+		passCount := 0
+		var verMu sync.Mutex
+		var vwg sync.WaitGroup
+		for _, idx := range deployedIndices {
+			vwg.Add(1)
+			go func(i int) {
+				defer vwg.Done()
+				m := plan.Members[i]
+				vCtx, vCancel := context.WithTimeout(bgCtx, 10*time.Second)
+				st, err := s.hub.ManageNodeWireGuard(vCtx, m.AgentRPCID, agentImage, docker.WireGuardSetupRequest{
+					Action:        "status",
+					InterfaceName: plan.InterfaceName,
+					VerifyPeers:   nodeRequests[i].VerifyPeers,
+				})
+				vCancel()
+				if err != nil || st == nil {
+					return
+				}
+				checks := make([]WireGuardPeerCheckResult, 0, len(st.Peers))
+				okPeers := 0
+				for _, p := range st.Peers {
+					checks = append(checks, WireGuardPeerCheckResult{
+						PeerHostname:    meshIPToHost[p.PeerIP],
+						PeerMeshIP:      p.PeerIP,
+						HandshakeRecent: p.HandshakeRecent,
+						PingOK:          p.PingOK,
+						PingLatencyMS:   p.PingLatencyMS,
+						RxBytes:         p.RxBytes,
+						TxBytes:         p.TxBytes,
+					})
+					if p.PingOK || p.HandshakeRecent {
+						okPeers++
+					}
+				}
+				expectedPeers := len(deployedIndices) - 1
+				nodeOK := expectedPeers > 0 && okPeers >= expectedPeers
+				update(func(j *WireGuardMeshJob) {
+					j.Members[i].PeerChecks = checks
+					if nodeOK {
+						j.Members[i].Status = "ready"
+						j.Members[i].Message = fmt.Sprintf("隧道已打通 (%d/%d 对端可达)", okPeers, expectedPeers)
+					} else {
+						j.Members[i].Message = fmt.Sprintf("握手校验中 (%d/%d 对端可达)...", okPeers, expectedPeers)
+					}
+				})
+				if nodeOK {
+					verMu.Lock()
+					passCount++
+					verMu.Unlock()
+				}
+			}(idx)
+		}
+		vwg.Wait()
+
+		update(func(j *WireGuardMeshJob) {
+			j.ProgressPct = 50 + (attempt * 5)
+		})
+		if allDeployed && passCount == len(plan.Members) {
+			allVerified = true
+			break
+		}
+	}
+
+	if !allVerified {
+		for _, idx := range deployedIndices {
+			update(func(j *WireGuardMeshJob) {
+				if j.Members[idx].Status != "ready" {
+					j.Members[idx].Status = "failed"
+					j.Members[idx].Error = fmt.Sprintf("部分对端 WireGuard 握手或 Ping 失败，请检查云安全组是否已双向放行 UDP %d", plan.ListenPort)
+					j.Members[idx].Message = fmt.Sprintf("隧道未全连通（请检查 UDP %d 防火墙）", plan.ListenPort)
+				}
+			})
+		}
+		reason := fmt.Sprintf(
+			"WireGuard 网卡已部署，但节点间隧道握手未全部通过——为避免中断集群，已暂停切换 Docker Swarm。请确认各节点防火墙/安全组已双向放行 UDP %d（若存在离线/旧版 Agent 节点，请先更新或执行手动命令），然后点击「重试组网校验」。",
+			plan.ListenPort,
+		)
+		update(func(j *WireGuardMeshJob) {
+			j.Status = "partial"
+			j.Phase = "done"
+			j.ProgressPct = 100
+			j.TunnelVerified = false
+			j.Error = reason
+			j.Message = reason
+			j.Logs = append(j.Logs, "WARN: "+reason)
+			j.FinishedAt = time.Now().Unix()
+		})
+		return
+	}
+
+	update(func(j *WireGuardMeshJob) {
+		j.TunnelVerified = true
+		j.ProgressPct = 72
+		j.Logs = append(j.Logs, fmt.Sprintf("[3/4] 全部 %d 台节点 WireGuard 隧道握手与内网 Ping 校验通过！", len(plan.Members)))
+	})
+
+	// ---- Step 4: Optionally switch Docker Swarm onto the verified WireGuard IPs ----
+	if !job.AutoSwitchSwarm {
+		finalCtx, finalCancel := context.WithTimeout(bgCtx, 15*time.Second)
+		finalSw, _ := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
+		if finalSw != nil {
+			enrichSwarmClusterInfo(finalSw, clusterNode)
+			s.attachSwarmWireGuardAndNAT(finalCtx, clusterNode, finalSw)
+			s.cacheSwarmClusterInfo(clusterNode.ID, finalSw)
+		}
+		finalCancel()
+		update(func(j *WireGuardMeshJob) {
+			j.Status = "completed"
+			j.Phase = "done"
+			j.ProgressPct = 100
+			j.Swarm = finalSw
+			j.Message = fmt.Sprintf("WireGuard 全互联加密内网 (%s) 已打通并校验通过（未切换 Swarm，可随时点击切换）", subnetPfx.String())
+			j.Logs = append(j.Logs, "[完成] WireGuard 组网已完成，按选项保留当前 Docker Swarm 配置")
+			j.FinishedAt = time.Now().Unix()
+		})
+		return
+	}
+
+	// Check if all Swarm nodes are ALREADY advertising their assigned WireGuard IPs.
+	alreadyOnWG := true
+	for _, m := range plan.Members {
+		if strings.TrimSpace(m.CurrentSwarmAddr) != m.MeshIP {
+			alreadyOnWG = false
+			break
+		}
+	}
+	if alreadyOnWG {
+		finalCtx, finalCancel := context.WithTimeout(bgCtx, 15*time.Second)
+		finalSw, _ := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
+		if finalSw != nil {
+			enrichSwarmClusterInfo(finalSw, clusterNode)
+			s.attachSwarmWireGuardAndNAT(finalCtx, clusterNode, finalSw)
+			s.cacheSwarmClusterInfo(clusterNode.ID, finalSw)
+		}
+		finalCancel()
+		update(func(j *WireGuardMeshJob) {
+			j.Status = "completed"
+			j.Phase = "done"
+			j.ProgressPct = 100
+			j.SwarmSwitched = true
+			j.Swarm = finalSw
+			for _, m := range j.Members {
+				m.Status = "switched"
+				m.Message = fmt.Sprintf("WireGuard 隧道与 Swarm 地址 (%s) 均已就绪", m.MeshIP)
+			}
+			j.Message = fmt.Sprintf("WireGuard 加密内网已同步，全部 %d 台 Swarm 节点均已运行在 %s 上", len(plan.Members), subnetPfx.String())
+			j.Logs = append(j.Logs, "[4/4] 所有 Swarm 节点已在使用 WireGuard 内网 IP，无需重建集群")
+			j.FinishedAt = time.Now().Unix()
+		})
+		return
+	}
+
+	update(func(j *WireGuardMeshJob) {
+		j.Phase = "switching_swarm"
+		j.ProgressPct = 76
+		j.Message = "步骤 4/4：WireGuard 隧道已打通，正在自动将 Docker Swarm 切换至 WireGuard 虚拟内网..."
+		j.Logs = append(j.Logs, "[4/4] 启动 Docker Swarm 内网切换（使用已验证的 WireGuard 虚拟 IP）...")
+	})
+
+	// Build SwarmSwitchPlan with explicit WireGuard Mesh IPs and execute inline.
+	swPlanCtx, swPlanCancel := context.WithTimeout(bgCtx, 15*time.Second)
+	swPlan := s.buildSwarmSwitchPlan(swPlanCtx, clusterNode, preSwarm, "private")
+	swPlanCancel()
+
+	meshIPBySwarmID := map[string]string{}
+	for _, m := range plan.Members {
+		meshIPBySwarmID[m.SwarmNodeID] = m.MeshIP
+	}
+	var mgrWGIP string
+	for i := range swPlan.Members {
+		if wgIP := meshIPBySwarmID[swPlan.Members[i].SwarmNodeID]; wgIP != "" {
+			swPlan.Members[i].TargetAddr = wgIP
+		}
+		if swPlan.Members[i].IsSelf {
+			mgrWGIP = swPlan.Members[i].TargetAddr
+		}
+	}
+
+	swJob := &SwarmSwitchJob{
+		ID:            store.NewID(),
+		ClusterNodeID: clusterNode.ID,
+		ClusterName:   clusterNode.Name,
+		TargetMode:    "private",
+		ManagerAddr:   net.JoinHostPort(mgrWGIP, "2377"),
+		Status:        "running",
+		ProgressPct:   10,
+		Message:       fmt.Sprintf("正在将 Swarm 切换至 WireGuard 内网 (%s)...", mgrWGIP),
+		Logs:          []string{fmt.Sprintf("由 WireGuard 一键组网触发 Swarm 内网切换，Manager 目标地址：%s", mgrWGIP)},
+		Members:       make([]*SwarmSwitchMemberStatus, 0, len(swPlan.Members)),
+		StartedAt:     time.Now().Unix(),
+	}
+	for _, m := range swPlan.Members {
+		swJob.Members = append(swJob.Members, &SwarmSwitchMemberStatus{
+			SwarmNodeID:  m.SwarmNodeID,
+			Hostname:     m.Hostname,
+			Role:         m.Role,
+			IsSelf:       m.IsSelf,
+			PreviousAddr: m.CurrentAddr,
+			TargetAddr:   m.TargetAddr,
+			Status:       "pending",
+			Message:      "等待切换至 WireGuard 内网...",
+		})
+	}
+	s.swarmSwitches.mu.Lock()
+	s.swarmSwitches.jobs[swJob.ID] = swJob
+	s.swarmSwitches.latestByCl[clusterNode.ID] = swJob.ID
+	s.swarmSwitches.mu.Unlock()
+
+	// Run Swarm switch synchronously while mirroring live status onto wgJob.
+	doneSwitch := make(chan struct{})
+	go func() {
+		defer close(doneSwitch)
+		s.runSwarmSwitchJob(swJob, clusterNode, swPlan, preSwarm)
+	}()
+
+	ticker := time.NewTicker(800 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-doneSwitch:
+			goto switchFinished
+		case <-ticker.C:
+			snapSw := s.swarmSwitches.getByID(swJob.ID)
+			if snapSw != nil {
+				update(func(j *WireGuardMeshJob) {
+					j.SwarmSwitchJob = snapSw
+					j.ProgressPct = 76 + (snapSw.ProgressPct*22)/100
+					j.Message = "步骤 4/4：" + snapSw.Message
+				})
+			}
+		}
+	}
+
+switchFinished:
+	finalSwJob := s.swarmSwitches.getByID(swJob.ID)
+	finalSw := finalSwJob.Swarm
+	if finalSw != nil {
+		fCtx, fCancel := context.WithTimeout(bgCtx, 10*time.Second)
+		s.attachSwarmWireGuardAndNAT(fCtx, clusterNode, finalSw)
+		s.cacheSwarmClusterInfo(clusterNode.ID, finalSw)
+		fCancel()
+	}
+
+	// Map final Swarm switch outcomes back to member statuses.
+	swMemberByHost := map[string]*SwarmSwitchMemberStatus{}
+	for _, sm := range finalSwJob.Members {
+		swMemberByHost[strings.ToLower(sm.Hostname)] = sm
+	}
+	update(func(j *WireGuardMeshJob) {
+		j.SwarmSwitchJob = finalSwJob
+		j.Swarm = finalSw
+		j.Phase = "done"
+		j.ProgressPct = 100
+		j.FinishedAt = time.Now().Unix()
+		for _, line := range finalSwJob.Logs {
+			j.Logs = append(j.Logs, "[Swarm] "+line)
+		}
+		for _, m := range j.Members {
+			if sm := swMemberByHost[strings.ToLower(m.Hostname)]; sm != nil {
+				if sm.Status == "succeeded" {
+					m.Status = "switched"
+					m.Message = fmt.Sprintf("WireGuard 与 Swarm (%s) 均已就绪", m.MeshIP)
+				} else {
+					m.Status = sm.Status
+					m.Message = sm.Message
+					m.Error = sm.Error
+					if sm.ManualCommand != "" {
+						m.ManualCommand = sm.ManualCommand
+					}
+				}
+			}
+		}
+		if finalSwJob.Status == "completed" {
+			j.Status = "completed"
+			j.SwarmSwitched = true
+			j.Message = fmt.Sprintf("一键 WireGuard 组网完成！全集群已切入加密虚拟内网 (%s)，Overlay 与端口路由网格已彻底恢复", subnetPfx.String())
+		} else {
+			j.Status = "partial"
+			j.Error = finalSwJob.Error
+			j.Message = "WireGuard 隧道已打通，但部分 Swarm 节点切换未全部完成，请查看下方节点提示"
+		}
+	})
+}
+
+func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	nodeID := chi.URLParam(r, "id")
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	saved := s.loadWireGuardMeshState(r.Context(), nodeID)
+	if saved == nil || len(saved.Peers) == 0 {
+		writeErr(w, http.StatusBadRequest, "该集群尚未配置 WireGuard 组网")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	sw, err := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if err != nil {
+		writeMigrateErr(w, err)
+		return
+	}
+	enrichSwarmClusterInfo(sw, node)
+	s.attachSwarmWireGuardAndNAT(ctx, node, sw)
+	plan, err := s.buildWireGuardMeshPlan(ctx, node, sw, saved.SubnetCIDR, false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	meshIPToHost := map[string]string{}
+	allMeshIPs := make([]string, 0, len(plan.Members))
+	for _, m := range plan.Members {
+		meshIPToHost[m.MeshIP] = m.Hostname
+		allMeshIPs = append(allMeshIPs, m.MeshIP)
+	}
+
+	results := make([]*WireGuardMeshMemberStatus, len(plan.Members))
+	var wg sync.WaitGroup
+	for i, m := range plan.Members {
+		results[i] = &WireGuardMeshMemberStatus{
+			SwarmNodeID: m.SwarmNodeID,
+			Hostname:    m.Hostname,
+			Role:        m.Role,
+			IsSelf:      m.IsSelf,
+			EndpointIP:  m.EndpointIP,
+			MeshIP:      m.MeshIP,
+			PublicKey:   m.PublicKey,
+			Status:      "failed",
+		}
+		if !m.CanAutoSetup || m.AgentRPCID == "" {
+			results[i].Status = "manual_required"
+			results[i].Message = m.UnavailableMsg
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, mem WireGuardMeshMemberPlan) {
+			defer wg.Done()
+			verifyIPs := make([]string, 0, len(allMeshIPs)-1)
+			for _, ip := range allMeshIPs {
+				if ip != mem.MeshIP {
+					verifyIPs = append(verifyIPs, ip)
+				}
+			}
+			vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
+			st, err := s.hub.ManageNodeWireGuard(vCtx, mem.AgentRPCID, s.cfg.AgentImage, docker.WireGuardSetupRequest{
+				Action:        "status",
+				InterfaceName: saved.InterfaceName,
+				VerifyPeers:   verifyIPs,
+			})
+			vCancel()
+			if err != nil {
+				results[idx].Error = err.Error()
+				results[idx].Message = "查询 WireGuard 状态失败"
+				return
+			}
+			if st == nil || !st.Active {
+				results[idx].Message = fmt.Sprintf("网卡 %s 未运行", saved.InterfaceName)
+				return
+			}
+			okPeers := 0
+			for _, p := range st.Peers {
+				results[idx].PeerChecks = append(results[idx].PeerChecks, WireGuardPeerCheckResult{
+					PeerHostname:    meshIPToHost[p.PeerIP],
+					PeerMeshIP:      p.PeerIP,
+					HandshakeRecent: p.HandshakeRecent,
+					PingOK:          p.PingOK,
+					PingLatencyMS:   p.PingLatencyMS,
+					RxBytes:         p.RxBytes,
+					TxBytes:         p.TxBytes,
+				})
+				if p.PingOK || p.HandshakeRecent {
+					okPeers++
+				}
+			}
+			if len(verifyIPs) == 0 || okPeers >= len(verifyIPs) {
+				results[idx].Status = "ready"
+				results[idx].Message = fmt.Sprintf("全部 %d 个对端互通", okPeers)
+			} else {
+				results[idx].Status = "failed"
+				results[idx].Message = fmt.Sprintf("仅 %d/%d 个对端互通（请检查 UDP %d）", okPeers, len(verifyIPs), saved.ListenPort)
+			}
+		}(i, m)
+	}
+	wg.Wait()
+
+	allOK := len(results) > 0
+	for _, r := range results {
+		if r.Status != "ready" {
+			allOK = false
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             allOK,
+		"interface_name": saved.InterfaceName,
+		"subnet_cidr":    saved.SubnetCIDR,
+		"listen_port":    saved.ListenPort,
+		"swarm_using_wg": sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
+		"members":        results,
+	})
+}
+
+func (s *Server) handleTeardownWireGuardMesh(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	nodeID := chi.URLParam(r, "id")
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	_ = decodeJSON(r, &req)
+
+	saved := s.loadWireGuardMeshState(r.Context(), nodeID)
+	ifaceName := docker.DefaultWireGuardInterface
+	if saved != nil && saved.InterfaceName != "" {
+		ifaceName = saved.InterfaceName
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	sw, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if sw != nil {
+		enrichSwarmClusterInfo(sw, node)
+		s.attachSwarmWireGuardAndNAT(ctx, node, sw)
+		if sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG && !req.Force {
+			writeErr(w, http.StatusConflict, "当前 Docker Swarm 正在使用 WireGuard 内网 IP 运行。请先切换 Swarm 到其他网络，或勾选强制移除后再卸载 WireGuard。")
+			return
+		}
+	}
+
+	// Teardown across Manager + all connected cluster members in parallel.
+	rpcIDs := map[string]bool{nodeID: true}
+	if sw != nil {
+		allNodes, _ := s.store.ListNodes(ctx)
+		agg := s.aggregateSwarm(*node, store.FilterVisibleNodes(allNodes), monitor.LiveSnapshot{}, sw)
+		for _, ms := range agg.MemberServers {
+			if ms.ID != "" {
+				rpcIDs[ms.ID] = true
+			}
+		}
+	}
+
+	var errs []string
+	var errMu sync.Mutex
+	var wg sync.WaitGroup
+	for rpcID := range rpcIDs {
+		if !s.hub.IsNodeOnline(rpcID) || !s.hub.SupportsWireGuardMesh(rpcID) {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			tCtx, tCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer tCancel()
+			if _, err := s.hub.ManageNodeWireGuard(tCtx, id, s.cfg.AgentImage, docker.WireGuardSetupRequest{
+				Action:        "down",
+				InterfaceName: ifaceName,
+			}); err != nil {
+				errMu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: %v", id, err))
+				errMu.Unlock()
+			}
+		}(rpcID)
+	}
+	wg.Wait()
+
+	_ = s.clearWireGuardMeshState(ctx, nodeID)
+	if sw != nil {
+		s.attachSwarmWireGuardAndNAT(ctx, node, sw)
+		s.cacheSwarmClusterInfo(nodeID, sw)
+	}
+	s.audit(r, "swarm.wireguard_teardown", "node", nodeID, map[string]any{"interface_name": ifaceName, "force": req.Force, "errors": errs})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "removed",
+		"errors": errs,
+		"swarm":  sw,
+	})
+}

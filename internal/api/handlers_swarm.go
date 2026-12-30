@@ -35,6 +35,7 @@ func (s *Server) handleInspectNodeSwarm(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	enrichSwarmClusterInfo(info, node)
+	s.attachSwarmWireGuardAndNAT(ctx, node, info)
 	s.cacheSwarmClusterInfo(nodeID, info)
 	go s.reconcileSwarmMemberAgentsForNode(nodeID, info)
 	writeJSON(w, http.StatusOK, info)

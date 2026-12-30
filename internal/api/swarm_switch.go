@@ -167,8 +167,8 @@ func (s *Server) buildSwarmSwitchPlan(ctx context.Context, node *store.Node, sw 
 	}
 
 	for _, sn := range sw.SwarmNodes {
-		// Skip already-down ghost nodes; they will be cleaned up automatically after switch.
-		if sn.State == "down" && !sn.IsSelf {
+		// Skip already-dead/ghost nodes (down / unknown / disconnected); they will be cleaned up after switch.
+		if !sn.IsSelf && sn.State != "ready" {
 			continue
 		}
 		item, hasItem := bySwarmID[sn.ID]
@@ -738,37 +738,56 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 		}
 	}
 
-	// ---- Step 4: Clean up old Down Swarm node entries & reconcile agents/routes ----
+	// ---- Step 4: Clean up old pre-switch ghost Swarm node entries (down / unknown / disconnected) & reconcile agents/routes ----
 	update(func(j *SwarmSwitchJob) {
 		j.ProgressPct = 88
 		j.Message = "步骤 4/4：正在清理旧节点记录、同步成员 Agent 边缘转发地址与反代路由..."
 	})
 
+	// Refresh live node list so we see every stale pre-switch record (Docker often marks
+	// pre-force-new-cluster workers as "unknown" or "disconnected" rather than "down").
+	refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	cur, refreshErr := s.hub.InspectNodeSwarm(refreshCtx, clusterNode.ID)
+	refreshCancel()
+	if refreshErr == nil && cur != nil {
+		latestSwarm = cur
+	}
+
 	var cleaned []string
 	if latestSwarm != nil {
 		for _, sn := range latestSwarm.SwarmNodes {
-			if sn.IsSelf || sn.State != "down" || !preOldIDs[sn.ID] {
+			if sn.IsSelf || sn.State == "ready" || !preOldIDs[sn.ID] {
 				continue
 			}
-			rmCtx, rmCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 12*time.Second)
+			if strings.EqualFold(sn.Role, "manager") {
+				_ = s.hub.ExecuteNodeSwarmAction(rmCtx, clusterNode.ID, docker.SwarmActionRequest{
+					Action:      "update_node",
+					SwarmNodeID: sn.ID,
+					Role:        "worker",
+				})
+			}
 			if err := s.hub.ExecuteNodeSwarmAction(rmCtx, clusterNode.ID, docker.SwarmActionRequest{
 				Action:      "remove_node",
 				SwarmNodeID: sn.ID,
 				Force:       true,
 			}); err == nil {
 				cleaned = append(cleaned, sn.ID)
+			} else {
+				appendLog(fmt.Sprintf("WARN: 清理旧节点 %s (%s, state=%s) 失败: %v", sn.Hostname, sn.ID[:min(12, len(sn.ID))], sn.State, err))
 			}
 			rmCancel()
 		}
 	}
 	if len(cleaned) > 0 {
-		appendLog(fmt.Sprintf("[4/4] 已自动清理 %d 条重建前的旧 Down 节点记录", len(cleaned)))
+		appendLog(fmt.Sprintf("[4/4] 已自动清理 %d 条重建前的旧节点残留记录", len(cleaned)))
 	}
 
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 25*time.Second)
 	finalInfo, _ := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
 	if finalInfo != nil {
 		enrichSwarmClusterInfo(finalInfo, clusterNode)
+		s.attachSwarmWireGuardAndNAT(finalCtx, clusterNode, finalInfo)
 		s.cacheSwarmClusterInfo(clusterNode.ID, finalInfo)
 		_, _ = s.reconcileSwarmMemberAgentsForNodeOpts(finalCtx, clusterNode.ID, finalInfo, true)
 	}
