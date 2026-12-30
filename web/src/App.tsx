@@ -67,6 +67,7 @@ function AppRoutes() {
     )
   }
 
+  const canDiagnose = user?.global_role === 'owner' || user?.global_role === 'admin'
   return (
     <BrowserRouter>
       <Toaster theme="dark" position="bottom-right" richColors />
@@ -84,12 +85,12 @@ function AppRoutes() {
         <Routes>
           <Route element={<Layout user={user} dbDialect={dbDialect} version={version} onLogout={handleLogout} />}>
             <Route path="/" element={<OverviewPage />} />
-            <Route path="/nodes" element={<NodesPage />} />
+            <Route path="/nodes" element={<NodesPage canDiagnose={canDiagnose} />} />
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/projects/:id" element={<ProjectDetailPage />} />
             <Route path="/templates" element={<TemplatesPage />} />
             <Route path="/migrate" element={<MigratePage />} />
-            <Route path="/services/:id" element={<ServiceDetailPage />} />
+            <Route path="/services/:id" element={<ServiceDetailPage canDiagnose={canDiagnose} />} />
             <Route path="/monitoring" element={<MonitoringPage />} />
             <Route path="/monitoring/servers/:serverId" element={<ServerMonitoringDetailPage />} />
             <Route path="/alerts" element={<AlertsPage />} />

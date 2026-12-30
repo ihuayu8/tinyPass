@@ -43,10 +43,10 @@ type SwarmServiceMount struct {
 
 // SwarmPortConfig defines a Swarm EndpointSpec published port.
 type SwarmPortConfig struct {
-	Protocol      string `json:"Protocol"`      // tcp | udp
+	Protocol      string `json:"Protocol"` // tcp | udp
 	TargetPort    int    `json:"TargetPort"`
 	PublishedPort int    `json:"PublishedPort,omitempty"`
-	PublishMode   string `json:"PublishMode"`   // ingress | host
+	PublishMode   string `json:"PublishMode"` // ingress | host
 }
 
 // SwarmNetworkAttachment defines an overlay network and DNS aliases attached to a Swarm service.
@@ -317,7 +317,10 @@ func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string)
 }
 
 type SwarmServiceInspect struct {
-	ID      string `json:"ID"`
+	ID       string `json:"ID"`
+	Endpoint struct {
+		Ports []SwarmPortConfig `json:"Ports"`
+	} `json:"Endpoint"`
 	Version struct {
 		Index uint64 `json:"Index"`
 	} `json:"Version"`

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Globe, Lock, Network, Plus, RefreshCw, Rocket, Save, Trash2 } from 'lucide-react'
-import { api, ApiError, type DomainDNSCheck, type PortMapping, type Service } from '@/lib/api'
+import { api, ApiError, type DomainDNSCheck, type NodeItem, type PortMapping, type Service } from '@/lib/api'
+import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
 import { formatDateTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { DomainDNSHelp } from '@/components/DomainDNSHelp'
@@ -23,12 +24,13 @@ import {
 
 interface ServiceNetworkTabProps {
   svc: Service
+  diagnosticNode?: NodeItem
   portHost: string
   onReload: () => Promise<void>
   onDeploy: () => Promise<void>
 }
 
-export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: ServiceNetworkTabProps) {
+export function ServiceNetworkTab({ svc, diagnosticNode, portHost, onReload, onDeploy }: ServiceNetworkTabProps) {
   const { lang, t } = useI18n()
 
   // Domain state
@@ -421,7 +423,12 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                       <TableCell>
                         <Badge variant="secondary" className="text-[10px]">{p.publish_mode || 'ingress'}</Badge>
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right whitespace-nowrap">
+                        {diagnosticNode && svc.type !== 'compose' && p.host_port > 0 && (p.protocol || 'tcp').toLowerCase() === 'tcp' &&
+                          svc.ports?.some((saved) => saved.host_port === p.host_port && saved.container_port === p.container_port &&
+                            (saved.protocol || 'tcp').toLowerCase() === 'tcp' && (saved.publish_mode || 'ingress') === (p.publish_mode || 'ingress')) && (
+                            <NetworkDiagnostics node={diagnosticNode} service={svc} port={p} />
+                          )}
                         <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleRemovePortRow(idx)}>
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>

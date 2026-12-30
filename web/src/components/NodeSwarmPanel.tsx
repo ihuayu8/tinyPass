@@ -22,6 +22,7 @@ import {
 import { api, type NodeItem, type SwarmClusterInfo, type SwarmNodeInfo } from '@/lib/api'
 import { formatBytes } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
+import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
 import { Badge, Button, Input, Label, StatusDot, Switch } from '@/components/ui/primitives'
 import {
   Dialog,
@@ -382,6 +383,7 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isActive && info.control_available && <NetworkDiagnostics node={node} />}
           <Button size="sm" variant="outline" onClick={loadSwarm} disabled={loading}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             {lang === 'zh' ? '刷新' : 'Refresh'}

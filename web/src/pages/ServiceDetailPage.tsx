@@ -44,7 +44,7 @@ import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
 import { ServiceConfigTab } from '@/components/ServiceConfigTab'
 import { AuditLogsPanel } from '@/components/AuditLogsPanel'
 
-export function ServiceDetailPage() {
+export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
   const { id = '' } = useParams()
   const navigate = useNavigate()
   const { lang, t, statusLabel } = useI18n()
@@ -402,7 +402,7 @@ export function ServiceDetailPage() {
         )}
 
         <TabsContent value="network">
-          <ServiceNetworkTab svc={svc} portHost={portHost} onReload={loadAll} onDeploy={handleDeploy} />
+          <ServiceNetworkTab svc={svc} diagnosticNode={canDiagnose ? node : undefined} portHost={portHost} onReload={loadAll} onDeploy={handleDeploy} />
         </TabsContent>
 
         <TabsContent value="config">

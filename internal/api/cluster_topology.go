@@ -33,6 +33,7 @@ type clusterTopologyState struct {
 	swarms       map[string]*cachedSwarmInfo
 	lastPanelURL string
 	reconciling  map[string]bool
+	diagnosing   map[string]bool
 	agentErrors  map[string]string
 }
 
@@ -40,6 +41,7 @@ func newClusterTopologyState() *clusterTopologyState {
 	return &clusterTopologyState{
 		swarms:      make(map[string]*cachedSwarmInfo),
 		reconciling: make(map[string]bool),
+		diagnosing: make(map[string]bool),
 		agentErrors: make(map[string]string),
 	}
 }
@@ -609,6 +611,10 @@ type clusterAggregation struct {
 }
 
 func (s *Server) buildClusterAggregation(node store.Node, allNodes []store.Node, snap monitor.LiveSnapshot) clusterAggregation {
+	return s.aggregateSwarm(node, allNodes, snap, s.getCachedSwarmInfo(node.ID))
+}
+
+func (s *Server) aggregateSwarm(node store.Node, allNodes []store.Node, snap monitor.LiveSnapshot, sw *docker.SwarmClusterInfo) clusterAggregation {
 	agg := clusterAggregation{
 		ClusterNodeCount: 1,
 		ClusterCPUCores:  node.SystemInfo.CPUCores,
@@ -627,7 +633,6 @@ func (s *Server) buildClusterAggregation(node store.Node, allNodes []store.Node,
 		}
 	}
 
-	sw := s.getCachedSwarmInfo(node.ID)
 	if sw != nil && sw.LocalNodeState == "active" {
 		agg.SwarmActive = true
 		agg.SwarmClusterID = sw.ClusterID

@@ -255,6 +255,7 @@ func (s *Server) Router() http.Handler {
 
 			// Docker Swarm cluster & node management
 			r.Get("/nodes/{id}/swarm", s.handleInspectNodeSwarm)
+			r.Post("/nodes/{id}/swarm/diagnostics", s.handleNetworkDiagnostics)
 			r.Post("/nodes/{id}/swarm/init", s.handleSwarmInit)
 			r.Post("/nodes/{id}/swarm/join", s.handleSwarmJoin)
 			r.Post("/nodes/{id}/swarm/leave", s.handleSwarmLeave)

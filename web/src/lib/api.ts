@@ -412,6 +412,41 @@ export interface NodeItem {
   running_services?: number
 }
 
+export interface NetworkCheck {
+  source: string
+  target: string
+  kind: 'gossip' | 'manager' | 'task' | 'published' | 'public'
+  ip: string
+  port: number
+  network?: string
+  status: string
+  latency_ms: number
+}
+
+export interface NetworkReport {
+  checked_at: number
+  cached: boolean
+  nodes: {
+    id: string
+    name: string
+    role: string
+    state: string
+    ip: string
+    public_ip: string
+    agent: string
+    running: number
+    unhealthy: number
+  }[]
+  service?: {
+    name: string
+    mapping: PortMapping
+    actual?: PortMapping
+    status: 'matched' | 'missing' | 'changed' | 'unknown'
+    running: number
+  }
+  checks: NetworkCheck[]
+}
+
 export interface SwarmNodeInfo {
   id: string
   version: number
@@ -1084,6 +1119,10 @@ export const api = {
       jobId ? `/api/v1/nodes/update-agents/${jobId}` : '/api/v1/nodes/update-agents/status',
     ),
   inspectNodeSwarm: (nodeId: string) => request<SwarmClusterInfo>(`/api/v1/nodes/${nodeId}/swarm`),
+  networkDiagnostics: (nodeId: string, body: { members?: string[]; service_id?: string; published_port?: number }, signal: AbortSignal) =>
+    request<NetworkReport>(`/api/v1/nodes/${nodeId}/swarm/diagnostics`, {
+      method: 'POST', body: JSON.stringify(body), signal,
+    }),
   swarmInit: (nodeId: string, body?: { advertise_addr?: string; listen_addr?: string }) =>
     request<{ status: string; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/init`, {
       method: 'POST',

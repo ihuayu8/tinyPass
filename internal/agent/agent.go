@@ -517,6 +517,22 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true})
 
+	case hub.MsgNetworkDiagnostics:
+		var req docker.DiagnosticRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			reply(hub.CommandResultPayload{Error: err.Error()})
+			return
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		result, err := r.exec.Client().NetworkDiagnostics(checkCtx, req)
+		if err != nil {
+			reply(hub.CommandResultPayload{Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(result)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
 	case hub.MsgSwarmInspect:
 		sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()

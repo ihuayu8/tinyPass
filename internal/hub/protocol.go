@@ -24,30 +24,31 @@ const (
 )
 
 const (
-	MsgHeartbeat        = "heartbeat"
-	MsgMetricsBatch     = "metrics_batch"
-	MsgContainerEvent   = "container_event"
-	MsgSyncRoutes       = "sync_routes"
-	MsgRetryTLS         = "retry_tls"
-	MsgPing             = "ping"
-	MsgDeployService    = "deploy_service"
-	MsgDeployLog        = "deploy_log"
-	MsgServiceAction    = "service_action"
-	MsgListTasks        = "list_tasks"
-	MsgPruneNode        = "prune_node"
-	MsgFetchLogs        = "fetch_logs"
-	MsgFollowLogs       = "follow_logs"
-	MsgLogBatch         = "log_batch"
-	MsgStopLogs         = "stop_logs"
-	MsgUpdateAgent      = "update_agent"
-	MsgDiscoverApps     = "discover_apps"
-	MsgStopAppSource    = "stop_app_source"
-	MsgRemoveAppSource  = "remove_app_source"
-	MsgSwarmInspect     = "swarm_inspect"
-	MsgSwarmAction      = "swarm_action"
-	MsgEnsureSwarmAgent = "ensure_swarm_agent"
-	MsgSyncEdgeIngress  = "sync_edge_ingress"
-	MsgCommandResult    = "command_result"
+	MsgHeartbeat          = "heartbeat"
+	MsgMetricsBatch       = "metrics_batch"
+	MsgContainerEvent     = "container_event"
+	MsgSyncRoutes         = "sync_routes"
+	MsgRetryTLS           = "retry_tls"
+	MsgPing               = "ping"
+	MsgDeployService      = "deploy_service"
+	MsgDeployLog          = "deploy_log"
+	MsgServiceAction      = "service_action"
+	MsgListTasks          = "list_tasks"
+	MsgPruneNode          = "prune_node"
+	MsgFetchLogs          = "fetch_logs"
+	MsgFollowLogs         = "follow_logs"
+	MsgLogBatch           = "log_batch"
+	MsgStopLogs           = "stop_logs"
+	MsgUpdateAgent        = "update_agent"
+	MsgDiscoverApps       = "discover_apps"
+	MsgStopAppSource      = "stop_app_source"
+	MsgRemoveAppSource    = "remove_app_source"
+	MsgSwarmInspect       = "swarm_inspect"
+	MsgNetworkDiagnostics = "network_diagnostics"
+	MsgSwarmAction        = "swarm_action"
+	MsgEnsureSwarmAgent   = "ensure_swarm_agent"
+	MsgSyncEdgeIngress    = "sync_edge_ingress"
+	MsgCommandResult      = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
 	MsgTerminalOpen   = "term_open"
@@ -70,6 +71,7 @@ func AgentCapabilities() []string {
 		MsgStopAppSource,
 		MsgRemoveAppSource,
 		MsgSwarmInspect,
+		MsgNetworkDiagnostics,
 		MsgSwarmAction,
 		MsgEnsureSwarmAgent,
 		MsgSyncEdgeIngress,

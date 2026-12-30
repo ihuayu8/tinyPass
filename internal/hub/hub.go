@@ -289,7 +289,7 @@ func (a *agentConn) checkCommandSupport(cmd string) error {
 	}
 	// Stop-only migration was introduced after capability negotiation. Never
 	// fall back to remove_app_source on an Agent that cannot confirm support.
-	if cmd == MsgStopAppSource || (verKnown && knownPreCommandVersion(ver, cmd)) {
+	if cmd == MsgStopAppSource || cmd == MsgNetworkDiagnostics || (verKnown && knownPreCommandVersion(ver, cmd)) {
 		return a.unsupportedErr(cmd)
 	}
 	return nil
@@ -308,7 +308,7 @@ func (a *agentConn) send(ctx context.Context, env Envelope) error {
 	// Cancelling an in-flight WebSocket write closes the shared Agent connection.
 	// Finish this frame even if the user has already switched tasks or tabs.
 	switch env.Type {
-	case MsgFollowLogs, MsgStopLogs, MsgFetchLogs, MsgListTasks:
+	case MsgFollowLogs, MsgStopLogs, MsgFetchLogs, MsgListTasks, MsgSwarmInspect, MsgNetworkDiagnostics:
 		ctx = context.WithoutCancel(ctx)
 	}
 	wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -1180,6 +1180,25 @@ func (h *Hub) StopNodeAppSource(ctx context.Context, nodeID string, app *docker.
 		SwarmName:      app.SwarmName,
 	})
 	return err
+}
+
+// NetworkDiagnostics must run on the selected source, including auto-installed Swarm members.
+func (h *Hub) NetworkDiagnostics(ctx context.Context, nodeID string, req docker.DiagnosticRequest) (docker.DiagnosticResult, error) {
+	if nodeID == h.localNodeID {
+		return h.localExec.Client().NetworkDiagnostics(ctx, req)
+	}
+	var result docker.DiagnosticResult
+	res, err := h.callAgent(ctx, nodeID, MsgNetworkDiagnostics, req)
+	if err != nil {
+		return result, err
+	}
+	if err := json.Unmarshal(res.Data, &result); err != nil {
+		return result, err
+	}
+	if len(result.Results) != len(req.Targets) {
+		return result, errors.New("incomplete diagnostic response")
+	}
+	return result, nil
 }
 
 // InspectNodeSwarm returns Docker Swarm cluster status and member nodes for a local or remote server.

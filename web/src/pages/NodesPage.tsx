@@ -44,6 +44,7 @@ import { useI18n } from '@/lib/i18n'
 import { getNodeLoadMeta } from '@/components/NodeSelect'
 import { AgentUpdateProgressCard } from '@/components/AgentUpdateProgressCard'
 import { NodeSwarmPanel } from '@/components/NodeSwarmPanel'
+import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
 import {
   Badge,
   Button,
@@ -81,7 +82,7 @@ import { TelemetryAreaChart } from '@/components/Charts'
 
 const METRIC_RANGES = ['15m', '1h', '6h', '24h', '7d'] as const
 
-export function NodesPage() {
+export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
   const { lang, t, statusLabel } = useI18n()
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -1027,6 +1028,7 @@ export function NodesPage() {
                       {t('nodes.uptime')} {formatUptime(node.system_info.uptime_sec, lang)} · {t('nodes.seen')} {formatRelativeTime(node.last_seen_at, lang)}
                     </span>
                     <div className="flex flex-wrap items-center gap-0.5">
+                      {canDiagnose && (isMultiNode || node.swarm_role === 'manager') && <NetworkDiagnostics node={node} />}
                       <Button
                         variant="ghost"
                         size="icon"
