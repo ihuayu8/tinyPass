@@ -28,6 +28,7 @@ const (
 	MsgMetricsBatch     = "metrics_batch"
 	MsgContainerEvent   = "container_event"
 	MsgSyncRoutes       = "sync_routes"
+	MsgRetryTLS         = "retry_tls"
 	MsgPing             = "ping"
 	MsgDeployService    = "deploy_service"
 	MsgDeployLog        = "deploy_log"
@@ -72,6 +73,7 @@ func AgentCapabilities() []string {
 		MsgSwarmAction,
 		MsgEnsureSwarmAgent,
 		MsgSyncEdgeIngress,
+		MsgRetryTLS,
 		MsgPruneNode,
 		MsgTerminalOpen,
 	}
@@ -138,6 +140,15 @@ type SyncRoutesPayload struct {
 	ACME         *ACMEConfigPayload `json:"acme,omitempty"`
 	RetryHosts   []string           `json:"retry_hosts,omitempty"`
 	RetryPending bool               `json:"retry_pending,omitempty"`
+}
+
+type RetryTLSResult struct {
+	ProxyEnabled     bool              `json:"proxy_enabled"`
+	HTTPListenError  string            `json:"http_listen_error,omitempty"`
+	HTTPSListenError string            `json:"https_listen_error,omitempty"`
+	LegacyAgent      bool              `json:"legacy_agent,omitempty"`
+	AgentVersion     string            `json:"agent_version,omitempty"`
+	Statuses         []DomainTLSReport `json:"statuses,omitempty"`
 }
 
 type DeployServicePayload struct {

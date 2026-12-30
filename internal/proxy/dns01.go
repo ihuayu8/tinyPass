@@ -169,6 +169,9 @@ func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) bool {
 	// Build from the current default template so CA/email set from env are preserved.
 	template := certmagic.DefaultACME
 	template.Agreed = true
+	if template.CertObtainTimeout == 0 {
+		template.CertObtainTimeout = 45 * time.Second
+	}
 	if e.acmeStaging {
 		template.CA = certmagic.LetsEncryptStagingCA
 	}

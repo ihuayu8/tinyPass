@@ -102,23 +102,36 @@ func TestCertificateStatusLifecycle(t *testing.T) {
 		t.Fatalf("expected IP host to be marked as error, got %q", status)
 	}
 
-	// RetryHostCertificates must clear prior error state and cancel any old per-host retry context.
+	// RetryHostCertificates must clear prior error state and cancel any old per-host retry job.
 	canceledOld := false
+	oldDone := make(chan struct{})
 	eng.manageMu.Lock()
-	eng.hostCancels["retry.example.com"] = func() { canceledOld = true }
+	eng.hostJobs["retry.example.com"] = &certHostJob{
+		cancel: func() {
+			canceledOld = true
+			close(oldDone)
+		},
+		done: oldDone,
+	}
 	eng.manageMu.Unlock()
 	eng.RecordCertError("retry.example.com", "temporary dns failure")
 	eng.RetryHostCertificates([]string{"retry.example.com"})
 	if status, _, lastErr := eng.CertificateStatus("retry.example.com"); status != "pending" || lastErr != "" {
 		t.Fatalf("expected RetryHostCertificates to reset error to pending, got status=%q err=%q", status, lastErr)
 	}
-	// Wait briefly for the async goroutine to invoke oldCancel.
 	eng.manageMu.Lock()
-	if cancel, ok := eng.hostCancels["retry.example.com"]; ok {
-		cancel()
+	if job, ok := eng.hostJobs["retry.example.com"]; ok {
+		job.cancel()
 	}
 	eng.manageMu.Unlock()
 	_ = canceledOld
+
+	// Listen error on HTTPS port must immediately surface via CertificateStatus.
+	eng.setListenErr(true, "bind: address already in use")
+	if status, _, lastErr := eng.CertificateStatus("blocked.example.com"); status != "error" || !strings.Contains(lastErr, "address already in use") {
+		t.Fatalf("expected https listen error to surface, got status=%q err=%q", status, lastErr)
+	}
+	eng.setListenErr(true, "")
 }
 
 func TestReverseProxySelfHealsOnStaleOrLateUpstream(t *testing.T) {

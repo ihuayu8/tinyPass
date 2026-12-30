@@ -357,6 +357,7 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 		}
 	}
 
+	now := time.Now().Unix()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	for _, d := range domains {
@@ -365,28 +366,49 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 		}
 
 		// Local domains: read certmagic state directly first.
-		if certSrc != nil && d.NodeID == s.localNodeID {
-			status, exp, lastErr := certSrc.CertificateStatus(d.Host)
-			if status == "active" || status == "expiring" {
-				persistIfChanged(d, status, exp, "")
+		if d.NodeID == s.localNodeID {
+			if certSrc != nil {
+				status, exp, lastErr := certSrc.CertificateStatus(d.Host)
+				if status == "active" || status == "expiring" {
+					persistIfChanged(d, status, exp, "")
+					continue
+				}
+				// Check if a peer cluster node already reports an active cert for this host.
+				if rep, ok := s.reportedDomainTLS(d.NodeID, d.Host); ok && (rep.Status == "active" || rep.Status == "expiring") {
+					persistIfChanged(d, rep.Status, rep.ExpiresAt, "")
+					continue
+				}
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(d store.Domain, fallbackStatus, fallbackErr string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if pStatus, pExp, probeErr, ok := probeDomainTLS(d.Host); ok {
+						persistIfChanged(d, pStatus, pExp, "")
+						return
+					} else if fallbackErr == "" && d.UpdatedAt > 0 && now-d.UpdatedAt >= 45 {
+						fallbackErr = probeErr
+					}
+					persistIfChanged(d, fallbackStatus, 0, fallbackErr)
+				}(d, status, lastErr)
 				continue
 			}
-			// Check if a peer cluster node already reports an active cert for this host.
+			// Control-plane-only mode (TINYPASS_ENABLE_PROXY=false) with domain bound to local node.
 			if rep, ok := s.reportedDomainTLS(d.NodeID, d.Host); ok && (rep.Status == "active" || rep.Status == "expiring") {
 				persistIfChanged(d, rep.Status, rep.ExpiresAt, "")
 				continue
 			}
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(d store.Domain, fallbackStatus, fallbackErr string) {
+			go func(d store.Domain) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if pStatus, pExp, ok := probeDomainTLS(d.Host); ok {
+				if pStatus, pExp, _, ok := probeDomainTLS(d.Host); ok {
 					persistIfChanged(d, pStatus, pExp, "")
 					return
 				}
-				persistIfChanged(d, fallbackStatus, 0, fallbackErr)
-			}(d, status, lastErr)
+				persistIfChanged(d, "error", 0, "当前控制面未启用内置反向代理 (TINYPASS_ENABLE_PROXY=false)，无法签发 HTTPS 证书")
+			}(d)
 			continue
 		}
 
@@ -402,44 +424,75 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 			go func(d store.Domain, r hub.DomainTLSReport) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if pStatus, pExp, ok := probeDomainTLS(d.Host); ok {
+				if pStatus, pExp, probeErr, ok := probeDomainTLS(d.Host); ok {
 					persistIfChanged(d, pStatus, pExp, "")
 					return
+				} else if r.Error == "" && d.UpdatedAt > 0 && now-d.UpdatedAt >= 45 {
+					r.Error = probeErr
 				}
 				persistIfChanged(d, r.Status, r.ExpiresAt, r.Error)
 			}(d, rep)
 			continue
 		}
 
-		// Legacy remote node without DomainTLS reporting: probe the public TLS endpoint.
+		// Legacy remote node without DomainTLS reporting (or agent proxy disabled): probe the public TLS endpoint.
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(d store.Domain) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if status, exp, ok := probeDomainTLS(d.Host); ok {
+			if status, exp, probeErr, ok := probeDomainTLS(d.Host); ok {
 				persistIfChanged(d, status, exp, "")
+				return
+			} else if d.UpdatedAt > 0 && now-d.UpdatedAt >= 45 {
+				msg := probeErr
+				if msg != "" {
+					msg += "（目标节点未上报证书状态，请确认节点 Agent 已更新至最新版本且 80/443 端口正常监听）"
+				} else {
+					msg = "目标节点未上报证书状态，请确认节点 Agent 已更新至最新版本且 80/443 端口正常监听"
+				}
+				persistIfChanged(d, "error", 0, msg)
 			}
 		}(d)
 	}
 	wg.Wait()
 }
 
-func probeDomainTLS(host string) (string, int64, bool) {
+func probeDomainTLS(host string) (string, int64, string, bool) {
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 4 * time.Second}, "tcp", net.JoinHostPort(host, "443"), &tls.Config{ServerName: host})
 	if err != nil {
-		return "", 0, false
+		return "", 0, summarizeTLSProbeError(err), false
 	}
 	certs := conn.ConnectionState().PeerCertificates
 	_ = conn.Close()
 	if len(certs) == 0 {
-		return "", 0, false
+		return "", 0, "443 端口未返回有效 TLS 证书", false
 	}
 	exp := certs[0].NotAfter.Unix()
 	if time.Until(certs[0].NotAfter) < 7*24*time.Hour {
-		return "expiring", exp, true
+		return "expiring", exp, "", true
 	}
-	return "active", exp, true
+	return "active", exp, "", true
+}
+
+func summarizeTLSProbeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	low := strings.ToLower(raw)
+	switch {
+	case strings.Contains(low, "connection refused"):
+		return "443 端口连接被拒绝 (connection refused)，请检查节点反代或边缘转发器及防火墙/安全组"
+	case strings.Contains(low, "i/o timeout") || strings.Contains(low, "deadline exceeded"):
+		return "443 端口连接超时，请检查服务器安全组/防火墙是否放行 80 与 443 端口"
+	case strings.Contains(low, "no such host"):
+		return "域名 DNS 解析未生效 (no such host)"
+	case strings.Contains(low, "tls: internal error") || strings.Contains(low, "unrecognized name"):
+		return "节点已监听 443 但尚未签发该域名证书 (" + raw + ")"
+	default:
+		return "HTTPS 探测失败: " + raw
+	}
 }
 
 func (s *Service) evictNodeTelemetry(nodeID string) {

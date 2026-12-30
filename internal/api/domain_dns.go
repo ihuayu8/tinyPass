@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -258,6 +259,10 @@ func (s *Server) handleCheckDomainDNS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	if svc.NodeID != "" && domain.NodeID != svc.NodeID {
+		_ = s.store.UpdateDomainNode(r.Context(), domain.ID, svc.NodeID)
+		domain.NodeID = svc.NodeID
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	if host, check := s.validateDomainBindingDetailed(w, r, svc.NodeID, domain.Host, false); host != "" {
 		if domain.HTTPSEnabled && domain.TLSStatus != "active" {
@@ -293,7 +298,8 @@ func (s *Server) handleCheckDomainDNS(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRetryDomainTLS cancels any sleeping ACME backoff for the domain on its owning node
-// (and peer cluster nodes) and immediately starts a fresh certificate issuance attempt.
+// (and peer cluster nodes) and immediately starts a fresh certificate issuance attempt
+// with synchronous diagnostics (node online, proxy enabled, :80/:443 bind state, legacy agent check).
 func (s *Server) handleRetryDomainTLS(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	domain, err := s.store.GetDomainByID(r.Context(), chi.URLParam(r, "id"))
@@ -314,13 +320,69 @@ func (s *Server) handleRetryDomainTLS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "该域名未启用自动 HTTPS")
 		return
 	}
-	_ = s.store.UpdateDomainTLSWithError(r.Context(), domain.ID, "pending", 0, "")
-	if s.hub != nil {
-		_ = s.hub.SyncNodeRoutesWithTLSRetry(r.Context(), domain.NodeID, []string{domain.Host}, false)
+
+	targetNodeID := domain.NodeID
+	if svc.NodeID != "" && domain.NodeID != svc.NodeID {
+		targetNodeID = svc.NodeID
+		_ = s.store.UpdateDomainNode(r.Context(), domain.ID, targetNodeID)
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(domain.Host)), "*.") {
+		settings := s.store.GetAllSettings(r.Context())
+		if settings["dns01_provider"] != "cloudflare" || strings.TrimSpace(settings["cf_api_token"]) == "" {
+			msg := "通配符域名需要配置 Cloudflare DNS-01 凭证（请在系统设置中配置 DNS-01）"
+			_ = s.store.UpdateDomainTLSWithError(r.Context(), domain.ID, "error", 0, msg)
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+
+	var (
+		warning      string
+		legacyAgent  bool
+		agentVersion string
+	)
+	if s.hub != nil {
+		retryCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		res, rerr := s.hub.RetryDomainTLS(retryCtx, targetNodeID, domain.Host)
+		cancel()
+		if rerr != nil {
+			_ = s.store.UpdateDomainTLSWithError(r.Context(), domain.ID, "error", 0, rerr.Error())
+			status := http.StatusBadGateway
+			if res != nil && !res.ProxyEnabled {
+				status = http.StatusBadRequest
+			}
+			writeErr(w, status, rerr.Error())
+			return
+		}
+		if res != nil {
+			if res.HTTPSListenError != "" {
+				msg := fmt.Sprintf("目标节点 HTTPS 443 端口监听失败: %s", res.HTTPSListenError)
+				if res.HTTPListenError != "" {
+					msg += fmt.Sprintf("；HTTP 80 端口监听失败: %s", res.HTTPListenError)
+				}
+				_ = s.store.UpdateDomainTLSWithError(r.Context(), domain.ID, "error", 0, msg)
+				writeErr(w, http.StatusBadGateway, msg)
+				return
+			}
+			if res.HTTPListenError != "" {
+				warning = fmt.Sprintf("目标节点 HTTP 80 端口监听失败 (%s)，已尝试通过 443 端口 TLS-ALPN-01 签发", res.HTTPListenError)
+			}
+			if res.LegacyAgent {
+				legacyAgent = true
+				agentVersion = res.AgentVersion
+				verLabel := ""
+				if agentVersion != "" {
+					verLabel = " (v" + agentVersion + ")"
+				}
+				warning = fmt.Sprintf("已下发路由同步，但目标节点 Agent%s 版本较旧，不支持即时重试与证书状态回传；请先在「服务器集群」一键更新节点 Agent", verLabel)
+			}
+		}
+	}
+
+	_ = s.store.UpdateDomainTLSWithError(r.Context(), domain.ID, "pending", 0, warning)
 	if s.monitor != nil {
 		go func() {
-			for _, delay := range []time.Duration{4 * time.Second, 10 * time.Second, 20 * time.Second} {
+			for _, delay := range []time.Duration{4 * time.Second, 10 * time.Second, 20 * time.Second, 35 * time.Second} {
 				time.Sleep(delay)
 				cCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				s.monitor.RefreshDomainCertificates(cCtx)
@@ -328,6 +390,19 @@ func (s *Server) handleRetryDomainTLS(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	s.audit(r, "domain.tls.retry", "domain", domain.ID, map[string]any{"host": domain.Host, "service_id": svc.ID})
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "retrying", "host": domain.Host})
+	s.audit(r, "domain.tls.retry", "domain", domain.ID, map[string]any{
+		"host":         domain.Host,
+		"service_id":   svc.ID,
+		"node_id":      targetNodeID,
+		"legacy_agent": legacyAgent,
+	})
+	resp := map[string]any{"status": "retrying", "host": domain.Host}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	if legacyAgent {
+		resp["legacy_agent"] = true
+		resp["agent_version"] = agentVersion
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }

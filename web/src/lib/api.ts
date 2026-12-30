@@ -929,21 +929,39 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   if (!res.ok) {
-    let msg = res.statusText
+    let msg = ''
     let meta: ApiErrorMeta | undefined
+    let rawText = ''
     try {
-      const data = await res.json()
-      if (data?.error) msg = data.error
-      if (data && (data.code || data.agent_version || typeof data.can_self_update === 'boolean')) {
-        meta = {
-          code: data.code,
-          agentVersion: data.agent_version,
-          canSelfUpdate: data.can_self_update,
-          dnsCheck: data.dns_check,
+      rawText = await res.text()
+      if (rawText) {
+        const data = JSON.parse(rawText)
+        if (typeof data?.error === 'string' && data.error.trim()) {
+          msg = data.error.trim()
+        } else if (typeof data?.message === 'string' && data.message.trim()) {
+          msg = data.message.trim()
+        }
+        if (data && (data.code || data.agent_version || typeof data.can_self_update === 'boolean' || data.dns_check)) {
+          meta = {
+            code: data.code,
+            agentVersion: data.agent_version,
+            canSelfUpdate: data.can_self_update,
+            dnsCheck: data.dns_check,
+          }
         }
       }
     } catch {
-      // ignore parse failure
+      // non-JSON response (e.g. HTTP/2 500/502/405 plain text or HTML)
+    }
+    if (!msg) {
+      const cleaned = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      if (cleaned) {
+        msg = `HTTP ${res.status}: ${cleaned.slice(0, 180)}`
+      } else if (res.statusText) {
+        msg = `HTTP ${res.status} ${res.statusText}`
+      } else {
+        msg = `HTTP ${res.status}`
+      }
     }
     throw new ApiError(res.status, msg, meta)
   }
@@ -1191,7 +1209,10 @@ export const api = {
   checkDomainDNS: (id: string) =>
     request<{ status: 'matched'; host: string; matched_ip?: string; expected_ips?: string[] }>(`/api/v1/domains/${id}/dns`),
   retryDomainTLS: (id: string) =>
-    request<{ status: string; host: string }>(`/api/v1/domains/${id}/tls/retry`, { method: 'POST' }),
+    request<{ status: string; host: string; warning?: string; legacy_agent?: boolean; agent_version?: string }>(
+      `/api/v1/domains/${id}/tls/retry`,
+      { method: 'POST' },
+    ),
   deleteDomain: (id: string) => request<{ status: string }>(`/api/v1/domains/${id}`, { method: 'DELETE' }),
 
   // Monitoring

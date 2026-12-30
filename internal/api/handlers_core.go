@@ -1166,6 +1166,13 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if req.NodeID != "" && req.NodeID != existing.NodeID {
+		_ = s.store.UpdateDomainsNodeByService(r.Context(), id, req.NodeID)
+		if s.hub != nil {
+			_ = s.hub.SyncNodeRoutes(r.Context(), existing.NodeID)
+			_ = s.hub.SyncNodeRoutes(r.Context(), req.NodeID)
+		}
+	}
 	s.audit(r, "service.update", "service", id, map[string]any{"name": req.Name})
 	updated, _ := s.store.GetServiceByID(r.Context(), id)
 	writeJSON(w, http.StatusOK, updated)

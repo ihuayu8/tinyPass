@@ -137,15 +137,20 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
     if (retryingTlsId || binding) return
     setRetryingTlsId(domainId)
     try {
-      await api.retryDomainTLS(domainId)
-      toast.success(
-        lang === 'zh'
-          ? `已触发 ${domainHost} 立即重新签发 HTTPS 证书`
-          : `Triggered immediate HTTPS certificate retry for ${domainHost}`,
-      )
+      const res = await api.retryDomainTLS(domainId)
+      if (res.warning) {
+        toast.warning(res.warning, { duration: 8000 })
+      } else {
+        toast.success(
+          lang === 'zh'
+            ? `已触发 ${domainHost} 立即重新签发 HTTPS 证书`
+            : `Triggered immediate HTTPS certificate retry for ${domainHost}`,
+        )
+      }
       await onReload()
     } catch (err: any) {
-      toast.error(err?.message || 'Retry failed')
+      toast.error(err?.message || (lang === 'zh' ? '重试签发失败' : 'Retry failed'), { duration: 7000 })
+      await onReload()
     } finally {
       setRetryingTlsId('')
     }
@@ -263,7 +268,7 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                             )}
                             {d.tls_error && d.tls_status !== 'active' && (
                               <div
-                                className="max-w-[260px] truncate text-[10px] font-mono text-rose-400"
+                                className="max-w-[340px] whitespace-normal break-words text-[11px] leading-snug text-rose-400"
                                 title={d.tls_error}
                               >
                                 {d.tls_error}

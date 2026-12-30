@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -119,6 +120,11 @@ type certHostState struct {
 	updatedAt time.Time
 }
 
+type certHostJob struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // Engine is tinyPass's built-in Go reverse proxy with zero-downtime route swaps,
 // automatic HTTPS via CertMagic (Let's Encrypt), and native L7 application telemetry.
 type Engine struct {
@@ -136,14 +142,18 @@ type Engine struct {
 	// issuerMu guards issuer/magic.Issuers so runtime ACME settings changes are safe-ish.
 	issuerMu sync.RWMutex
 	// manageMu guards managed (hosts handed to certmagic) and per-host cancelable
-	// contexts so a stuck backoff retry can be canceled and re-issued immediately
-	// without disrupting other hosts.
-	manageMu    sync.Mutex
-	managed     map[string]struct{}
-	hostCancels map[string]context.CancelFunc
+	// jobs so a stuck backoff retry can be canceled, awaited for lock release, and
+	// re-issued immediately without disrupting other hosts.
+	manageMu sync.Mutex
+	managed  map[string]struct{}
+	hostJobs map[string]*certHostJob
 	// certMu guards certStates, the last known issuance outcome per host.
 	certMu     sync.Mutex
 	certStates map[string]certHostState
+	// listenMu guards latest HTTP/HTTPS listener bind errors so port conflicts surface in the UI.
+	listenMu       sync.RWMutex
+	httpListenErr  string
+	httpsListenErr string
 	// acmeSig tracks the last applied ACME settings to avoid resetting issuers unnecessarily.
 	acmeSig string
 
@@ -176,6 +186,9 @@ func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir 
 
 	certmagic.Default.Storage = &certmagic.FileStorage{Path: certDir}
 	certmagic.DefaultACME.Agreed = true
+	if certmagic.DefaultACME.CertObtainTimeout == 0 {
+		certmagic.DefaultACME.CertObtainTimeout = 45 * time.Second
+	}
 	if acmeEmail != "" {
 		certmagic.DefaultACME.Email = acmeEmail
 	}
@@ -183,7 +196,9 @@ func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir 
 		certmagic.DefaultACME.CA = certmagic.LetsEncryptStagingCA
 	}
 	magic := certmagic.NewDefault()
-	issuer := certmagic.NewACMEIssuer(magic, certmagic.DefaultACME)
+	template := certmagic.DefaultACME
+	template.CertObtainTimeout = 45 * time.Second
+	issuer := certmagic.NewACMEIssuer(magic, template)
 	// Keep a single issuer instance: certmagic reads cfg.Issuers while the HTTP-01
 	// challenge handler and runtime settings updates use e.issuer. If they are
 	// different instances, settings such as the DNS-01 solver never take effect.
@@ -199,7 +214,7 @@ func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir 
 		magic:       magic,
 		issuer:      issuer,
 		managed:     make(map[string]struct{}),
-		hostCancels: make(map[string]context.CancelFunc),
+		hostJobs:    make(map[string]*certHostJob),
 		certStates:  make(map[string]certHostState),
 		stats:       make(map[string]*domainStats),
 	}
@@ -248,6 +263,23 @@ func (e *Engine) RecordCertError(host, reason string) {
 	e.setCertState(strings.ToLower(strings.TrimSpace(host)), reason)
 }
 
+// ListenErrors returns the latest HTTP (:80) and HTTPS (:443) listener bind errors, if any.
+func (e *Engine) ListenErrors() (httpErr, httpsErr string) {
+	e.listenMu.RLock()
+	defer e.listenMu.RUnlock()
+	return e.httpListenErr, e.httpsListenErr
+}
+
+func (e *Engine) setListenErr(https bool, msg string) {
+	e.listenMu.Lock()
+	if https {
+		e.httpsListenErr = msg
+	} else {
+		e.httpListenErr = msg
+	}
+	e.listenMu.Unlock()
+}
+
 // CertificateStatus reports the managed certificate state for host.
 // Status is one of: active, expiring, error, pending.
 func (e *Engine) CertificateStatus(host string) (status string, expiresAt int64, lastErr string) {
@@ -272,6 +304,13 @@ func (e *Engine) CertificateStatus(host string) (status string, expiresAt int64,
 	e.certMu.Unlock()
 	if st.lastErr != "" {
 		return "error", 0, st.lastErr
+	}
+	httpErr, httpsErr := e.ListenErrors()
+	if httpsErr != "" {
+		return "error", 0, fmt.Sprintf("HTTPS 反代端口 %s 监听失败: %s", e.httpsAddr, httpsErr)
+	}
+	if httpErr != "" {
+		return "pending", 0, fmt.Sprintf("HTTP 反代端口 %s 监听失败: %s", e.httpAddr, httpErr)
 	}
 	return "pending", 0, ""
 }
@@ -333,9 +372,9 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 	for host := range e.managed {
 		if _, ok := seenHTTPS[host]; !ok {
 			delete(e.managed, host)
-			if cancel, ok := e.hostCancels[host]; ok {
-				cancel()
-				delete(e.hostCancels, host)
+			if job, ok := e.hostJobs[host]; ok {
+				job.cancel()
+				delete(e.hostJobs, host)
 			}
 		}
 	}
@@ -351,9 +390,9 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 	e.submitCertManagement(toManage, false)
 }
 
-// submitCertManagement hands each host to certmagic with its own cancelable context.
+// submitCertManagement hands each host to certmagic with its own cancelable job.
 // When replaceExisting is true, any prior in-flight backoff loop for that host is canceled
-// first so CertMagic releases its storage issue lock and retries immediately.
+// and awaited briefly so CertMagic cleanly releases its storage issue lock before retrying.
 func (e *Engine) submitCertManagement(hosts []string, replaceExisting bool) {
 	if len(hosts) == 0 || e.magic == nil {
 		return
@@ -363,16 +402,20 @@ func (e *Engine) submitCertManagement(hosts []string, replaceExisting bool) {
 		if host == "" || isLocalOrIPHost(host) {
 			continue
 		}
-		var prevCancel context.CancelFunc
+		var prevJob *certHostJob
 		e.manageMu.Lock()
 		if replaceExisting {
-			prevCancel = e.hostCancels[host]
-		} else if _, exists := e.hostCancels[host]; exists {
+			prevJob = e.hostJobs[host]
+		} else if _, exists := e.hostJobs[host]; exists {
 			e.manageMu.Unlock()
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		e.hostCancels[host] = cancel
+		job := &certHostJob{
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+		e.hostJobs[host] = job
 		e.managed[host] = struct{}{}
 		e.manageMu.Unlock()
 
@@ -380,21 +423,71 @@ func (e *Engine) submitCertManagement(hosts []string, replaceExisting bool) {
 			e.setCertState(host, "")
 		}
 
-		go func(h string, c context.Context, oldCancel context.CancelFunc) {
-			if oldCancel != nil {
-				oldCancel()
-				// Give the previous doWithRetry goroutine a brief moment to release CertMagic's lock.
+		go func(h string, c context.Context, cur *certHostJob, old *certHostJob) {
+			defer close(cur.done)
+			if old != nil {
+				old.cancel()
+				// Wait for the previous goroutine to unwind and release CertMagic's file lock.
 				select {
 				case <-c.Done():
 					return
-				case <-time.After(350 * time.Millisecond):
+				case <-old.done:
+				case <-time.After(2 * time.Second):
 				}
 			}
-			if err := e.magic.ManageAsync(c, []string{h}); err != nil {
-				e.logger.Warn("certmagic manage async failed", "host", h, "err", err)
-			}
-		}(host, ctx, prevCancel)
+			e.manageHostWithErrorCapture(c, h)
+		}(host, ctx, job, prevJob)
 	}
+}
+
+// manageHostWithErrorCapture ensures every certificate management error (including pre-issuance
+// errors such as storage checks, lock acquisition, wildcard without DNS-01, or cache load errors
+// that CertMagic's ManageAsync would otherwise silently log) is surfaced in certStates.
+func (e *Engine) manageHostWithErrorCapture(ctx context.Context, host string) {
+	if ctx.Err() != nil || e.magic == nil {
+		return
+	}
+	if _, err := e.magic.CacheManagedCertificate(ctx, host); err == nil {
+		e.setCertState(host, "")
+		// Delegate ongoing background renewal maintenance to CertMagic.
+		if err := e.magic.ManageAsync(ctx, []string{host}); err != nil && ctx.Err() == nil {
+			e.logger.Warn("certmagic renewal manage failed", "host", host, "err", err)
+		}
+		return
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		if ctx.Err() == nil {
+			e.setCertState(host, err.Error())
+			e.logger.Warn("certmagic cache load failed", "host", host, "err", err)
+		}
+		return
+	}
+
+	if strings.HasPrefix(host, "*.") {
+		if iss := e.currentIssuer(); iss == nil || iss.DNS01Solver == nil {
+			msg := "通配符域名需要配置 Cloudflare DNS-01 凭证（请在系统设置中配置 DNS-01）"
+			e.setCertState(host, msg)
+			e.logger.Warn("wildcard TLS requires DNS-01 solver", "host", host)
+			return
+		}
+	}
+
+	if err := e.magic.ObtainCertAsync(ctx, host); err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		e.setCertState(host, err.Error())
+		e.logger.Warn("certmagic obtain failed", "host", host, "err", err)
+		return
+	}
+
+	if _, err := e.magic.CacheManagedCertificate(ctx, host); err != nil {
+		if ctx.Err() == nil {
+			e.setCertState(host, err.Error())
+			e.logger.Warn("certmagic cache after obtain failed", "host", host, "err", err)
+		}
+		return
+	}
+	e.setCertState(host, "")
 }
 
 // RetryHostCertificates cancels any sleeping CertMagic retry backoff for the specified hosts
@@ -589,35 +682,88 @@ func (e *Engine) Start(ctx context.Context) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
-		e.logger.Info("reverse proxy HTTP listening", "addr", e.httpAddr)
-		if err := e.httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("http proxy (%s): %w", e.httpAddr, err)
+		defer wg.Done()
+		var logged bool
+		for ctx.Err() == nil {
+			ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", e.httpAddr)
+			if err != nil {
+				e.setListenErr(false, err.Error())
+				if !logged {
+					e.logger.Warn("reverse proxy HTTP failed to bind port, will retry", "addr", e.httpAddr, "err", err)
+					logged = true
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(15 * time.Second):
+					continue
+				}
+			}
+			logged = false
+			e.setListenErr(false, "")
+			e.logger.Info("reverse proxy HTTP listening", "addr", e.httpAddr)
+			err = e.httpSrv.Serve(ln)
+			if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
+				return
+			}
+			if err != nil {
+				e.setListenErr(false, err.Error())
+				e.logger.Warn("reverse proxy HTTP listener interrupted, retrying", "addr", e.httpAddr, "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
 		}
 	}()
 	go func() {
-		e.logger.Info("reverse proxy HTTPS listening", "addr", e.httpsAddr)
-		ln, err := tls.Listen("tcp", e.httpsAddr, tlsCfg)
-		if err != nil {
-			errCh <- fmt.Errorf("https proxy (%s): %w", e.httpsAddr, err)
-			return
-		}
-		if err := e.httpsSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("https proxy serve: %w", err)
+		defer wg.Done()
+		var logged bool
+		for ctx.Err() == nil {
+			rawLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", e.httpsAddr)
+			if err != nil {
+				e.setListenErr(true, err.Error())
+				if !logged {
+					e.logger.Warn("reverse proxy HTTPS failed to bind port, will retry", "addr", e.httpsAddr, "err", err)
+					logged = true
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(15 * time.Second):
+					continue
+				}
+			}
+			logged = false
+			e.setListenErr(true, "")
+			e.logger.Info("reverse proxy HTTPS listening", "addr", e.httpsAddr)
+			err = e.httpsSrv.Serve(tls.NewListener(rawLn, tlsCfg))
+			if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
+				return
+			}
+			if err != nil {
+				e.setListenErr(true, err.Error())
+				e.logger.Warn("reverse proxy HTTPS listener interrupted, retrying", "addr", e.httpsAddr, "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
 		}
 	}()
 
-	select {
-	case <-ctx.Done():
-		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = e.httpSrv.Shutdown(shCtx)
-		_ = e.httpsSrv.Shutdown(shCtx)
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	<-ctx.Done()
+	shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = e.httpSrv.Shutdown(shCtx)
+	_ = e.httpsSrv.Shutdown(shCtx)
+	wg.Wait()
+	return nil
 }
 
 func (e *Engine) forwardPeerACMEChallenge(w http.ResponseWriter, r *http.Request) bool {

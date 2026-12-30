@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +83,8 @@ func commandDisplayName(cmd string) string {
 		return "Swarm 节点管理"
 	case MsgEnsureSwarmAgent:
 		return "Swarm 节点 Agent 同步"
+	case MsgRetryTLS:
+		return "HTTPS 证书重试签发"
 	case MsgUpdateAgent:
 		return "在线自更新"
 	default:
@@ -331,7 +334,23 @@ type Hub struct {
 	onSwarmMemberConnected func(clusterNodeID, memberKey string)
 }
 
+func isNilLocalProxy(p LocalProxyUpdater) bool {
+	if p == nil {
+		return true
+	}
+	v := reflect.ValueOf(p)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func New(st *store.Store, localNodeID string, localExec *docker.Executor, localProxy LocalProxyUpdater, logger *slog.Logger) *Hub {
+	if isNilLocalProxy(localProxy) {
+		localProxy = nil
+	}
 	return &Hub{
 		store:        st,
 		localNodeID:  localNodeID,
@@ -1235,6 +1254,79 @@ type localTLSRetrier interface {
 	RetryPendingCertificates()
 }
 
+type localProxyDiagnostics interface {
+	ListenErrors() (httpErr, httpsErr string)
+	AllCertificateStatuses() []DomainTLSReport
+}
+
+// RetryDomainTLS triggers an immediate certificate retry on the owning node with live diagnostics
+// (proxy enabled state, :80/:443 listener errors, and legacy-agent detection) instead of fire-and-forget.
+func (h *Hub) RetryDomainTLS(ctx context.Context, nodeID, host string) (*RetryTLSResult, error) {
+	if nodeID == "" {
+		nodeID = h.localNodeID
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	payload, err := h.buildNodeRoutePayload(ctx, nodeID, []string{host}, false)
+	if err != nil {
+		return nil, err
+	}
+
+	// Best-effort propagate to same-Swarm peer registered nodes as well.
+	for _, peerID := range h.sameSwarmClusterPeerNodeIDs(ctx, nodeID) {
+		_ = h.syncSingleNodeRoutes(ctx, peerID, []string{host}, false)
+	}
+
+	if nodeID == h.localNodeID {
+		if h.localProxy == nil {
+			return &RetryTLSResult{ProxyEnabled: false}, errors.New("当前控制面未启用内置反向代理 (TINYPASS_ENABLE_PROXY=false)，无法签发 HTTPS 证书")
+		}
+		h.localProxy.UpdateRoutes(payload.Routes)
+		if retrier, ok := h.localProxy.(localTLSRetrier); ok {
+			retrier.RetryHostCertificates([]string{host})
+		}
+		res := &RetryTLSResult{ProxyEnabled: true}
+		if diag, ok := h.localProxy.(localProxyDiagnostics); ok {
+			res.HTTPListenError, res.HTTPSListenError = diag.ListenErrors()
+			res.Statuses = diag.AllCertificateStatuses()
+		}
+		return res, nil
+	}
+
+	h.mu.RLock()
+	ac, ok := h.agents[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("所属远程节点当前离线，无法重试签发 HTTPS 证书")
+	}
+
+	if err := ac.checkCommandSupport(MsgRetryTLS); err != nil {
+		// Older Agent build without synchronous MsgRetryTLS RPC: fall back to MsgSyncRoutes and
+		// report LegacyAgent=true so the UI can guide the user to update the remote Agent.
+		raw, _ := json.Marshal(payload)
+		if sendErr := ac.send(ctx, Envelope{Type: MsgSyncRoutes, Payload: raw}); sendErr != nil {
+			return nil, fmt.Errorf("向远程节点 %s 下发路由同步失败: %w", ac.displayName(), sendErr)
+		}
+		ac.metaMu.RLock()
+		ver := ac.agentVersion
+		ac.metaMu.RUnlock()
+		return &RetryTLSResult{
+			ProxyEnabled: true,
+			LegacyAgent:  true,
+			AgentVersion: ver,
+		}, nil
+	}
+
+	cmdRes, err := h.callAgent(ctx, nodeID, MsgRetryTLS, payload)
+	if err != nil {
+		return nil, err
+	}
+	var out RetryTLSResult
+	if len(cmdRes.Data) > 0 {
+		_ = json.Unmarshal(cmdRes.Data, &out)
+	}
+	return &out, nil
+}
+
 // SyncNodeRoutes resolves and pushes all domain routing specs to the target node's Go Reverse Proxy,
 // and also propagates cluster-shared peer routes to any other registered nodes in the same Swarm cluster.
 func (h *Hub) SyncNodeRoutes(ctx context.Context, nodeID string) error {
@@ -1315,14 +1407,14 @@ func nodeHTTPPeerURL(n store.Node) string {
 	return ""
 }
 
-func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHosts []string, retryPending bool) error {
+func (h *Hub) buildNodeRoutePayload(ctx context.Context, nodeID string, retryHosts []string, retryPending bool) (SyncRoutesPayload, error) {
 	domains, err := h.store.ListDomainsByNode(ctx, nodeID)
 	if err != nil {
-		return err
+		return SyncRoutesPayload{}, err
 	}
 	services, err := h.store.ListAllServices(ctx, nodeID)
 	if err != nil {
-		return err
+		return SyncRoutesPayload{}, err
 	}
 	svcMap := make(map[string]store.Service, len(services))
 	for _, sv := range services {
@@ -1356,7 +1448,7 @@ func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHost
 		}
 		svCopy := sv
 		spec.Service = &svCopy
-		if nodeID == h.localNodeID {
+		if nodeID == h.localNodeID && h.localExec != nil {
 			if upstream, uerr := h.localExec.ResolveServiceUpstream(ctx, &sv, d.TargetService, d.TargetPort); uerr == nil {
 				spec.UpstreamURL = upstream
 			}
@@ -1406,7 +1498,7 @@ func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHost
 				}
 				svCopy := sv
 				spec.Service = &svCopy
-				if nodeID == h.localNodeID {
+				if nodeID == h.localNodeID && h.localExec != nil {
 					if upstream, uerr := h.localExec.ResolveServiceUpstream(ctx, &sv, d.TargetService, d.TargetPort); uerr == nil && upstream != "" {
 						spec.UpstreamURL = upstream
 					} else if peerURL != "" {
@@ -1419,9 +1511,33 @@ func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHost
 		}
 	}
 
+	payload := SyncRoutesPayload{
+		Routes:       routes,
+		RetryHosts:   retryHosts,
+		RetryPending: retryPending,
+	}
+	if h.store != nil {
+		settings := h.store.GetAllSettings(ctx)
+		if settings["acme_email"] != "" || settings["dns01_provider"] != "" || settings["cf_api_token"] != "" {
+			payload.ACME = &ACMEConfigPayload{
+				Email:         settings["acme_email"],
+				DNS01Provider: settings["dns01_provider"],
+				CFAPIToken:    settings["cf_api_token"],
+			}
+		}
+	}
+	return payload, nil
+}
+
+func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHosts []string, retryPending bool) error {
+	payload, err := h.buildNodeRoutePayload(ctx, nodeID, retryHosts, retryPending)
+	if err != nil {
+		return err
+	}
+
 	if nodeID == h.localNodeID {
 		if h.localProxy != nil {
-			h.localProxy.UpdateRoutes(routes)
+			h.localProxy.UpdateRoutes(payload.Routes)
 			if retrier, ok := h.localProxy.(localTLSRetrier); ok {
 				if len(retryHosts) > 0 {
 					retrier.RetryHostCertificates(retryHosts)
@@ -1438,21 +1554,6 @@ func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHost
 	h.mu.RUnlock()
 	if !ok {
 		return nil
-	}
-	payload := SyncRoutesPayload{
-		Routes:       routes,
-		RetryHosts:   retryHosts,
-		RetryPending: retryPending,
-	}
-	if h.store != nil {
-		settings := h.store.GetAllSettings(ctx)
-		if settings["acme_email"] != "" || settings["dns01_provider"] != "" || settings["cf_api_token"] != "" {
-			payload.ACME = &ACMEConfigPayload{
-				Email:         settings["acme_email"],
-				DNS01Provider: settings["dns01_provider"],
-				CFAPIToken:    settings["cf_api_token"],
-			}
-		}
 	}
 	raw, _ := json.Marshal(payload)
 	return ac.send(ctx, Envelope{

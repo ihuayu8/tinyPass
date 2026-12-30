@@ -320,6 +320,34 @@ func (r *Runner) sendMetrics(ctx context.Context, send func(hub.Envelope) error)
 	_ = send(hub.Envelope{Type: hub.MsgMetricsBatch, Payload: raw})
 }
 
+func (r *Runner) applyRouteSyncPayload(ctx context.Context, p hub.SyncRoutesPayload) {
+	if r.proxy == nil {
+		return
+	}
+	acmeChanged := false
+	if p.ACME != nil {
+		acmeChanged = r.proxy.ConfigureACME(p.ACME.Email, p.ACME.DNS01Provider, p.ACME.CFAPIToken)
+	}
+	for i := range p.Routes {
+		if p.Routes[i].UpstreamURL == "" && p.Routes[i].Service != nil {
+			if up, err := r.exec.ResolveServiceUpstream(ctx, p.Routes[i].Service, p.Routes[i].TargetService, p.Routes[i].TargetPort); err == nil {
+				p.Routes[i].UpstreamURL = up
+			} else if p.Routes[i].PeerNodeURL != "" {
+				p.Routes[i].UpstreamURL = p.Routes[i].PeerNodeURL
+			}
+		}
+	}
+	r.proxy.UpdateRoutes(p.Routes)
+	switch {
+	case acmeChanged:
+		r.proxy.RetryCertificateManagement()
+	case len(p.RetryHosts) > 0:
+		r.proxy.RetryHostCertificates(p.RetryHosts)
+	case p.RetryPending:
+		r.proxy.RetryPendingCertificates()
+	}
+}
+
 func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(hub.Envelope) error) {
 	reply := func(res hub.CommandResultPayload) {
 		raw, _ := json.Marshal(res)
@@ -346,28 +374,32 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		if err := json.Unmarshal(env.Payload, &p); err != nil || r.proxy == nil {
 			return
 		}
-		acmeChanged := false
-		if p.ACME != nil {
-			acmeChanged = r.proxy.ConfigureACME(p.ACME.Email, p.ACME.DNS01Provider, p.ACME.CFAPIToken)
+		r.applyRouteSyncPayload(ctx, p)
+
+	case hub.MsgRetryTLS:
+		var p hub.SyncRoutesPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
 		}
-		for i := range p.Routes {
-			if p.Routes[i].UpstreamURL == "" && p.Routes[i].Service != nil {
-				if up, err := r.exec.ResolveServiceUpstream(ctx, p.Routes[i].Service, p.Routes[i].TargetService, p.Routes[i].TargetPort); err == nil {
-					p.Routes[i].UpstreamURL = up
-				} else if p.Routes[i].PeerNodeURL != "" {
-					p.Routes[i].UpstreamURL = p.Routes[i].PeerNodeURL
-				}
-			}
+		if !r.cfg.EnableProxy || r.proxy == nil {
+			reply(hub.CommandResultPayload{
+				OK:    false,
+				Error: "远程节点未启用内置反向代理 (TINYPASS_ENABLE_PROXY=false)，无法签发 HTTPS 证书",
+			})
+			return
 		}
-		r.proxy.UpdateRoutes(p.Routes)
-		switch {
-		case acmeChanged:
-			r.proxy.RetryCertificateManagement()
-		case len(p.RetryHosts) > 0:
-			r.proxy.RetryHostCertificates(p.RetryHosts)
-		case p.RetryPending:
-			r.proxy.RetryPendingCertificates()
+		r.applyRouteSyncPayload(ctx, p)
+		httpErr, httpsErr := r.proxy.ListenErrors()
+		out := hub.RetryTLSResult{
+			ProxyEnabled:     true,
+			HTTPListenError:  httpErr,
+			HTTPSListenError: httpsErr,
+			AgentVersion:     r.version,
+			Statuses:         r.proxy.AllCertificateStatuses(),
 		}
+		data, _ := json.Marshal(out)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
 
 	case hub.MsgDeployService:
 		var p hub.DeployServicePayload

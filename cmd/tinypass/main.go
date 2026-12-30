@@ -84,7 +84,11 @@ func main() {
 	}
 
 	authSvc := auth.NewService(st, cfg.SecretKey)
-	nodeHub := hub.New(st, localNode.ID, dockerExec, proxyEngine, logger)
+	var localProxy hub.LocalProxyUpdater
+	if proxyEngine != nil {
+		localProxy = proxyEngine
+	}
+	nodeHub := hub.New(st, localNode.ID, dockerExec, localProxy, logger)
 
 	var proxySrc monitor.ProxyTelemetrySource
 	if proxyEngine != nil {

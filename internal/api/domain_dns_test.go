@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http/httptest"
 	"net/netip"
@@ -12,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/hub"
+	"github.com/tinypass/tinypass/internal/proxy"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -285,5 +289,118 @@ func TestResolveClusterEdgeUpstreamsPrefersPrivateThenPublic(t *testing.T) {
 	got := resolveClusterEdgeUpstreams(node, sw)
 	if len(got) != 2 || got[0] != "172.31.10.5" || got[1] != "3.106.114.51" {
 		t.Fatalf("expected [172.31.10.5 3.106.114.51], got %v", got)
+	}
+}
+
+func TestRetryDomainTLSHandlesTypedNilProxyOfflineNodeWildcardAndLocalProxy(t *testing.T) {
+	s, st, _, localID, token := setupNodeVisibilityServer(t, true)
+	ctx := t.Context()
+
+	// Explicitly pass a typed-nil *proxy.Engine into hub.New to verify regression protection
+	// against the control-plane-only (TINYPASS_ENABLE_PROXY=false) nil-interface panic.
+	var typedNilProxy *proxy.Engine
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dc := docker.NewClient("/nonexistent.sock")
+	exec := docker.NewExecutor(dc, t.TempDir(), "tinypass-net")
+	s.hub = hub.New(st, localID, exec, typedNilProxy, logger)
+
+	project := &store.Project{Name: "TLSRetry", Slug: "tls-retry"}
+	env, err := st.CreateProject(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localSvc := &store.Service{ProjectID: project.ID, EnvironmentID: env.ID, NodeID: localID, Name: "web-local", Image: "nginx"}
+	if err := st.CreateService(ctx, localSvc); err != nil {
+		t.Fatal(err)
+	}
+	localDom := &store.Domain{
+		ServiceID:    localSvc.ID,
+		NodeID:       localID,
+		Host:         "app.example.test",
+		TargetPort:   80,
+		HTTPSEnabled: true,
+		TLSStatus:    "pending",
+	}
+	if err := st.CreateDomain(ctx, localDom); err != nil {
+		t.Fatal(err)
+	}
+
+	router := s.Router()
+	postRetry := func(domainID string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/api/v1/domains/"+domainID+"/tls/retry", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w
+	}
+
+	// 1. Typed-nil local proxy (EnableProxy=false): must NOT panic (500); must return 400 JSON error.
+	w1 := postRetry(localDom.ID)
+	if w1.Code != 400 {
+		t.Fatalf("expected 400 for proxy-disabled control plane, got %d: %s", w1.Code, w1.Body.String())
+	}
+	var errBody struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &errBody); err != nil || !strings.Contains(errBody.Error, "TINYPASS_ENABLE_PROXY") {
+		t.Fatalf("expected actionable JSON error, got %q", w1.Body.String())
+	}
+	if updated, err := st.GetDomainByID(ctx, localDom.ID); err != nil || updated.TLSStatus != "error" || updated.TLSLastError == "" {
+		t.Fatalf("expected domain tls_status=error with reason persisted, got %+v err=%v", updated, err)
+	}
+
+	// 2. Wildcard domain without Cloudflare DNS-01 returns 400 JSON error.
+	wildDom := &store.Domain{
+		ServiceID:    localSvc.ID,
+		NodeID:       localID,
+		Host:         "*.example.test",
+		TargetPort:   80,
+		HTTPSEnabled: true,
+		TLSStatus:    "pending",
+	}
+	if err := st.CreateDomain(ctx, wildDom); err != nil {
+		t.Fatal(err)
+	}
+	w2 := postRetry(wildDom.ID)
+	if w2.Code != 400 || !strings.Contains(w2.Body.String(), "DNS-01") {
+		t.Fatalf("expected 400 DNS-01 error for wildcard domain, got %d: %s", w2.Code, w2.Body.String())
+	}
+
+	// 3. Offline remote node returns 502 JSON error instead of silently accepting.
+	remoteNode := &store.Node{Name: "remote-1", Mode: "remote", Status: "offline", DockerAvailable: true}
+	if err := st.CreateNode(ctx, remoteNode); err != nil {
+		t.Fatal(err)
+	}
+	remoteSvc := &store.Service{ProjectID: project.ID, EnvironmentID: env.ID, NodeID: remoteNode.ID, Name: "web-remote", Image: "nginx"}
+	if err := st.CreateService(ctx, remoteSvc); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately bind domain with stale localID to verify auto-healing to remoteSvc.NodeID.
+	remoteDom := &store.Domain{
+		ServiceID:    remoteSvc.ID,
+		NodeID:       localID,
+		Host:         "remote.example.test",
+		TargetPort:   80,
+		HTTPSEnabled: true,
+		TLSStatus:    "pending",
+	}
+	if err := st.CreateDomain(ctx, remoteDom); err != nil {
+		t.Fatal(err)
+	}
+	w3 := postRetry(remoteDom.ID)
+	if w3.Code != 502 || !strings.Contains(w3.Body.String(), "离线") {
+		t.Fatalf("expected 502 offline error, got %d: %s", w3.Code, w3.Body.String())
+	}
+	if healed, err := st.GetDomainByID(ctx, remoteDom.ID); err != nil || healed.NodeID != remoteNode.ID {
+		t.Fatalf("expected stale domain.NodeID to auto-heal to %s, got %+v err=%v", remoteNode.ID, healed, err)
+	}
+
+	// 4. With a real local proxy.Engine, retry returns 202 Accepted JSON.
+	realProxy := proxy.NewEngine(":0", ":0", "", true, t.TempDir(), logger)
+	s.hub = hub.New(st, localID, exec, realProxy, logger)
+	w4 := postRetry(localDom.ID)
+	if w4.Code != 202 {
+		t.Fatalf("expected 202 Accepted with active local proxy, got %d: %s", w4.Code, w4.Body.String())
 	}
 }

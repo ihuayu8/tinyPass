@@ -578,6 +578,16 @@ func (s *Store) UpdateDomainTLSWithError(ctx context.Context, id, tlsStatus stri
 	return err
 }
 
+func (s *Store) UpdateDomainNode(ctx context.Context, id, nodeID string) error {
+	_, err := s.exec(ctx, `UPDATE domains SET node_id = ?, updated_at = ? WHERE id = ?`, nodeID, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) UpdateDomainsNodeByService(ctx context.Context, serviceID, nodeID string) error {
+	_, err := s.exec(ctx, `UPDATE domains SET node_id = ?, updated_at = ? WHERE service_id = ?`, nodeID, time.Now().Unix(), serviceID)
+	return err
+}
+
 func (s *Store) DeleteDomain(ctx context.Context, id string) error {
 	_, err := s.exec(ctx, `DELETE FROM domains WHERE id = ?`, id)
 	return err
