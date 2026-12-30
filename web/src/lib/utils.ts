@@ -1,8 +1,18 @@
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import type { NodeItem, SwarmTask } from './api'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
+}
+
+export function taskNodeInfo(task: SwarmTask, node: NodeItem | undefined, compose: boolean) {
+  const member = task.node_id ? node?.cluster_members?.find((m) => m.swarm_node_id === task.node_id) : undefined
+  const self = compose || (!!task.node_id && task.node_id === node?.system_info?.swarm_node_id)
+  return {
+    name: task.node_name || member?.node_name || (self ? node?.name : undefined),
+    ip: member?.public_ip || (self ? node?.public_ip : undefined),
+  }
 }
 
 export function formatBytes(bytes: number | undefined | null, decimals = 1): string {

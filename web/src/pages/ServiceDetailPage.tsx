@@ -376,7 +376,7 @@ export function ServiceDetailPage() {
         </TabsContent>
 
         <TabsContent value="logs">
-          <ServiceLogsTab key={svc.id} svc={svc} initialTask={logTarget?.serviceID === svc.id ? logTarget.task : undefined} />
+          <ServiceLogsTab key={svc.id} svc={svc} node={node} initialTask={logTarget?.serviceID === svc.id ? logTarget.task : undefined} />
         </TabsContent>
 
         <TabsContent value="terminal">

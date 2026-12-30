@@ -78,9 +78,7 @@ func (h *Hub) FollowServiceLogs(ctx context.Context, svc *store.Service, taskID 
 		return err
 	}
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = ac.send(stopCtx, Envelope{Type: MsgStopLogs, RequestID: id})
+		_ = ac.send(context.Background(), Envelope{Type: MsgStopLogs, RequestID: id})
 	}()
 	for {
 		select {

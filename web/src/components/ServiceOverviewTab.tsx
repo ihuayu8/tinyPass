@@ -18,7 +18,7 @@ import {
   Server,
 } from 'lucide-react'
 import { api, type ContainerMetric, type Deployment, type NodeItem, type Service, type SwarmTask } from '@/lib/api'
-import { formatBytes, formatRate, formatRelativeTime } from '@/lib/utils'
+import { formatBytes, formatRate, formatRelativeTime, taskNodeInfo } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { domainAddress, DomainLink, PublishedPortLink } from '@/components/ServiceLinks'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, MetricBar, StatusDot, Switch } from '@/components/ui/primitives'
@@ -26,10 +26,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 
 function TaskNode({ task, node, compose }: { task: SwarmTask; node?: NodeItem; compose: boolean }) {
   const { lang } = useI18n()
-  const member = task.node_id && node?.cluster_members?.find((m) => m.swarm_node_id === task.node_id)
-  const self = compose || (!!task.node_id && task.node_id === node?.system_info?.swarm_node_id)
-  const name = task.node_name || (member && member.node_name) || (self && node?.name)
-  const ip = (member && member.public_ip) || (self && node?.public_ip)
+  const { name, ip } = taskNodeInfo(task, node, compose)
   const id = task.node_id?.slice(0, 12)
   return (
     <div className="max-w-40" title={[name, task.node_id, ip].filter(Boolean).join(' · ')}>
@@ -46,7 +43,7 @@ function TaskStart({ value }: { value?: string }) {
   return (
     <time dateTime={value} title={date.toLocaleString()}>
       {date.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour12: false })}
-      <span className="block text-[10px] text-muted-foreground">{formatRelativeTime(date.getTime() / 1000, lang)}</span>
+      <span className="block text-[10px] text-muted-foreground">{formatRelativeTime(Math.floor(date.getTime() / 1000), lang)}</span>
     </time>
   )
 }

@@ -447,6 +447,8 @@ func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionReques
 type SwarmNodeAgentSpec struct {
 	ServiceName    string        `json:"service_name,omitempty"`
 	Image          string        `json:"image"`
+	TargetVersion  string        `json:"target_version,omitempty"`
+	ForceUpdate    bool          `json:"force_update,omitempty"`
 	ServerURL      string        `json:"server_url"`
 	Token          string        `json:"token"`
 	ClusterNodeID  string        `json:"cluster_node_id"`
@@ -462,6 +464,8 @@ const DefaultSwarmNodeAgentServiceName = "tinypass-node-agent"
 func swarmAgentConfigHash(spec SwarmNodeAgentSpec, constraints []string) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(strings.TrimSpace(spec.Image)))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.TrimSpace(spec.TargetVersion)))
 	_, _ = h.Write([]byte("|"))
 	_, _ = h.Write([]byte(strings.TrimSpace(spec.ServerURL)))
 	_, _ = h.Write([]byte("|"))
@@ -505,10 +509,21 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 	cfgHash := swarmAgentConfigHash(spec, constraints)
 
 	existing, inspectErr := c.InspectSwarmService(ctx, svcName)
+	var nextForceUpdate uint64
 	if inspectErr == nil && existing != nil {
-		if labels, ok := existing.Spec["Labels"].(map[string]any); ok {
-			if prevHash, _ := labels["tinypass.agent_config_hash"].(string); prevHash == cfgHash {
-				return false, nil
+		if tt, ok := existing.Spec["TaskTemplate"].(map[string]any); ok {
+			if f, ok := tt["ForceUpdate"].(float64); ok {
+				nextForceUpdate = uint64(f) + 1
+			}
+		}
+		if nextForceUpdate == 0 {
+			nextForceUpdate = 1
+		}
+		if !spec.ForceUpdate {
+			if labels, ok := existing.Spec["Labels"].(map[string]any); ok {
+				if prevHash, _ := labels["tinypass.agent_config_hash"].(string); prevHash == cfgHash {
+					return false, nil
+				}
 			}
 		}
 	}
@@ -519,6 +534,9 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 			"tinypass.internal":          "swarm-agent",
 			"tinypass.cluster_node_id":   spec.ClusterNodeID,
 			"tinypass.agent_config_hash": cfgHash,
+		}
+		if tv := strings.TrimSpace(spec.TargetVersion); tv != "" {
+			labels["tinypass.agent_target_version"] = tv
 		}
 		env := []string{
 			"TINYPASS_MODE=agent",
@@ -555,6 +573,7 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 				"Condition": "any",
 				"Delay":     int64(5 * time.Second),
 			},
+			"ForceUpdate": nextForceUpdate,
 		}
 		if len(constraints) > 0 {
 			taskTemplate["Placement"] = map[string]any{
@@ -576,7 +595,7 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 			"UpdateConfig": map[string]any{
 				"Parallelism": 2,
 				"Delay":       int64(2 * time.Second),
-				"Order":       "start-first",
+				"Order":       "stop-first",
 			},
 		}
 	}
@@ -587,7 +606,7 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 		if inspectErr == nil && existing != nil {
 			path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
 			if normAuth == nil {
-				path += "&registryAuthFrom=previous-spec"
+				path += "&registryAuthFrom=spec"
 			}
 			return c.doSwarmJSON(ctx, http.MethodPost, path, payload, normAuth, nil)
 		}

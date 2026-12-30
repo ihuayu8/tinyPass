@@ -590,6 +590,9 @@ func (s *Service) IngestNodeBatch(nodeID string, batch hub.MetricsBatchPayload) 
 // ContainerStartTime also works for recently stopped tasks while their samples
 // are still available. Stopped containers have no new inspect data.
 func (s *Service) ContainerStartTime(containerID string) string {
+	if containerID == "" {
+		return ""
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	points := s.contRing[containerID]

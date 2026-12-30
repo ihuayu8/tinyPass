@@ -245,12 +245,19 @@ export function NodesPage() {
     let outdated = 0
     const loadCounts = { low: 0, medium: 0, high: 0, offline: 0 }
     const seenSwarm = new Set<string>()
+    const seenOutdatedMembers = new Set<string>()
 
     for (const n of nodes) {
       if (n.status === 'online') onlineClusters++
       totalServices += n.service_count ?? 0
       runningServices += n.running_services ?? 0
       if (n.mode !== 'local' && n.needs_update) outdated++
+      for (const m of n.cluster_members ?? []) {
+        if (m.mode === 'swarm_member' && m.needs_update && !seenOutdatedMembers.has(m.id)) {
+          seenOutdatedMembers.add(m.id)
+          outdated++
+        }
+      }
 
       const meta = getNodeLoadMeta(n, lang)
       if (meta.level === 'low' || meta.level === 'unknown') loadCounts.low++
@@ -327,7 +334,9 @@ export function NodesPage() {
   }, [nodes, search, statusFilter, labelFilter])
 
   const detailNode = nodes.find((n) => n.id === detailNodeId) ?? null
-  const hasRemoteNodes = nodes.some((n) => n.mode !== 'local')
+  const hasRemoteNodes = nodes.some(
+    (n) => n.mode !== 'local' || (n.cluster_members ?? []).some((m) => m.mode === 'swarm_member'),
+  )
   const isUpdatingCluster = updateJob?.status === 'running'
   const showUpdateCard = !!updateJob && updateJob.id !== updateJobDismissedId
 

@@ -37,6 +37,13 @@ func TestRemoteLogStreamAndCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// Closing the previous tab before it subscribed must leave the connection
+	// usable for the next tab, and must not send a stale follow command.
+	closedCtx, closeTab := context.WithCancel(ctx)
+	closeTab()
+	if err := h.FollowServiceLogs(closedCtx, &store.Service{NodeID: id}, "stale", 200, func(docker.LogEntry) {}); err != context.Canceled {
+		t.Fatalf("already cancelled tab: %v", err)
+	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	got := make(chan docker.LogEntry, 4)
@@ -82,5 +89,49 @@ func TestRemoteLogStreamAndCancellation(t *testing.T) {
 	}
 	if err := <-done; err != context.Canceled {
 		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
+
+func TestLegacyAgentLogPolling(t *testing.T) {
+	h, _, id, token, server := setupTestHub(t)
+	conn := dialTestAgent(t, server, token, http.Header{HeaderAgentCapabilities: {MsgFetchLogs}})
+	waitForOnline(t, h, id)
+	if h.SupportsTaskLogs(id) {
+		t.Fatal("legacy agent should not offer individual task logs")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	var got []string
+	go func() {
+		done <- h.FollowServiceLogs(runCtx, &store.Service{NodeID: id}, "", 3, func(row docker.LogEntry) {
+			got = append(got, row.Line)
+			if row.Line == "next" {
+				stop()
+			}
+		})
+	}()
+	for _, lines := range [][]string{{"start", "same", "same"}, {"same", "same", "next"}} {
+		var env Envelope
+		for {
+			if err := wsjson.Read(ctx, conn, &env); err != nil {
+				t.Fatal(err)
+			}
+			if env.Type != MsgSyncRoutes {
+				break
+			}
+		}
+		if env.Type != MsgFetchLogs {
+			t.Fatalf("unexpected command for a legacy agent: %s", env.Type)
+		}
+		raw, _ := json.Marshal(CommandResultPayload{OK: true, Lines: lines})
+		if err := wsjson.Write(ctx, conn, Envelope{Type: MsgCommandResult, RequestID: env.RequestID, Payload: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-done; err != context.Canceled || !slices.Equal(got, []string{"start", "same", "same", "next"}) {
+		t.Fatalf("polled logs %v, err %v", got, err)
 	}
 }

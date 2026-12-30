@@ -405,18 +405,24 @@ func resolveClusterEdgeUpstreams(clusterNode *store.Node, info *docker.SwarmClus
 // reconcileSwarmMemberAgentsForNode ensures a lightweight Swarm global-mode agent service runs
 // on every Swarm member node that does not already have a registered standalone tinyPass agent.
 func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *docker.SwarmClusterInfo) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	_, _ = s.reconcileSwarmMemberAgentsForNodeOpts(ctx, clusterNodeID, info, false)
+}
+
+func (s *Server) reconcileSwarmMemberAgentsForNodeOpts(ctx context.Context, clusterNodeID string, info *docker.SwarmClusterInfo, forceUpdate bool) (bool, error) {
 	if info == nil || info.LocalNodeState != "active" || !info.ControlAvailable {
-		return
+		return false, nil
 	}
 	// Single-node Swarm: manager already reports full local metrics & discovery.
 	if len(info.SwarmNodes) <= 1 {
-		return
+		return false, nil
 	}
 
 	s.topology.mu.Lock()
 	if s.topology.reconciling[clusterNodeID] {
 		s.topology.mu.Unlock()
-		return
+		return false, nil
 	}
 	s.topology.reconciling[clusterNodeID] = true
 	s.topology.mu.Unlock()
@@ -426,12 +432,9 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 		s.topology.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-
 	clusterNode, err := s.store.GetNodeByID(ctx, clusterNodeID)
 	if err != nil {
-		return
+		return false, err
 	}
 	allNodes, _ := s.store.ListNodes(ctx)
 	allNodes = store.FilterVisibleNodes(allNodes)
@@ -457,13 +460,14 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 	}
 	if uncovered == 0 {
 		s.setSwarmAgentError(clusterNodeID, "")
-		return
+		return false, nil
 	}
 
 	serverURL := s.resolveSwarmMemberServerURL(clusterNode)
 	if serverURL == "" {
-		s.setSwarmAgentError(clusterNodeID, "无法确定控制面访问地址，请设置 TINYPASS_PUBLIC_URL 或通过非 127.0.0.1 地址访问面板以自动部署 Swarm 节点 Agent")
-		return
+		msg := "无法确定控制面访问地址，请设置 TINYPASS_PUBLIC_URL 或通过非 127.0.0.1 地址访问面板以自动部署 Swarm 节点 Agent"
+		s.setSwarmAgentError(clusterNodeID, msg)
+		return false, fmt.Errorf("%s", msg)
 	}
 	agentImage := strings.TrimSpace(s.cfg.AgentImage)
 	if agentImage == "" {
@@ -472,7 +476,7 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 	token, err := s.getOrCreateSwarmAgentToken(ctx, clusterNodeID)
 	if err != nil {
 		s.setSwarmAgentError(clusterNodeID, err.Error())
-		return
+		return false, err
 	}
 
 	excludeList := make([]string, 0, len(excluded))
@@ -498,6 +502,8 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 	changed, err := s.hub.EnsureSwarmNodeAgent(ctx, clusterNodeID, docker.SwarmNodeAgentSpec{
 		ServiceName:    docker.DefaultSwarmNodeAgentServiceName,
 		Image:          agentImage,
+		TargetVersion:  s.version,
+		ForceUpdate:    forceUpdate,
 		ServerURL:      serverURL,
 		Token:          token,
 		ClusterNodeID:  clusterNodeID,
@@ -510,15 +516,18 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 	if err != nil {
 		s.setSwarmAgentError(clusterNodeID, err.Error())
 		s.logger.Warn("auto-deploy swarm member agent failed", "cluster_node_id", clusterNodeID, "err", err)
-		return
+		return false, err
 	}
 	s.setSwarmAgentError(clusterNodeID, "")
 	if len(edgeUpstreams) > 0 {
 		s.hub.SyncSwarmEdgeIngress(ctx, clusterNodeID, edgeUpstreams, edgeHTTPPort, edgeHTTPSPort)
 	}
 	if changed {
-		s.logger.Info("reconciled swarm global member agent service", "cluster_node_id", clusterNodeID, "uncovered_nodes", uncovered, "server_url", serverURL, "edge_upstreams", edgeUpstreams)
+		s.logger.Info("reconciled swarm global member agent service",
+			"cluster_node_id", clusterNodeID, "target_version", s.version, "force", forceUpdate,
+			"uncovered_nodes", uncovered, "server_url", serverURL, "edge_upstreams", edgeUpstreams)
 	}
+	return changed, nil
 }
 
 func (s *Server) handleSyncSwarmAgents(w http.ResponseWriter, r *http.Request) {
@@ -532,7 +541,7 @@ func (s *Server) handleSyncSwarmAgents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	info, err := s.hub.InspectNodeSwarm(ctx, nodeID)
 	if err != nil {
@@ -541,17 +550,14 @@ func (s *Server) handleSyncSwarmAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	enrichSwarmClusterInfo(info, node)
 	s.cacheSwarmClusterInfo(nodeID, info)
-	s.reconcileSwarmMemberAgentsForNode(nodeID, info)
-
-	agentErr := s.getSwarmAgentError(nodeID)
-	if agentErr != "" {
-		writeErr(w, http.StatusBadGateway, agentErr)
+	if _, rerr := s.reconcileSwarmMemberAgentsForNodeOpts(ctx, nodeID, info, true); rerr != nil {
+		writeErr(w, http.StatusBadGateway, rerr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "synced",
-		"swarm":          info,
-		"member_agents":  s.hub.ListSwarmMembers(nodeID),
+		"status":        "synced",
+		"swarm":         info,
+		"member_agents": s.hub.ListSwarmMembers(nodeID),
 	})
 }
 
@@ -576,6 +582,7 @@ type ServerMonitorItem struct {
 	AgentStatus       string               `json:"agent_status"` // online | deploying | offline
 	AgentError        string               `json:"agent_error,omitempty"`
 	AgentVersion      string               `json:"agent_version,omitempty"`
+	NeedsUpdate       bool                 `json:"needs_update,omitempty"`
 	HostIP            string               `json:"host_ip,omitempty"`
 	PublicIP          string               `json:"public_ip,omitempty"`
 	PrivateIP         string               `json:"private_ip,omitempty"`
@@ -733,6 +740,7 @@ func (s *Server) buildClusterAggregation(node store.Node, allNodes []store.Node,
 					Status:            regNode.Status,
 					AgentStatus:       agentStatusFromNode(regNode.Status),
 					AgentVersion:      regNode.AgentVersion,
+					NeedsUpdate:       regNode.Mode != "local" && isAgentVersionOutdated(regNode.AgentVersion, s.version),
 					HostIP:            pickFirstNonEmpty(regNode.PublicIP(), sn.Addr, regNode.HostIP),
 					PublicIP:          regNode.PublicIP(),
 					PrivateIP:         pickFirstNonEmpty(netutil.PrivateIP(sn.Addr), regNode.SystemInfo.PrivateIP),
@@ -805,6 +813,7 @@ func (s *Server) buildClusterAggregation(node store.Node, allNodes []store.Node,
 					AgentStatus:       agentStatus,
 					AgentError:        s.getSwarmAgentError(node.ID),
 					AgentVersion:      agentVer,
+					NeedsUpdate:       status == "online" && isAgentVersionOutdated(agentVer, s.version),
 					HostIP:            pickFirstNonEmpty(pubIP, sn.Addr, privIP),
 					PublicIP:          pubIP,
 					PrivateIP:         privIP,

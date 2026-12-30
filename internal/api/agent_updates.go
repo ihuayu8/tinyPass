@@ -197,6 +197,69 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 		targets = append(targets, n)
 	}
 
+	// Also discover Swarm member agents (tinypass-node-agent global service) across all visible clusters
+	// so "一键更新版本" updates both standalone remote agents AND Swarm cluster worker agents.
+	visibleNodes := store.FilterVisibleNodes(allNodes)
+	snap := s.monitor.Snapshot()
+	type swarmMemberTarget struct {
+		item ServerMonitorItem
+	}
+	swarmMembers := make([]swarmMemberTarget, 0)
+	seenSwarmMember := map[string]bool{}
+	for _, n := range visibleNodes {
+		agg := s.buildClusterAggregation(n, visibleNodes, snap)
+		for _, ms := range agg.MemberServers {
+			if ms.Mode != "swarm_member" || seenSwarmMember[ms.ID] {
+				continue
+			}
+			if len(filterSet) > 0 && !filterSet[ms.ID] && !filterSet[ms.ClusterID] {
+				continue
+			}
+			seenSwarmMember[ms.ID] = true
+			swarmMembers = append(swarmMembers, swarmMemberTarget{item: ms})
+		}
+	}
+	// Fallback: also include any connected Swarm member agents even before Swarm inspect cache populates.
+	for _, m := range s.hub.ListSwarmMembers("") {
+		if seenSwarmMember[m.MemberKey] {
+			continue
+		}
+		if len(filterSet) > 0 && !filterSet[m.MemberKey] && !filterSet[m.ClusterNodeID] {
+			continue
+		}
+		seenSwarmMember[m.MemberKey] = true
+		clusterName := m.ClusterNodeID
+		for _, n := range visibleNodes {
+			if n.ID == m.ClusterNodeID {
+				clusterName = n.Name
+				break
+			}
+		}
+		display := clusterName + "-" + m.Hostname
+		if strings.TrimSpace(m.Hostname) == "" {
+			display = clusterName + "-" + m.SwarmNodeID
+		}
+		status := "offline"
+		agentStatus := "offline"
+		if m.Online {
+			status = "online"
+			agentStatus = "online"
+		}
+		swarmMembers = append(swarmMembers, swarmMemberTarget{
+			item: ServerMonitorItem{
+				ID:           m.MemberKey,
+				DisplayName:  display,
+				ClusterID:    m.ClusterNodeID,
+				NodeName:     m.Hostname,
+				Mode:         "swarm_member",
+				SwarmNodeID:  m.SwarmNodeID,
+				Status:       status,
+				AgentStatus:  agentStatus,
+				AgentVersion: m.AgentVersion,
+			},
+		})
+	}
+
 	now := time.Now().Unix()
 	job := &AgentUpdateJob{
 		ID:            store.NewID(),
@@ -204,10 +267,10 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 		TargetVersion: s.version,
 		Image:         s.cfg.AgentImage,
 		StartedAt:     now,
-		Nodes:         make([]*AgentNodeUpdateState, 0, len(targets)),
+		Nodes:         make([]*AgentNodeUpdateState, 0, len(targets)+len(swarmMembers)),
 	}
 
-	var toRun []int
+	var toRunRemote []int
 	for _, n := range targets {
 		st := &AgentNodeUpdateState{
 			NodeID:         n.ID,
@@ -234,7 +297,46 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			st.Status = "queued"
 			st.ProgressPct = 10
 			st.Message = "等待下发更新指令..."
-			toRun = append(toRun, len(job.Nodes))
+			toRunRemote = append(toRunRemote, len(job.Nodes))
+		}
+		job.Nodes = append(job.Nodes, st)
+	}
+
+	swarmByCluster := map[string][]int{}
+	for _, sm := range swarmMembers {
+		ms := sm.item
+		st := &AgentNodeUpdateState{
+			NodeID:         ms.ID,
+			NodeName:       ms.DisplayName,
+			CurrentVersion: ms.AgentVersion,
+			TargetVersion:  s.version,
+			StartedAt:      now,
+		}
+		managerOnline := s.hub.IsNodeOnline(ms.ClusterID)
+		memberOnline := ms.AgentStatus == "online"
+		outdated := isAgentVersionOutdated(ms.AgentVersion, s.version)
+		switch {
+		case !req.Force && memberOnline && !outdated:
+			st.Status = "up_to_date"
+			st.ProgressPct = 100
+			st.NewVersion = ms.AgentVersion
+			st.Message = "Swarm 节点 Agent 已是最新版本，无需更新"
+			st.FinishedAt = now
+		case !managerOnline:
+			st.Status = "skipped"
+			st.ProgressPct = 100
+			st.Message = "所属 Swarm 管理节点离线，无法滚动更新成员 Agent"
+			st.FinishedAt = now
+		case ms.Status != "online" && !memberOnline:
+			st.Status = "skipped"
+			st.ProgressPct = 100
+			st.Message = "Swarm 节点当前不可用，已跳过"
+			st.FinishedAt = now
+		default:
+			st.Status = "queued"
+			st.ProgressPct = 10
+			st.Message = "等待触发 Swarm 全局节点 Agent 滚动更新..."
+			swarmByCluster[ms.ClusterID] = append(swarmByCluster[ms.ClusterID], len(job.Nodes))
 		}
 		job.Nodes = append(job.Nodes, st)
 	}
@@ -257,14 +359,18 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 	snapshot := s.agentUpdates.cloneJob(job)
 	s.agentUpdates.mu.Unlock()
 
-	if len(toRun) > 0 {
+	totalToRun := len(toRunRemote)
+	for _, idxs := range swarmByCluster {
+		totalToRun += len(idxs)
+	}
+	if totalToRun > 0 {
 		s.audit(r, "node.batch_agent_update", "cluster", job.ID, map[string]any{
 			"target_version": s.version,
 			"image":          s.cfg.AgentImage,
-			"updating_count": len(toRun),
+			"updating_count": totalToRun,
 			"force":          req.Force,
 		})
-		go s.runBatchAgentUpdate(job, toRun)
+		go s.runBatchAgentUpdate(job, toRunRemote, swarmByCluster)
 	}
 
 	writeJSON(w, http.StatusOK, snapshot)
@@ -289,16 +395,186 @@ func (s *Server) handleGetAgentUpdateStatus(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (s *Server) runBatchAgentUpdate(job *AgentUpdateJob, indices []int) {
-	sem := make(chan struct{}, 3)
+func (s *Server) runBatchAgentUpdate(job *AgentUpdateJob, remoteIndices []int, swarmByCluster map[string][]int) {
+	// Phase 1: Update standalone remote nodes first so any remote Swarm Manager finishes upgrading
+	// before we trigger Swarm global member agent rollouts on that cluster.
+	if len(remoteIndices) > 0 {
+		sem := make(chan struct{}, 3)
+		var wg sync.WaitGroup
+		for _, idx := range remoteIndices {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				s.updateSingleAgentInJob(job, i)
+			}(idx)
+		}
+		wg.Wait()
+	}
+
+	// Phase 2: Roll-update Swarm global tinypass-node-agent services across all targeted clusters.
+	if len(swarmByCluster) > 0 {
+		var wg sync.WaitGroup
+		for clusterID, idxs := range swarmByCluster {
+			wg.Add(1)
+			go func(cid string, indices []int) {
+				defer wg.Done()
+				s.updateSwarmClusterAgentsInJob(job, cid, indices)
+			}(clusterID, idxs)
+		}
+		wg.Wait()
+	}
+}
+
+func (s *Server) updateSwarmClusterAgentsInJob(job *AgentUpdateJob, clusterNodeID string, indices []int) {
+	updateAll := func(fn func(st *AgentNodeUpdateState)) {
+		s.agentUpdates.mu.Lock()
+		for _, idx := range indices {
+			fn(job.Nodes[idx])
+		}
+		s.agentUpdates.recomputeLocked(job)
+		s.agentUpdates.mu.Unlock()
+	}
+	updateOne := func(idx int, fn func(st *AgentNodeUpdateState)) {
+		s.agentUpdates.mu.Lock()
+		fn(job.Nodes[idx])
+		s.agentUpdates.recomputeLocked(job)
+		s.agentUpdates.mu.Unlock()
+	}
+
+	s.agentUpdates.mu.RLock()
+	targetVersion := job.TargetVersion
+	image := job.Image
+	prevVersions := make(map[int]string, len(indices))
+	memberKeys := make(map[int]string, len(indices))
+	for _, idx := range indices {
+		prevVersions[idx] = job.Nodes[idx].CurrentVersion
+		memberKeys[idx] = job.Nodes[idx].NodeID
+	}
+	s.agentUpdates.mu.RUnlock()
+
+	updateAll(func(st *AgentNodeUpdateState) {
+		st.Status = "pulling"
+		st.ProgressPct = 30
+		st.Message = "正在触发 Swarm 全局节点 Agent 滚动更新 (" + image + ") ..."
+	})
+
+	opCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	node, nerr := s.store.GetNodeByID(opCtx, clusterNodeID)
+	var swarmErr error
+	if nerr != nil {
+		swarmErr = nerr
+	} else {
+		info, ierr := s.hub.InspectNodeSwarm(opCtx, clusterNodeID)
+		if ierr != nil {
+			swarmErr = ierr
+		} else {
+			enrichSwarmClusterInfo(info, node)
+			s.cacheSwarmClusterInfo(clusterNodeID, info)
+			_, swarmErr = s.reconcileSwarmMemberAgentsForNodeOpts(opCtx, clusterNodeID, info, true)
+		}
+	}
+	cancel()
+
+	if swarmErr != nil {
+		updateAll(func(st *AgentNodeUpdateState) {
+			st.Status = "failed"
+			st.ProgressPct = 100
+			st.Error = swarmErr.Error()
+			st.Message = "触发 Swarm 节点 Agent 滚动更新失败"
+			st.FinishedAt = time.Now().Unix()
+		})
+		return
+	}
+
+	updateAll(func(st *AgentNodeUpdateState) {
+		st.Status = "restarting"
+		st.ProgressPct = 65
+		st.Message = "Swarm 滚动更新已下发，等待各工作节点拉取镜像并重连..."
+	})
+
+	// Wait concurrently for every targeted Swarm member node to restart and report its updated version.
 	var wg sync.WaitGroup
 	for _, idx := range indices {
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int) {
 			defer wg.Done()
-			defer func() { <-sem }()
-			s.updateSingleAgentInJob(job, i)
+			mKey := memberKeys[i]
+			prevVer := prevVersions[i]
+			prevMatched := !isAgentVersionOutdated(prevVer, targetVersion)
+			start := time.Now()
+			sawOffline := false
+			deadline := start.Add(90 * time.Second)
+			for time.Now().Before(deadline) {
+				time.Sleep(1500 * time.Millisecond)
+				snap, ok := s.hub.GetSwarmMember(mKey)
+				if !ok || !snap.Online {
+					sawOffline = true
+					updateOne(i, func(st *AgentNodeUpdateState) {
+						st.Status = "verifying"
+						st.ProgressPct = 82
+						st.Message = "Swarm 节点 Agent 正在重建重启，等待重连..."
+					})
+					continue
+				}
+				curVer := snap.AgentVersion
+				if !isAgentVersionOutdated(curVer, targetVersion) && (!prevMatched || sawOffline || time.Since(start) >= 12*time.Second) {
+					updateOne(i, func(st *AgentNodeUpdateState) {
+						st.Status = "succeeded"
+						st.ProgressPct = 100
+						st.NewVersion = curVer
+						st.Message = fmt.Sprintf("Swarm 节点 Agent 更新成功，已上线 v%s", curVer)
+						st.FinishedAt = time.Now().Unix()
+					})
+					return
+				}
+				if sawOffline && curVer != "" {
+					updateOne(i, func(st *AgentNodeUpdateState) {
+						st.Status = "succeeded"
+						st.ProgressPct = 100
+						st.NewVersion = curVer
+						st.Message = fmt.Sprintf("Swarm 节点 Agent 已重启上线 (v%s)", curVer)
+						st.FinishedAt = time.Now().Unix()
+					})
+					return
+				}
+				updateOne(i, func(st *AgentNodeUpdateState) {
+					if st.ProgressPct < 90 {
+						st.ProgressPct += 2
+					}
+					st.Status = "verifying"
+					st.Message = "等待 Swarm 工作节点新版本 Agent 上线校验..."
+				})
+			}
+
+			snap, ok := s.hub.GetSwarmMember(mKey)
+			finalVer := prevVer
+			online := false
+			if ok && snap != nil {
+				online = snap.Online
+				if snap.AgentVersion != "" {
+					finalVer = snap.AgentVersion
+				}
+			}
+			if online && !isAgentVersionOutdated(finalVer, targetVersion) {
+				updateOne(i, func(st *AgentNodeUpdateState) {
+					st.Status = "succeeded"
+					st.ProgressPct = 100
+					st.NewVersion = finalVer
+					st.Message = fmt.Sprintf("Swarm 节点 Agent 更新成功，已上线 v%s", finalVer)
+					st.FinishedAt = time.Now().Unix()
+				})
+				return
+			}
+			updateOne(i, func(st *AgentNodeUpdateState) {
+				st.Status = "failed"
+				st.ProgressPct = 100
+				st.NewVersion = finalVer
+				st.Error = fmt.Sprintf("等待 Swarm 节点 Agent 重连超时（当前在线=%v，版本 v%s，期望 v%s）", online, finalVer, targetVersion)
+				st.Message = "等待 Swarm 节点 Agent 上线校验超时"
+				st.FinishedAt = time.Now().Unix()
+			})
 		}(idx)
 	}
 	wg.Wait()

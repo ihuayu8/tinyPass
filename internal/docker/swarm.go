@@ -539,7 +539,7 @@ func (c *Client) CreateOrUpdateSwarmService(ctx context.Context, spec SwarmDeplo
 		path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
 		if normAuth == nil {
 			// Preserve previously distributed registry credentials on worker nodes when no new auth is supplied.
-			path += "&registryAuthFrom=previous-spec"
+			path += "&registryAuthFrom=spec"
 		}
 		if err := c.doSwarmJSON(ctx, http.MethodPost, path, payload, normAuth, nil); err != nil {
 			return existing.ID, true, err
@@ -580,7 +580,7 @@ func (c *Client) ScaleSwarmServiceWithAuth(ctx context.Context, idOrName string,
 	normAuth := auth.Normalized(swarmSpecImage(existing.Spec))
 	path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
 	if normAuth == nil {
-		path += "&registryAuthFrom=previous-spec"
+		path += "&registryAuthFrom=spec"
 	}
 	return c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, normAuth, nil)
 }
@@ -610,7 +610,7 @@ func (c *Client) ForceRestartSwarmServiceWithAuth(ctx context.Context, idOrName 
 	normAuth := auth.Normalized(swarmSpecImage(existing.Spec))
 	path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
 	if normAuth == nil {
-		path += "&registryAuthFrom=previous-spec"
+		path += "&registryAuthFrom=spec"
 	}
 	return c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, normAuth, nil)
 }

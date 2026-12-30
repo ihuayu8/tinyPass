@@ -299,6 +299,15 @@ func (a *agentConn) send(ctx context.Context, env Envelope) error {
 	}
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Cancelling an in-flight WebSocket write closes the shared Agent connection.
+	// Finish this frame even if the user has already switched tasks or tabs.
+	switch env.Type {
+	case MsgFollowLogs, MsgStopLogs, MsgFetchLogs, MsgListTasks:
+		ctx = context.WithoutCancel(ctx)
+	}
 	wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return a.conn.Write(wCtx, websocket.MessageText, raw)

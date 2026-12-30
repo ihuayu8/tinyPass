@@ -178,13 +178,29 @@ func TestInternalDNSAliasesForService(t *testing.T) {
 
 func TestEnsureSwarmNodeAgentService_IncludesEdgeUpstreamsEnv(t *testing.T) {
 	var createdPayload map[string]any
+	var updateQuery string
+	var storedLabels map[string]any
 	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/"+apiVersion+"/services/"+DefaultSwarmNodeAgentServiceName:
-			http.NotFound(w, r)
+			if createdPayload == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ID":      "svc-agent-edge",
+				"Version": map[string]any{"Index": 129},
+				"Spec":    map[string]any{"Labels": storedLabels},
+			})
 		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/services/create":
 			_ = json.NewDecoder(r.Body).Decode(&createdPayload)
+			storedLabels, _ = createdPayload["Labels"].(map[string]any)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ID": "svc-agent-edge"})
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/services/svc-agent-edge/update":
+			updateQuery = r.URL.RawQuery
+			_ = json.NewDecoder(r.Body).Decode(&createdPayload)
+			storedLabels, _ = createdPayload["Labels"].(map[string]any)
+			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
 		}
@@ -215,5 +231,44 @@ func TestEnsureSwarmNodeAgentService_IncludesEdgeUpstreamsEnv(t *testing.T) {
 	}
 	if !strings.Contains(joined, "TINYPASS_HTTP_ADDR=:80") || !strings.Contains(joined, "TINYPASS_HTTPS_ADDR=:443") {
 		t.Fatalf("expected HTTP/HTTPS listen ports in agent env, got:\n%s", joined)
+	}
+
+	// Updating an existing freshly-created service must use registryAuthFrom=spec (never previous-spec)
+	// and roll out automatically when TargetVersion changes (incrementing ForceUpdate).
+	changed, err = c.EnsureSwarmNodeAgentService(context.Background(), SwarmNodeAgentSpec{
+		Image:         "huayu8/tinypass:latest",
+		TargetVersion: "0.5.1",
+		ServerURL:     "https://panel.example.com",
+		Token:         "tok",
+		ClusterNodeID: "cluster-1",
+		EdgeUpstreams: []string{"172.31.10.5", "3.106.114.51"},
+		EdgeHTTPPort:  80,
+		EdgeHTTPSPort: 443,
+	})
+	if err != nil || !changed {
+		t.Fatalf("EnsureSwarmNodeAgentService version update failed: changed=%v err=%v", changed, err)
+	}
+	if !strings.Contains(updateQuery, "registryAuthFrom=spec") || strings.Contains(updateQuery, "previous-spec") {
+		t.Fatalf("expected registryAuthFrom=spec on service update, got query=%q", updateQuery)
+	}
+	updatedTT := createdPayload["TaskTemplate"].(map[string]any)
+	if f, _ := updatedTT["ForceUpdate"].(float64); f < 1 {
+		t.Fatalf("expected ForceUpdate incremented on rollout, got %v", updatedTT["ForceUpdate"])
+	}
+
+	// Same TargetVersion with ForceUpdate=true must still trigger a rolling update.
+	changed, err = c.EnsureSwarmNodeAgentService(context.Background(), SwarmNodeAgentSpec{
+		Image:         "huayu8/tinypass:latest",
+		TargetVersion: "0.5.1",
+		ForceUpdate:   true,
+		ServerURL:     "https://panel.example.com",
+		Token:         "tok",
+		ClusterNodeID: "cluster-1",
+		EdgeUpstreams: []string{"172.31.10.5", "3.106.114.51"},
+		EdgeHTTPPort:  80,
+		EdgeHTTPSPort: 443,
+	})
+	if err != nil || !changed {
+		t.Fatalf("expected ForceUpdate=true to trigger rollout, changed=%v err=%v", changed, err)
 	}
 }

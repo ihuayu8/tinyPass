@@ -105,11 +105,16 @@ func (c *Client) streamDockerLogs(ctx context.Context, resource, id string, tail
 func readDockerLogs(r io.Reader, emit func(LogEntry)) error {
 	const maxLength = 1 << 20
 	br := bufio.NewReaderSize(r, 32*1024)
-	prefix, err := br.Peek(4)
+	// A raw TTY may pause after just one or two bytes and a newline. Only
+	// wait for the full header when the first byte could be a stream ID.
+	prefix, err := br.Peek(1)
+	if err == nil && prefix[0] >= 1 && prefix[0] <= 3 {
+		prefix, err = br.Peek(4)
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
-	if len(prefix) < 4 || prefix[0] < 1 || prefix[0] > 3 || prefix[1] != 0 || prefix[2] != 0 || prefix[3] != 0 {
+	if len(prefix) < 4 || prefix[1] != 0 || prefix[2] != 0 || prefix[3] != 0 {
 		sc := bufio.NewScanner(br)
 		sc.Buffer(make([]byte, 64*1024), maxLength)
 		for sc.Scan() {

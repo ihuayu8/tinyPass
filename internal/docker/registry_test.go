@@ -185,20 +185,20 @@ func TestSwarmServiceAuthPreservationAndNormalization(t *testing.T) {
 		t.Fatalf("unexpected normalized auth header: %+v", auth0)
 	}
 
-	// 2. Scale without explicit auth must preserve previous Swarm registry credentials via registryAuthFrom=previous-spec.
+	// 2. Scale without explicit auth must preserve current Swarm service registry credentials via registryAuthFrom=spec.
 	if err := c.ScaleSwarmService(context.Background(), "tp-cnb-app-12345678", 2); err != nil {
 		t.Fatalf("ScaleSwarmService failed: %v", err)
 	}
-	if !strings.Contains(captured[1].rawQuery, "registryAuthFrom=previous-spec") || captured[1].authHeader != "" {
-		t.Fatalf("expected registryAuthFrom=previous-spec on scale without auth, got query=%q header=%q", captured[1].rawQuery, captured[1].authHeader)
+	if !strings.Contains(captured[1].rawQuery, "registryAuthFrom=spec") || captured[1].authHeader != "" {
+		t.Fatalf("expected registryAuthFrom=spec on scale without auth, got query=%q header=%q", captured[1].rawQuery, captured[1].authHeader)
 	}
 
-	// 3. ForceRestart without explicit auth must also preserve previous Swarm registry credentials.
+	// 3. ForceRestart without explicit auth must also preserve current Swarm service registry credentials.
 	if err := c.ForceRestartSwarmService(context.Background(), "tp-cnb-app-12345678"); err != nil {
 		t.Fatalf("ForceRestartSwarmService failed: %v", err)
 	}
-	if !strings.Contains(captured[2].rawQuery, "registryAuthFrom=previous-spec") {
-		t.Fatalf("expected registryAuthFrom=previous-spec on restart without auth, got query=%q", captured[2].rawQuery)
+	if !strings.Contains(captured[2].rawQuery, "registryAuthFrom=spec") {
+		t.Fatalf("expected registryAuthFrom=spec on restart without auth, got query=%q", captured[2].rawQuery)
 	}
 
 	// 4. ScaleWithAuth refreshes X-Registry-Auth on Swarm Manager & workers.

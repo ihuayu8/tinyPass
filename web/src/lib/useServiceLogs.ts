@@ -41,6 +41,19 @@ export function parseLogRow(id: number, data: { line: string; stream?: string })
   return { id, raw, text, time, stream, level: logLevel(text) }
 }
 
+function eventData(event: Event): { line?: string; stream?: string; streaming?: boolean; error?: string } | undefined {
+  if (!(event instanceof MessageEvent)) return
+  try {
+    return JSON.parse(event.data)
+  } catch {
+    return
+  }
+}
+
+function newBuffer() {
+  return { rows: [] as LogRow[], hidden: 0, chars: 0, pending: 0, seq: 0 }
+}
+
 export function useServiceLogs(serviceID: string, taskID: string, tail: number) {
   const [rows, setRows] = useState<LogRow[]>([])
   const [status, setStatus] = useState<LogStatus>('connecting')
@@ -48,12 +61,14 @@ export function useServiceLogs(serviceID: string, taskID: string, tail: number) 
   const [paused, setPaused] = useState(false)
   const [unseen, setUnseen] = useState(0)
   const [reload, setReload] = useState(0)
-  const buffer = useRef<LogRow[]>([])
+  const buffer = useRef(newBuffer())
   const pausedRef = useRef(false)
-  const seq = useRef(0)
 
   function clear() {
-    buffer.current = []
+    // Retain the bounded history for deduplication if the stream reconnects.
+    const buf = buffer.current
+    buf.hidden = buf.rows.length
+    buf.seq = buf.pending = 0
     setRows([])
     setUnseen(0)
   }
@@ -62,12 +77,16 @@ export function useServiceLogs(serviceID: string, taskID: string, tail: number) 
     pausedRef.current = !pausedRef.current
     setPaused(pausedRef.current)
     if (!pausedRef.current) {
-      setRows(buffer.current.slice())
+      const buf = buffer.current
+      setRows(buf.rows.slice(buf.hidden))
+      buf.pending = 0
       setUnseen(0)
     }
   }
 
   useEffect(() => {
+    const buf = newBuffer()
+    buffer.current = buf
     clear()
     pausedRef.current = false
     setPaused(false)
@@ -77,18 +96,17 @@ export function useServiceLogs(serviceID: string, taskID: string, tail: number) 
     let retryTimer: number | undefined
     let flushTimer: number | undefined
     let retries = 0
-    let pending = 0
     let disposed = false
     const params = new URLSearchParams({ tail: String(tail) })
     if (taskID) params.set('task_id', taskID)
 
     function flush() {
       flushTimer = undefined
-      if (disposed) return
-      const added = pending
+      if (disposed || !buf.pending) return
+      const added = buf.pending
       if (pausedRef.current) setUnseen((n) => n + added)
-      else setRows(buffer.current.slice())
-      pending = 0
+      else setRows(buf.rows.slice(buf.hidden))
+      buf.pending = 0
     }
 
     function connect() {
@@ -97,14 +115,13 @@ export function useServiceLogs(serviceID: string, taskID: string, tail: number) 
       // their multiplicity, never just the message text of consecutive lines.
       const replay = new Map<string, number>()
       if (retries) {
-        for (const row of buffer.current) {
+        for (const row of buf.rows) {
           if (!row.time) continue
           const key = row.stream + row.raw
           replay.set(key, (replay.get(key) ?? 0) + 1)
         }
       }
-      let replayLeft = tail
-      let chars = buffer.current.reduce((sum, row) => sum + row.raw.length, 0)
+      let replayLeft = Math.max(tail, buf.rows.length)
       const es = new EventSource('/api/v1/services/' + encodeURIComponent(serviceID) + '/logs/stream?' + params)
       source = es
 
@@ -121,40 +138,46 @@ export function useServiceLogs(serviceID: string, taskID: string, tail: number) 
         retryTimer = window.setTimeout(connect, Math.min(15000, 1000 * 2 ** retries++))
       }
       es.onopen = () => {
+        if (disposed || source !== es) return
         setStatus('live')
         setError('')
       }
       es.addEventListener('ready', (event) => {
-        const data = JSON.parse((event as MessageEvent).data)
-        if (data.streaming === false) setStatus('polling')
+        if (!disposed && source === es && eventData(event)?.streaming === false) setStatus('polling')
       })
       es.addEventListener('log', (event) => {
         if (disposed || source !== es) return
-        const data = JSON.parse((event as MessageEvent).data)
-        if (typeof data.line !== 'string') return
-        if (!buffer.current.length) chars = 0
-        const row = parseLogRow(++seq.current, data)
-        if (replayLeft-- > 0 && row.time && replay.size) {
+        const data = eventData(event)
+        if (typeof data?.line !== 'string') return
+        const row = parseLogRow(buf.seq + 1, { line: data.line, stream: data.stream })
+        if (replayLeft-- === 0) replay.clear()
+        if (row.time && replay.size) {
           const key = row.stream + row.raw
           const seen = replay.get(key) ?? 0
           if (seen > 0) {
-            replay.set(key, seen - 1)
+            if (seen === 1) replay.delete(key)
+            else replay.set(key, seen - 1)
             return
           }
         }
         retries = 0
-        buffer.current.push(row)
-        chars += row.raw.length
-        while (buffer.current.length > maxRows || (chars > maxChars && buffer.current.length > 1)) {
-          chars -= buffer.current.shift()!.raw.length
+        buf.seq++
+        buf.rows.push(row)
+        buf.chars += row.raw.length
+        while (buf.rows.length > maxRows || (buf.chars > maxChars && buf.rows.length > 1)) {
+          buf.chars -= buf.rows.shift()!.raw.length
+          if (buf.hidden) buf.hidden--
         }
-        pending++
+        buf.pending++
         if (flushTimer === undefined) flushTimer = window.setTimeout(flush, 80)
       })
-      es.addEventListener('stream_error', (event) => fail(JSON.parse((event as MessageEvent).data).error))
-      es.onerror = (event) => fail(event instanceof MessageEvent && event.data ? JSON.parse(event.data).error : '')
+      const onError = (event: Event) => fail(eventData(event)?.error ?? '')
+      es.addEventListener('stream_error', onError)
+      es.onerror = onError
       es.addEventListener('end', () => {
+        if (disposed || source !== es) return
         es.close()
+        source = undefined
         setStatus('ended')
       })
     }

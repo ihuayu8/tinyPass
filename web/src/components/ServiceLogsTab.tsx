@@ -1,10 +1,10 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowDownToLine, Check, Clock3, Copy, Download, Maximize2, Minimize2, Pause, Play, RefreshCw, Search, Terminal, Trash2, WrapText, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, type Service, type SwarmTask } from '@/lib/api'
+import { api, type NodeItem, type Service, type SwarmTask } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { type LogRow, useServiceLogs } from '@/lib/useServiceLogs'
-import { cn } from '@/lib/utils'
+import { cn, taskNodeInfo } from '@/lib/utils'
 import { Button, Card, CardTitle, Input, StatusDot } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/overlays'
 
@@ -53,7 +53,7 @@ function Tool({ title, active, disabled, onClick, children }: {
   )
 }
 
-export function ServiceLogsTab({ svc, initialTask }: { svc: Service; initialTask?: SwarmTask }) {
+export function ServiceLogsTab({ svc, node, initialTask }: { svc: Service; node?: NodeItem; initialTask?: SwarmTask }) {
   const { lang, t } = useI18n()
   const zh = lang === 'zh'
   const [task, setTask] = useState(initialTask)
@@ -118,9 +118,12 @@ export function ServiceLogsTab({ svc, initialTask }: { svc: Service; initialTask
   }
   const stateColor = status === 'live' || status === 'polling' ? 'online' : status === 'ended' ? 'stopped' : status === 'error' ? 'error' : 'warning'
   const taskOptions = task && !tasks.some((item) => item.id === task.id) ? [task, ...tasks] : tasks
+  const hasStreams = rows.some((row) => row.stream)
+  const streamFilter = filter === 'stdout' || filter === 'stderr'
   const filters = [
     ['all', zh ? '全部日志' : 'All logs'], ['error', zh ? '错误' : 'Error'], ['warn', zh ? '警告' : 'Warning'],
-    ['info', zh ? '信息' : 'Info'], ['debug', zh ? '调试' : 'Debug'], ['stderr', 'stderr'], ['stdout', 'stdout'],
+    ['info', zh ? '信息' : 'Info'], ['debug', zh ? '调试' : 'Debug'],
+    ...(hasStreams || streamFilter ? [['stderr', 'stderr'], ['stdout', 'stdout']] : []),
   ]
   const exportText = () => visible.map((row) => timestamps ? row.raw : row.text).join('\n')
   const copy = async () => {
@@ -168,15 +171,24 @@ export function ServiceLogsTab({ svc, initialTask }: { svc: Service; initialTask
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {taskOptions.length > 0 && (
-            <Select value={task?.id ?? 'all'} onValueChange={(id) => { setTask(taskOptions.find((item) => item.id === id)); setFollow(true) }}>
+            <Select value={task?.id ?? 'all'} onValueChange={(id) => {
+              setTask(taskOptions.find((item) => item.id === id))
+              if (streamFilter) setFilter('all')
+              setFollow(true)
+            }}>
               <SelectTrigger aria-label={zh ? '选择任务' : 'Select task'} className="h-8 w-full max-w-full gap-2 text-xs sm:w-auto sm:max-w-60 [&>span]:truncate">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="max-h-72 overflow-y-auto">
                 <SelectItem value="all">{zh ? '全部副本' : 'All replicas'}</SelectItem>
-                {taskOptions.map((item) => (
-                  <SelectItem key={item.id} value={item.id}>#{item.slot || 1} · {item.node_name || item.node_id?.slice(0, 12) || svc.node_name} · {item.id.slice(0, 8)}</SelectItem>
-                ))}
+                {taskOptions.map((item) => {
+                  const { name } = taskNodeInfo(item, node, svc.type === 'compose')
+                  return (
+                    <SelectItem key={item.id} value={item.id}>
+                      #{item.slot || 1} · {name || item.node_id?.slice(0, 12) || (zh ? '未分配' : 'Unassigned')} · {item.id.slice(0, 8)}
+                    </SelectItem>
+                  )
+                })}
               </SelectContent>
             </Select>
           )}
@@ -235,8 +247,10 @@ export function ServiceLogsTab({ svc, initialTask }: { svc: Service; initialTask
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-[11px] text-muted-foreground">
         <span className="font-mono tabular-nums">{visible.length} / {rows.length} {zh ? '行' : 'lines'}</span>
-        <span className="inline-flex items-center gap-1"><i className="h-2 w-1 rounded-sm bg-sky-400/70" />stdout</span>
-        <span className="inline-flex items-center gap-1"><i className="h-2 w-1 rounded-sm bg-rose-400/80" />stderr</span>
+        {hasStreams && <>
+          <span className="inline-flex items-center gap-1"><i className="h-2 w-1 rounded-sm bg-sky-400/70" />stdout</span>
+          <span className="inline-flex items-center gap-1"><i className="h-2 w-1 rounded-sm bg-rose-400/80" />stderr</span>
+        </>}
         <span className="ml-auto">{paused ? (zh ? '已暂停显示，后台继续接收' : 'Display paused, still receiving') : (zh ? '最多保留最近 3000 行' : 'Up to 3,000 recent lines')}</span>
       </div>
     </Card>

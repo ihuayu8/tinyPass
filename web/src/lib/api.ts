@@ -289,6 +289,7 @@ export interface ServerMonitorItem {
   agent_status: 'online' | 'deploying' | 'offline' | string
   agent_error?: string
   agent_version?: string
+  needs_update?: boolean
   host_ip?: string
   public_ip?: string
   private_ip?: string

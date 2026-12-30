@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/tinypass/tinypass/internal/crypto"
+	"github.com/tinypass/tinypass/internal/docker"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -258,5 +259,67 @@ func TestResolveReachableSwarmAddr(t *testing.T) {
 	n2 := &store.Node{HostIP: "192.168.1.9"}
 	if got := resolveReachableSwarmAddr("", n2); got != "192.168.1.9:2377" {
 		t.Fatalf("expected fallback to host IP, got %q", got)
+	}
+}
+
+func TestBatchAgentUpdate_IncludesSwarmMemberAgents(t *testing.T) {
+	srv, _, _, localID, token := setupNodeVisibilityServer(t, true)
+	srv.cfg.AgentImage = "huayu8/tinypass:latest"
+	router := srv.Router()
+
+	// Seed cached multi-node Swarm topology on the local manager with one worker member.
+	srv.cacheSwarmClusterInfo(localID, &docker.SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "sw-mgr-1",
+		ClusterID:        "sw-cluster-1",
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "sw-mgr-1", Hostname: "mgr-1", Role: "manager", State: "ready", IsSelf: true},
+			{ID: "sw-wrk-1", Hostname: "wrk-1", Role: "worker", State: "ready"},
+		},
+	})
+
+	// Check GET /api/v1/nodes marks the uncovered Swarm member as needs_update=true.
+	nodesReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+	nodesReq.Header.Set("Authorization", "Bearer "+token)
+	nodesRec := httptest.NewRecorder()
+	router.ServeHTTP(nodesRec, nodesReq)
+	if nodesRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/nodes status=%d body=%s", nodesRec.Code, nodesRec.Body.String())
+	}
+	var nodeList []nodeWithMetrics
+	if err := json.Unmarshal(nodesRec.Body.Bytes(), &nodeList); err != nil {
+		t.Fatal(err)
+	}
+	foundWorker := false
+	for _, n := range nodeList {
+		for _, m := range n.ClusterMembers {
+			if m.Mode == "swarm_member" && m.SwarmNodeID == "sw-wrk-1" {
+				foundWorker = true
+				if !m.NeedsUpdate {
+					t.Fatalf("expected outdated swarm member to have needs_update=true, got %+v", m)
+				}
+			}
+		}
+	}
+	if !foundWorker {
+		t.Fatalf("expected swarm member sw-wrk-1 in cluster_members")
+	}
+
+	// Trigger POST /api/v1/nodes/update-agents and verify the Swarm worker member is included in the job!
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/update-agents", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/nodes/update-agents status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var job AgentUpdateJob
+	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Total != 1 || len(job.Nodes) != 1 || !strings.HasPrefix(job.Nodes[0].NodeID, "swarm__") {
+		t.Fatalf("expected swarm member included in batch update job, got %+v", job)
 	}
 }
