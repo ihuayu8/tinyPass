@@ -260,9 +260,40 @@ func probeDomainTLS(host string) (string, int64, bool) {
 	return "active", exp, true
 }
 
+func (s *Service) evictNodeTelemetry(nodeID string) {
+	s.mu.Lock()
+	_, hadHost := s.latestHost[nodeID]
+	_, hadRing := s.hostRing[nodeID]
+	_, hadCont := s.latestCont[nodeID]
+	if hadHost {
+		delete(s.latestHost, nodeID)
+	}
+	if hadRing {
+		delete(s.hostRing, nodeID)
+	}
+	if hadCont {
+		delete(s.latestCont, nodeID)
+	}
+	s.mu.Unlock()
+	if hadHost || hadRing || hadCont {
+		s.broadcast(s.Snapshot())
+	}
+}
+
 func (s *Service) collectLocal(ctx context.Context) {
 	cCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
+
+	// Keep local node metadata fresh
+	info, ip, dockerAvail := s.collector.CollectSystemInfo(cCtx)
+	_ = s.store.UpdateNodeHeartbeat(cCtx, s.localNodeID, "online", ip, s.version, info, dockerAvail)
+
+	// When running in control-plane-only mode (no usable local Docker engine),
+	// hide local host metrics from cluster snapshots so overview/monitoring focus on worker nodes.
+	if !dockerAvail {
+		s.evictNodeTelemetry(s.localNodeID)
+		return
+	}
 
 	hostMetric := s.collector.CollectHost(cCtx, s.localNodeID)
 	containers := s.collector.CollectContainers(cCtx, s.localNodeID)
@@ -272,10 +303,6 @@ func (s *Service) collectLocal(ctx context.Context) {
 	if s.proxySrc != nil {
 		apps, samples = s.proxySrc.DrainMetrics(s.localNodeID)
 	}
-
-	// Keep local node metadata fresh
-	info, ip, dockerAvail := s.collector.CollectSystemInfo(cCtx)
-	_ = s.store.UpdateNodeHeartbeat(cCtx, s.localNodeID, "online", ip, s.version, info, dockerAvail)
 
 	s.IngestNodeBatch(s.localNodeID, hub.MetricsBatchPayload{
 		Host:       &hostMetric,
@@ -549,6 +576,7 @@ func (s *Service) evaluateAlerts(ctx context.Context) {
 	now := time.Now().Unix()
 	snap := s.Snapshot()
 	nodes, _ := s.store.ListNodes(ctx)
+	nodes = store.FilterVisibleNodes(nodes)
 
 	for _, rule := range rules {
 		if !rule.Enabled {

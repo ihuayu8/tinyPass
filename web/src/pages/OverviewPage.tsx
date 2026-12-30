@@ -33,6 +33,9 @@ export function OverviewPage() {
         setPrimaryNodeId(firstNode)
         const hm = await api.hostMetrics(firstNode, '1h')
         setHostSeries(hm.points)
+      } else {
+        setPrimaryNodeId('')
+        setHostSeries([])
       }
     } catch {
       // ignore

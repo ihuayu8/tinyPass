@@ -23,6 +23,7 @@ import { TelemetryAreaChart } from '@/components/Charts'
 export function NodesPage() {
   const { lang, t, statusLabel } = useI18n()
   const [nodes, setNodes] = useState<NodeItem[]>([])
+  const [loaded, setLoaded] = useState(false)
   const [selectedId, setSelectedId] = useState<string>('')
   const [hostSeries, setHostSeries] = useState<HostMetric[]>([])
   const [createOpen, setCreateOpen] = useState(false)
@@ -50,9 +51,11 @@ export function NodesPage() {
     try {
       const list = await api.listNodes()
       setNodes(list)
-      if (!selectedId && list.length > 0) setSelectedId(list[0].id)
+      setSelectedId((prev) => (prev && list.some((n) => n.id === prev) ? prev : list[0]?.id ?? ''))
     } catch (err: any) {
       toast.error(err?.message || 'Failed to load servers')
+    } finally {
+      setLoaded(true)
     }
   }
 
@@ -293,8 +296,24 @@ export function NodesPage() {
         </Dialog>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {nodes.map((node) => {
+      {loaded && nodes.length === 0 ? (
+        <Card className="border-dashed">
+          <CardContent className="flex flex-col items-center justify-center py-14 text-center sm:py-16">
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-secondary">
+              <Server className="h-5 w-5 text-muted-foreground" />
+            </div>
+            <h3 className="text-sm font-semibold">{t('nodes.emptyControlPlaneTitle')}</h3>
+            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-muted-foreground">
+              {t('nodes.emptyControlPlaneDesc')}
+            </p>
+            <Button className="mt-5" size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="h-3.5 w-3.5" /> {t('nodes.addRemote')}
+            </Button>
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {nodes.map((node) => {
           const m = node.live_metrics
           const isSelected = selectedNode?.id === node.id
           return (
@@ -400,7 +419,8 @@ export function NodesPage() {
             </Card>
           )
         })}
-      </div>
+        </div>
+      )}
 
       {selectedNode && (
         <Card>

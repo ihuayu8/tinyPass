@@ -5,6 +5,7 @@ import { Globe, Layers, Rocket, Search, Sparkles } from 'lucide-react'
 import { api, type AppTemplate, type NodeItem, type Project } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
+import { NodeSelect, pickLowestLoadNode } from '@/components/NodeSelect'
 import {
   Dialog,
   DialogContent,
@@ -57,7 +58,8 @@ export function TemplatesPage() {
         setProjects(p)
         setNodes(n)
         if (p.length > 0) setProjectId(p[0].id)
-        if (n.length > 0) setNodeId(n[0].id)
+        const preferredNode = pickLowestLoadNode(n)
+        if (preferredNode) setNodeId(preferredNode.id)
       })
       .catch(() => {})
   }, [])
@@ -71,6 +73,10 @@ export function TemplatesPage() {
       defaults[f.key] = f.default || ''
     }
     setEnvValues(defaults)
+    api.listNodes().then((list) => {
+      setNodes(list)
+      setNodeId((prev) => (prev && list.some((n) => n.id === prev) ? prev : pickLowestLoadNode(list)?.id ?? ''))
+    }).catch(() => {})
   }
 
   const handleLoadRemoteFeed = async (e: React.FormEvent) => {
@@ -259,14 +265,12 @@ export function TemplatesPage() {
                   </div>
                   <div className="space-y-1.5">
                     <Label>{lang === 'zh' ? '部署服务器' : 'Target Node'}</Label>
-                    <Select value={nodeId} onValueChange={setNodeId}>
-                      <SelectTrigger><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {nodes.map((n) => (
-                          <SelectItem key={n.id} value={n.id}>{n.name}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <NodeSelect
+                      nodes={nodes}
+                      value={nodeId}
+                      onValueChange={setNodeId}
+                      placeholder={lang === 'zh' ? '选择部署节点' : 'Select server'}
+                    />
                   </div>
                 </div>
 

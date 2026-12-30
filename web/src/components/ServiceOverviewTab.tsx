@@ -19,11 +19,13 @@ import {
 import { api, type ContainerMetric, type Deployment, type Service, type SwarmTask } from '@/lib/api'
 import { formatBytes, formatRate, formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, MetricBar, StatusDot } from '@/components/ui/primitives'
+import { domainAddress, DomainLink, PublishedPortLink } from '@/components/ServiceLinks'
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, MetricBar, StatusDot, Switch } from '@/components/ui/primitives'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/overlays'
 
 interface ServiceOverviewTabProps {
   svc: Service
+  portHost: string
   deployments: Deployment[]
   latestContainer?: ContainerMetric
   onRefresh: () => void
@@ -33,6 +35,7 @@ interface ServiceOverviewTabProps {
 
 export function ServiceOverviewTab({
   svc,
+  portHost,
   deployments,
   latestContainer,
   onRefresh,
@@ -42,6 +45,7 @@ export function ServiceOverviewTab({
   const { lang, statusLabel } = useI18n()
   const [swarmName, setSwarmName] = useState('')
   const [tasks, setTasks] = useState<SwarmTask[]>([])
+  const [showShutdown, setShowShutdown] = useState(false)
   const [replicas, setReplicas] = useState(svc.replicas || 1)
   const [scaling, setScaling] = useState(false)
   const [loadingTasks, setLoadingTasks] = useState(false)
@@ -83,6 +87,9 @@ export function ServiceOverviewTab({
   }
 
   const runningTasks = tasks.filter((t) => t.state === 'running').length
+  const nonShutdownTasks = tasks.filter((t) => t.state !== 'shutdown')
+  const hasShutdownTasks = tasks.length > nonShutdownTasks.length
+  const visibleTasks = showShutdown && hasShutdownTasks ? tasks : nonShutdownTasks.slice(0, 12)
   const latestDep = deployments[0]
   const totalMounts = (svc.volumes?.length ?? 0) + (svc.file_mounts?.length ?? 0)
 
@@ -239,15 +246,29 @@ export function ServiceOverviewTab({
               <span>{lang === 'zh' ? '内网 DNS 别名：' : 'Internal DNS: '}{svc.name.toLowerCase()}</span>
             </CardDescription>
           </div>
-          <Button size="sm" variant="outline" onClick={loadTasks} disabled={loadingTasks}>
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingTasks ? 'animate-spin' : ''}`} />
-            {lang === 'zh' ? '刷新状态' : 'Refresh'}
-          </Button>
+          <div className="flex flex-wrap items-center gap-3">
+            {hasShutdownTasks && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <Switch checked={showShutdown} onCheckedChange={setShowShutdown} />
+                {lang === 'zh' ? '显示已关闭任务' : 'Show shutdown tasks'}
+              </label>
+            )}
+            <Button size="sm" variant="outline" onClick={loadTasks} disabled={loadingTasks}>
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingTasks ? 'animate-spin' : ''}`} />
+              {lang === 'zh' ? '刷新状态' : 'Refresh'}
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
-          {tasks.length === 0 ? (
+          {visibleTasks.length === 0 ? (
             <div className="py-10 text-center text-xs font-mono text-muted-foreground">
-              {lang === 'zh' ? '暂无 Swarm 任务实例，点击右上角「部署」创建 Docker Swarm 服务。' : 'No Swarm tasks scheduled yet. Click Deploy to start.'}
+              {hasShutdownTasks
+                ? lang === 'zh'
+                  ? '所有任务均已关闭，开启「显示已关闭任务」可查看。'
+                  : 'All tasks are shut down. Enable “Show shutdown tasks” to view them.'
+                : lang === 'zh'
+                  ? '暂无 Swarm 任务实例，点击右上角「部署」创建 Docker Swarm 服务。'
+                  : 'No Swarm tasks scheduled yet. Click Deploy to start.'}
             </div>
           ) : (
             <Table>
@@ -262,7 +283,7 @@ export function ServiceOverviewTab({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {tasks.slice(0, 12).map((t) => (
+                {visibleTasks.map((t) => (
                   <TableRow key={t.id} className="font-mono">
                     <TableCell>#{t.slot || 1}</TableCell>
                     <TableCell>
@@ -316,21 +337,19 @@ export function ServiceOverviewTab({
             {svc.domains && svc.domains.length > 0 ? (
               <div className="space-y-1.5">
                 {svc.domains.map((d) => (
-                  <a
+                  <DomainLink
                     key={d.id}
-                    href={`${d.https_enabled ? 'https' : 'http'}://${d.host}${d.path_prefix}`}
-                    target="_blank"
-                    rel="noreferrer"
+                    domain={d}
                     className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-secondary/40 px-3 py-2 transition-colors hover:border-sky-400/50"
                   >
                     <span className="flex min-w-0 items-center gap-2 text-sky-400">
                       {d.https_enabled ? <Lock className="h-3 w-3 shrink-0 text-emerald-400" /> : <Globe className="h-3 w-3 shrink-0" />}
-                      <span className="truncate" title={`${d.host}${d.path_prefix !== '/' ? d.path_prefix : ''}`}>{d.host}{d.path_prefix !== '/' ? d.path_prefix : ''}</span>
+                      <span className="truncate">{domainAddress(d)}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
                       :{d.target_port} <ExternalLink className="h-3 w-3" />
                     </span>
-                  </a>
+                  </DomainLink>
                 ))}
               </div>
             ) : (
@@ -341,7 +360,9 @@ export function ServiceOverviewTab({
               <div className="flex flex-wrap gap-1.5 pt-2 border-t border-border/60">
                 {svc.ports.map((p, i) => (
                   <Badge key={i} variant="secondary" className="font-mono text-[11px]">
-                    {p.host_port || 'auto'} → {p.container_port}/{p.protocol || 'tcp'} ({p.publish_mode || 'ingress'})
+                    <PublishedPortLink host={portHost} port={p}>
+                      {p.host_port || 'auto'} → {p.container_port}/{p.protocol || 'tcp'} ({p.publish_mode || 'ingress'})
+                    </PublishedPortLink>
                   </Badge>
                 ))}
               </div>

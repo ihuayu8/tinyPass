@@ -15,10 +15,16 @@ type Envelope struct {
 }
 
 const (
+	HeaderAgentVersion      = "X-Tinypass-Agent-Version"
+	HeaderAgentCapabilities = "X-Tinypass-Capabilities"
+)
+
+const (
 	MsgHeartbeat       = "heartbeat"
 	MsgMetricsBatch    = "metrics_batch"
 	MsgContainerEvent  = "container_event"
 	MsgSyncRoutes      = "sync_routes"
+	MsgPing            = "ping"
 	MsgDeployService   = "deploy_service"
 	MsgDeployLog       = "deploy_log"
 	MsgServiceAction   = "service_action"
@@ -27,6 +33,7 @@ const (
 	MsgFetchLogs       = "fetch_logs"
 	MsgUpdateAgent     = "update_agent"
 	MsgDiscoverApps    = "discover_apps"
+	MsgStopAppSource   = "stop_app_source"
 	MsgRemoveAppSource = "remove_app_source"
 	MsgCommandResult   = "command_result"
 
@@ -37,11 +44,29 @@ const (
 	MsgTerminalClose  = "term_close"
 )
 
+// AgentCapabilities returns the RPC command types supported by this Agent build.
+func AgentCapabilities() []string {
+	return []string{
+		MsgPing,
+		MsgDeployService,
+		MsgServiceAction,
+		MsgListTasks,
+		MsgFetchLogs,
+		MsgUpdateAgent,
+		MsgDiscoverApps,
+		MsgStopAppSource,
+		MsgRemoveAppSource,
+		MsgPruneNode,
+		MsgTerminalOpen,
+	}
+}
+
 type HeartbeatPayload struct {
 	AgentVersion    string               `json:"agent_version"`
 	HostIP          string               `json:"host_ip"`
 	DockerAvailable bool                 `json:"docker_available"`
 	SystemInfo      store.NodeSystemInfo `json:"system_info"`
+	Capabilities    []string             `json:"capabilities,omitempty"`
 }
 
 type MetricsBatchPayload struct {
@@ -118,7 +143,7 @@ type UpdateAgentPayload struct {
 	Image string `json:"image"`
 }
 
-type RemoveAppSourcePayload struct {
+type AppSourcePayload struct {
 	Kind           string   `json:"kind"`
 	ContainerIDs   []string `json:"container_ids,omitempty"`
 	SwarmServiceID string   `json:"swarm_service_id,omitempty"`

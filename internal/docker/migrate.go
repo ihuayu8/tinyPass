@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -20,11 +22,12 @@ import (
 
 // DiscoveredContainer is one container belonging to a discovered host application.
 type DiscoveredContainer struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Image   string `json:"image"`
-	State   string `json:"state"`
-	Service string `json:"service,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Image      string `json:"image"`
+	State      string `json:"state"`
+	Service    string `json:"service,omitempty"`
+	AutoRemove bool   `json:"auto_remove,omitempty"`
 }
 
 // DiscoveredApp describes a workload running on a host that is not yet managed by tinyPass.
@@ -56,6 +59,45 @@ type DiscoveredApp struct {
 	SwarmServiceID string   `json:"-"`
 	SwarmName      string   `json:"-"`
 	ComposeProject string   `json:"-"`
+}
+
+// HydrateSourceMeta restores internal source and filtering identifiers from public fields
+// after JSON round-tripping across the Hub <-> Agent WebSocket boundary.
+func (a *DiscoveredApp) HydrateSourceMeta() {
+	if a == nil {
+		return
+	}
+	switch a.Kind {
+	case "compose":
+		if a.ComposeProject == "" {
+			if strings.HasPrefix(a.Key, "compose:") {
+				a.ComposeProject = strings.TrimPrefix(a.Key, "compose:")
+			} else {
+				a.ComposeProject = a.Name
+			}
+		}
+		if len(a.ContainerIDs) == 0 && len(a.Containers) > 0 {
+			a.ContainerIDs = make([]string, 0, len(a.Containers))
+			for _, c := range a.Containers {
+				a.ContainerIDs = append(a.ContainerIDs, c.ID)
+			}
+		}
+	case "container":
+		if len(a.ContainerIDs) == 0 {
+			if id, ok := strings.CutPrefix(a.Key, "container:"); ok && id != "" {
+				a.ContainerIDs = []string{id}
+			} else if len(a.Containers) > 0 && a.Containers[0].ID != "" {
+				a.ContainerIDs = []string{a.Containers[0].ID}
+			}
+		}
+	case "swarm":
+		if a.SwarmServiceID == "" && strings.HasPrefix(a.Key, "swarm:") {
+			a.SwarmServiceID = strings.TrimPrefix(a.Key, "swarm:")
+		}
+		if a.SwarmName == "" {
+			a.SwarmName = a.Name
+		}
+	}
 }
 
 // SwarmServiceSummary is a raw Swarm service entry returned by GET /services.
@@ -90,7 +132,7 @@ type ImageConfig struct {
 // InspectImage fetches the image configuration (used to resolve entrypoint defaults for Swarm services).
 func (c *Client) InspectImage(ctx context.Context, ref string) (*ImageConfig, error) {
 	var out ImageConfig
-	if err := c.doJSON(ctx, http.MethodGet, "/images/"+strings.ReplaceAll(ref, "/", "%2F")+"/json", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -134,17 +176,54 @@ func (e *Executor) DiscoverHostApps(ctx context.Context) ([]DiscoveredApp, error
 		standalone = append(standalone, c)
 	}
 
-	inspected := make(map[string]*ContainerFullInspect, len(list))
+	// Pre-inspect all candidate containers concurrently with bounded parallelism and per-call
+	// timeouts so hosts with many containers scan rapidly and a single slow inspect cannot stall all.
+	candidateIDs := make([]string, 0, len(list))
+	for _, group := range composeGroups {
+		for _, c := range group {
+			candidateIDs = append(candidateIDs, c.ID)
+		}
+	}
+	for _, c := range standalone {
+		candidateIDs = append(candidateIDs, c.ID)
+	}
+
+	inspected := make(map[string]*ContainerFullInspect, len(candidateIDs))
+	if len(candidateIDs) > 0 {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 8)
+		for _, id := range candidateIDs {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(cid string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				iCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				info, err := e.client.InspectContainerFull(iCtx, cid)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				inspected[cid] = info
+				mu.Unlock()
+			}(id)
+		}
+		wg.Wait()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	inspect := func(id string) (*ContainerFullInspect, error) {
 		if info, ok := inspected[id]; ok {
 			return info, nil
 		}
-		info, err := e.client.InspectContainerFull(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		inspected[id] = info
-		return info, nil
+		return nil, errors.New("container inspect unavailable")
 	}
 
 	apps := make([]DiscoveredApp, 0, len(composeGroups)+len(standalone)+4)
@@ -175,8 +254,14 @@ func (e *Executor) DiscoverHostApps(ctx context.Context) ([]DiscoveredApp, error
 	}
 
 	// Docker Swarm services created via docker service create / docker stack deploy.
-	if svcList, err := e.client.ListSwarmServices(ctx); err == nil {
+	swarmCtx, swarmCancel := context.WithTimeout(ctx, 10*time.Second)
+	svcList, swarmErr := e.client.ListSwarmServices(swarmCtx)
+	swarmCancel()
+	if swarmErr == nil {
 		for _, ss := range svcList {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if isManagedSwarmService(ss.Spec) {
 				continue
 			}
@@ -427,11 +512,12 @@ func buildComposeApp(
 
 		composeServices[ent.service] = svc
 		allContainers = append(allContainers, DiscoveredContainer{
-			ID:      info.ID,
-			Name:    strings.TrimPrefix(info.Name, "/"),
-			Image:   info.Config.Image,
-			State:   info.State.Status,
-			Service: ent.service,
+			ID:         info.ID,
+			Name:       strings.TrimPrefix(info.Name, "/"),
+			Image:      info.Config.Image,
+			State:      info.State.Status,
+			Service:    ent.service,
+			AutoRemove: info.HostConfig.AutoRemove,
 		})
 		statuses[strings.ToLower(info.State.Status)]++
 		if appImage == "" {
@@ -546,7 +632,7 @@ func buildContainerApp(c ContainerSummary, info *ContainerFullInspect) *Discover
 		Status:        status,
 		Image:         info.Config.Image,
 		ServiceCount:  1,
-		Containers:    []DiscoveredContainer{{ID: info.ID, Name: name, Image: info.Config.Image, State: status}},
+		Containers:    []DiscoveredContainer{{ID: info.ID, Name: name, Image: info.Config.Image, State: status, AutoRemove: info.HostConfig.AutoRemove}},
 		EnvVars:       strings.Join(info.Config.Env, "\n"),
 		Volumes:       volumes,
 		Ports:         ports,
@@ -590,7 +676,10 @@ func buildSwarmApp(ctx context.Context, c *Client, ss SwarmServiceSummary) *Disc
 		// Swarm keeps the image entrypoint when only Args are set; resolve it so the
 		// resulting tinyPass command preserves the exact effective argv.
 		entry := []string(nil)
-		if imgCfg, err := c.InspectImage(ctx, image); err == nil && imgCfg != nil {
+		imgCtx, imgCancel := context.WithTimeout(ctx, 5*time.Second)
+		imgCfg, err := c.InspectImage(imgCtx, image)
+		imgCancel()
+		if err == nil && imgCfg != nil {
 			entry = imgCfg.Config.Entrypoint
 		} else {
 			warnings = append(warnings, "无法读取镜像默认 Entrypoint，迁移后启动命令可能缺少 Entrypoint")
@@ -675,8 +764,8 @@ func buildSwarmApp(ctx context.Context, c *Client, ss SwarmServiceSummary) *Disc
 	replicas := 1
 	if mode := asMap(spec["Mode"]); mode != nil {
 		if rep := asMap(mode["Replicated"]); rep != nil {
-			if n := int(asFloat(rep["Replicas"])); n > 0 {
-				replicas = n
+			if n, ok := rep["Replicas"]; ok {
+				replicas = int(asFloat(n))
 			}
 		}
 	}
@@ -764,59 +853,129 @@ func ServiceFromDiscoveredApp(app *DiscoveredApp, projectID, environmentID, node
 	return svc
 }
 
-// ---- Removal of original workload ----
+// ---- Stop or remove original workload ----
 
-// RemoveDiscoveredApp stops and removes the original workload so tinyPass can take over.
-// Named volumes and bind mounts are deliberately preserved so no application data is lost.
-func (e *Executor) RemoveDiscoveredApp(ctx context.Context, app *DiscoveredApp) error {
-	if app == nil {
+// PrepareSource resolves the IDs from the trusted scan, including after a WebSocket
+// round trip. Validate the entire Compose group before touching its first container.
+func (a *DiscoveredApp) PrepareSource(removeOriginal bool) error {
+	if a == nil {
 		return errors.New("missing app")
 	}
-	switch app.Kind {
+	a.HydrateSourceMeta()
+	switch a.Kind {
+	case "container", "compose":
+		if len(a.ContainerIDs) == 0 {
+			return errors.New("未获取到原容器 ID，请重新扫描宿主机")
+		}
+		for _, id := range a.ContainerIDs {
+			if strings.TrimSpace(id) == "" {
+				return errors.New("原容器 ID 不完整，请重新扫描宿主机")
+			}
+		}
+		for _, c := range a.Containers {
+			if c.AutoRemove && !removeOriginal {
+				return fmt.Errorf("容器 %s 启用了 --rm，停止后 Docker 会自动移除它，无法仅停止", c.Name)
+			}
+		}
 	case "swarm":
+		if a.SwarmServiceID == "" && a.SwarmName == "" {
+			return errors.New("未获取到原 Swarm 服务 ID，请重新扫描宿主机")
+		}
+	default:
+		return fmt.Errorf("unsupported app kind %q", a.Kind)
+	}
+	return nil
+}
+
+// StopDiscoveredApp preserves the source by default. Neither mode deletes volumes.
+func (e *Executor) StopDiscoveredApp(ctx context.Context, app *DiscoveredApp, removeOriginal bool) error {
+	if err := app.PrepareSource(removeOriginal); err != nil {
+		return err
+	}
+	if app.Kind == "swarm" {
 		id := app.SwarmServiceID
 		if id == "" {
 			id = app.SwarmName
 		}
-		if id == "" {
-			return errors.New("missing swarm service id")
+		return e.stopSwarmSource(ctx, id, removeOriginal)
+	}
+
+	for _, id := range app.ContainerIDs {
+		if err := e.client.StopContainer(ctx, id, 10); err != nil && !isDockerNotFound(err) {
+			return err
 		}
+	}
+	if removeOriginal {
+		for _, id := range app.ContainerIDs {
+			if err := e.client.RemoveContainer(ctx, id, true); err != nil && !isDockerNotFound(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Executor) stopSwarmSource(ctx context.Context, id string, removeOriginal bool) error {
+	if removeOriginal {
 		if err := e.client.RemoveSwarmService(ctx, id); err != nil {
 			return err
 		}
-		// Wait for replica tasks to disappear so published ports are released before redeploy.
-		for i := 0; i < 20; i++ {
-			tasks, err := e.client.ListSwarmServiceTasks(ctx, id)
-			if err != nil || len(tasks) == 0 {
-				return nil
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-sleepCtx(ctx, 500):
-			}
+	} else {
+		svc, err := e.client.InspectSwarmService(ctx, id)
+		if err != nil {
+			return err
 		}
-		return nil
-	case "container", "compose":
-		ids := app.ContainerIDs
-		if len(ids) == 0 {
-			return errors.New("missing container ids")
+		replicated := asMap(asMap(svc.Spec["Mode"])["Replicated"])
+		if replicated == nil {
+			return errors.New("仅副本模式的 Swarm 服务支持缩容到 0，已保留原服务并取消迁移")
 		}
-		var errs []string
-		for _, id := range ids {
-			_ = e.client.StopContainer(ctx, id, 10)
-			if err := e.client.RemoveContainer(ctx, id, true); err != nil {
-				if !isDockerNotFound(err) {
-					errs = append(errs, err.Error())
+		// Swarm reserves fixed ingress ports even at zero replicas. Release them
+		// in the same update so the replacement can bind them. The imported
+		// service already has the original mappings from discovery.
+		replicated["Replicas"] = 0
+		endpoint := asMap(svc.Spec["EndpointSpec"])
+		if ports, ok := endpoint["Ports"].([]any); ok {
+			kept := ports[:0]
+			for _, raw := range ports {
+				p := asMap(raw)
+				if asString(p["PublishMode"]) == "host" || asFloat(p["PublishedPort"]) == 0 {
+					kept = append(kept, raw)
 				}
 			}
+			endpoint["Ports"] = kept
 		}
-		if len(errs) > 0 {
-			return errors.New(strings.Join(errs, "; "))
+		path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(svc.ID), svc.Version.Index)
+		if err := e.client.doSwarmJSON(ctx, http.MethodPost, path, svc.Spec, nil, nil); err != nil {
+			return err
 		}
-		return nil
-	default:
-		return fmt.Errorf("unsupported app kind %q", app.Kind)
+	}
+
+	// Swarm updates are asynchronous and terminal tasks stay in history.
+	for {
+		tasks, err := e.client.ListSwarmServiceTasks(ctx, id)
+		if err != nil {
+			if removeOriginal && isDockerNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		active := false
+		for _, task := range tasks {
+			switch task.State {
+			case "shutdown", "complete", "failed", "rejected", "remove", "orphaned":
+				continue
+			}
+			active = true
+			break
+		}
+		if !active {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 
@@ -826,20 +985,6 @@ func isDockerNotFound(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "no such container") || strings.Contains(msg, "(404)")
-}
-
-func sleepCtx(ctx context.Context, ms int) <-chan struct{} {
-	ch := make(chan struct{})
-	go func() {
-		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
-		}
-		close(ch)
-	}()
-	return ch
 }
 
 // ---- Helpers ----

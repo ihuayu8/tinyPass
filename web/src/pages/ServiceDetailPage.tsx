@@ -34,6 +34,7 @@ import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitl
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/overlays'
 import { ContainerTerminal } from '@/components/ContainerTerminal'
 import { DatabaseBackupsPanel } from '@/components/DatabaseBackupsPanel'
+import { DomainLink } from '@/components/ServiceLinks'
 import { ServiceOverviewTab } from '@/components/ServiceOverviewTab'
 import { ServiceMonitoringTab } from '@/components/ServiceMonitoringTab'
 import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
@@ -178,6 +179,8 @@ export function ServiceDetailPage() {
     return <div className="py-12 text-center text-xs font-mono text-muted-foreground">{t('common.loading')}</div>
   }
 
+  const node = nodes.find((n) => n.id === svc.node_id)
+  const portHost = node?.mode === 'remote' ? node.host_ip.trim() : window.location.hostname
   const filteredLogs = logSearch
     ? runtimeLogs.filter((l) => l.toLowerCase().includes(logSearch.toLowerCase()))
     : runtimeLogs
@@ -211,17 +214,15 @@ export function ServiceDetailPage() {
           {svc.domains && svc.domains.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
               {svc.domains.map((d) => (
-                <a
+                <DomainLink
                   key={d.id}
-                  href={`${d.https_enabled ? 'https' : 'http'}://${d.host}${d.path_prefix}`}
-                  target="_blank"
-                  rel="noreferrer"
+                  domain={d}
                   className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/60 px-2 py-0.5 text-[11px] font-mono text-sky-400 hover:border-sky-400/50 transition-colors"
                 >
                   {d.https_enabled ? <Lock className="h-3 w-3 text-emerald-400" /> : <Globe className="h-3 w-3" />}
                   {d.host}
                   <ExternalLink className="h-2.5 w-2.5 opacity-70" />
-                </a>
+                </DomainLink>
               ))}
             </div>
           )}
@@ -285,6 +286,7 @@ export function ServiceDetailPage() {
         <TabsContent value="overview">
           <ServiceOverviewTab
             svc={svc}
+            portHost={portHost}
             deployments={deployments}
             latestContainer={latestContainer}
             onRefresh={loadAll}
@@ -449,7 +451,7 @@ export function ServiceDetailPage() {
         )}
 
         <TabsContent value="network">
-          <ServiceNetworkTab svc={svc} onReload={loadAll} onDeploy={handleDeploy} />
+          <ServiceNetworkTab svc={svc} portHost={portHost} onReload={loadAll} onDeploy={handleDeploy} />
         </TabsContent>
 
         <TabsContent value="config">

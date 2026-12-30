@@ -70,6 +70,7 @@ function appStatusMeta(status: string): { variant: 'success' | 'warning' | 'seco
 export function MigratePage() {
   const { lang, t } = useI18n()
   const [nodes, setNodes] = useState<NodeItem[]>([])
+  const [nodesLoaded, setNodesLoaded] = useState(false)
   const [projects, setProjects] = useState<Project[]>([])
   const [nodeId, setNodeId] = useState('')
   const [projectId, setProjectId] = useState('')
@@ -82,9 +83,17 @@ export function MigratePage() {
   const [importing, setImporting] = useState(false)
 
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [removeOriginal, setRemoveOriginal] = useState(false)
   const [results, setResults] = useState<MigrateImportResult[] | null>(null)
   const [resultNames, setResultNames] = useState<Record<string, string>>({})
   const [resultProjectId, setResultProjectId] = useState('')
+  const [scanError, setScanError] = useState<{
+    message: string
+    code?: string
+    agentVersion?: string
+    canSelfUpdate?: boolean
+  } | null>(null)
+  const [updatingAgent, setUpdatingAgent] = useState(false)
 
   const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [newProjectName, setNewProjectName] = useState('')
@@ -95,11 +104,16 @@ export function MigratePage() {
       .then(([nodeList, projectList]) => {
         setNodes(nodeList)
         setProjects(projectList)
-        const preferred = nodeList.find((n) => n.mode === 'local') ?? nodeList[0]
+        const preferred =
+          nodeList.find((n) => n.mode === 'local' && n.docker_available) ??
+          nodeList.find((n) => n.status === 'online' && n.docker_available) ??
+          nodeList.find((n) => n.status === 'online') ??
+          nodeList[0]
         if (preferred) setNodeId(preferred.id)
         if (projectList[0]) setProjectId(projectList[0].id)
       })
       .catch((err: any) => toast.error(err?.message || 'Failed to load nodes / projects'))
+      .finally(() => setNodesLoaded(true))
   }, [])
 
   const selectedApps = useMemo(() => apps.filter((a) => selected.has(a.key)), [apps, selected])
@@ -111,6 +125,7 @@ export function MigratePage() {
     setExpanded(null)
     setScanned(false)
     setResults(null)
+    setScanError(null)
   }
 
   const toggleSelect = (key: string) => {
@@ -134,6 +149,7 @@ export function MigratePage() {
     if (!targetNodeId) return
     setScanning(true)
     setResults(null)
+    setScanError(null)
     try {
       const res = await api.scanMigrateApps(targetNodeId)
       const list = res.apps ?? []
@@ -142,9 +158,32 @@ export function MigratePage() {
       setExpanded(null)
       setScanned(true)
     } catch (err: any) {
-      toast.error(err?.message || t('migrate.toastScanFailed'))
+      const message = err?.message || t('migrate.toastScanFailed')
+      setScanError({
+        message,
+        code: err?.code,
+        agentVersion: err?.agentVersion,
+        canSelfUpdate: err?.canSelfUpdate,
+      })
+      toast.error(message)
     } finally {
       setScanning(false)
+    }
+  }
+
+  const handleUpdateAgent = async () => {
+    if (!nodeId) return
+    setUpdatingAgent(true)
+    try {
+      await api.updateNodeAgent(nodeId)
+      toast.success(t('nodes.agentUpdateSent'))
+      setTimeout(() => {
+        api.listNodes().then(setNodes).catch(() => {})
+      }, 6000)
+    } catch (err: any) {
+      toast.error(`${t('nodes.agentUpdateFailed')}: ${err?.message || ''}`)
+    } finally {
+      setUpdatingAgent(false)
     }
   }
 
@@ -157,12 +196,14 @@ export function MigratePage() {
       toast.error(t('migrate.toastNoSelection'))
       return
     }
+    setRemoveOriginal(false)
     setConfirmOpen(true)
   }
 
   const handleImport = async () => {
     if (!projectId || !nodeId || selectedApps.length === 0) return
     setImporting(true)
+    setScanError(null)
     const names: Record<string, string> = {}
     selectedApps.forEach((a) => {
       names[a.key] = a.name
@@ -170,6 +211,7 @@ export function MigratePage() {
     try {
       const res = await api.importMigrateApps(nodeId, {
         project_id: projectId,
+        remove_original: removeOriginal,
         items: selectedApps.map((a) => ({ key: a.key, name: a.name })),
       })
       const rows = res.results ?? []
@@ -195,6 +237,10 @@ export function MigratePage() {
         // keep previous list if rescan fails
       }
     } catch (err: any) {
+      if (err?.code === 'agent_outdated') {
+        setConfirmOpen(false)
+        setScanError(err)
+      }
       toast.error(err?.message || t('migrate.toastImportFailed'))
     } finally {
       setImporting(false)
@@ -289,18 +335,20 @@ export function MigratePage() {
               </div>
               <Select
                 value={nodeId}
+                disabled={nodes.length === 0}
                 onValueChange={(v) => {
                   setNodeId(v)
                   resetResultsOnNodeChange()
                 }}
               >
                 <SelectTrigger>
-                  <SelectValue />
+                  <SelectValue placeholder={t('migrate.noNodes')} />
                 </SelectTrigger>
                 <SelectContent>
                   {nodes.map((n) => (
                     <SelectItem key={n.id} value={n.id}>
                       {n.name} · {n.mode === 'local' ? t('common.local') : t('common.remote')}
+                      {n.status !== 'online' ? ` (${t('common.offline')})` : !n.docker_available ? ` (${t('nodes.dockerDisconnected')})` : ''}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -345,6 +393,16 @@ export function MigratePage() {
               </Button>
             </div>
           </div>
+          {nodesLoaded && nodes.length === 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-600 dark:text-amber-400">
+              <span>{t('migrate.noNodes')}</span>
+              <Button asChild type="button" size="sm" variant="outline">
+                <Link to="/nodes">
+                  <Server className="h-3 w-3" /> {t('migrate.openServers')}
+                </Link>
+              </Button>
+            </div>
+          )}
           {projects.length === 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-600 dark:text-amber-400">
               <span>{t('migrate.noProjects')}</span>
@@ -380,6 +438,51 @@ export function MigratePage() {
           </div>
         </div>
       </div>
+
+      {/* Scan error */}
+      {!scanning && scanError && (
+        <Card className={scanError.code === 'agent_outdated' ? 'border-amber-500/35 bg-amber-500/5' : 'border-rose-500/35 bg-rose-500/5'}>
+          <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex min-w-0 items-start gap-3">
+              {scanError.code === 'agent_outdated' ? (
+                <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              ) : (
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+              )}
+              <div className="min-w-0 space-y-1">
+                <div className="text-xs font-semibold">
+                  {scanError.code === 'agent_outdated' ? t('migrate.agentOutdatedTitle') : t('migrate.scanErrorTitle')}
+                </div>
+                <p className="break-words text-xs leading-relaxed text-muted-foreground">{scanError.message}</p>
+                {scanError.code === 'agent_outdated' && !scanError.canSelfUpdate && (
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">{t('migrate.agentOutdatedManualHint')}</p>
+                )}
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {scanError.code === 'agent_outdated' && scanError.canSelfUpdate && (
+                <Button size="sm" disabled={updatingAgent} onClick={handleUpdateAgent}>
+                  {updatingAgent ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                  {updatingAgent ? t('migrate.updatingNodeAgent') : t('migrate.updateNodeAgent')}
+                </Button>
+              )}
+              {scanError.code === 'agent_outdated' ? (
+                <Button asChild size="sm" variant="outline">
+                  <Link to="/nodes">
+                    {t('migrate.openServers')}
+                    <ArrowRight className="h-3 w-3" />
+                  </Link>
+                </Button>
+              ) : (
+                <Button size="sm" variant="outline" disabled={!nodeId} onClick={() => handleScan()}>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t('migrate.retryScan')}
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Migration results */}
       {results && results.length > 0 && (
@@ -500,6 +603,7 @@ export function MigratePage() {
               const isExpanded = expanded === app.key
               const statusMeta = appStatusMeta(app.status)
               const containerCount = app.containers?.length ?? 0
+              const replicas = app.replicas ?? (app.status === 'stopped' ? 0 : 1)
               const ports = app.ports ?? []
               const volumes = app.volumes ?? []
               const warnings = app.warnings ?? []
@@ -571,7 +675,7 @@ export function MigratePage() {
                             </>
                           ) : app.kind === 'swarm' ? (
                             <Badge variant="secondary" className="font-mono text-[10px]">
-                              {t('migrate.replicas')} × {app.replicas || 1}
+                              {t('migrate.replicas')} × {replicas}
                             </Badge>
                           ) : null}
                           <Badge variant="secondary" className="font-mono text-[10px]">
@@ -630,7 +734,7 @@ export function MigratePage() {
                             <InfoField label={t('migrate.command')} value={app.command || '—'} mono />
                             <InfoField
                               label={t('migrate.replicas')}
-                              value={`${app.replicas || 1}${app.mem_limit_mb ? ` · ${app.mem_limit_mb} MB` : ''}${app.cpu_limit ? ` · ${app.cpu_limit} CPU` : ''}`}
+                              value={`${replicas}${app.mem_limit_mb ? ` · ${app.mem_limit_mb} MB` : ''}${app.cpu_limit ? ` · ${app.cpu_limit} CPU` : ''}`}
                             />
                           </div>
                         )}
@@ -723,7 +827,7 @@ export function MigratePage() {
               <ShieldAlert className="h-4 w-4 text-amber-500" />
               {t('migrate.confirmTitle')}
             </DialogTitle>
-            <DialogDescription>{t('migrate.confirmDesc')}</DialogDescription>
+            <DialogDescription>{t(removeOriginal ? 'migrate.confirmRemoveDesc' : 'migrate.confirmDesc')}</DialogDescription>
           </DialogHeader>
 
           <div className="space-y-3">
@@ -752,6 +856,21 @@ export function MigratePage() {
                 })}
               </div>
             </div>
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                className="h-4 w-4 cursor-pointer accent-rose-500"
+                checked={removeOriginal}
+                disabled={importing}
+                onChange={(e) => setRemoveOriginal(e.target.checked)}
+              />
+              {t('migrate.removeOriginal')}
+            </label>
+            {removeOriginal ? (
+              <p className="text-xs leading-relaxed text-rose-600 dark:text-rose-400">{t('migrate.removeWarning')}</p>
+            ) : selectedApps.some((app) => app.kind === 'swarm') && (
+              <p className="text-xs leading-relaxed text-muted-foreground">{t('migrate.swarmStopNote')}</p>
+            )}
             <p className="text-[11px] leading-relaxed text-muted-foreground">{t('migrate.confirmNote')}</p>
           </div>
 
@@ -759,9 +878,9 @@ export function MigratePage() {
             <Button variant="outline" className="w-full sm:w-auto" disabled={importing} onClick={() => setConfirmOpen(false)}>
               {t('common.cancel')}
             </Button>
-            <Button variant="destructive" className="w-full sm:w-auto" disabled={importing} onClick={handleImport}>
+            <Button variant={removeOriginal ? 'destructive' : 'default'} className="w-full sm:w-auto" disabled={importing} onClick={handleImport}>
               {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Rocket className="h-4 w-4" />}
-              {importing ? t('migrate.importing') : t('migrate.confirmBtn')}
+              {importing ? t('migrate.importing') : t(removeOriginal ? 'migrate.confirmRemoveBtn' : 'migrate.confirmBtn')}
             </Button>
           </DialogFooter>
         </DialogContent>

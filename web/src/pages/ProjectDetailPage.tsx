@@ -5,6 +5,7 @@ import { ArrowLeft, Box, Database, GitBranch, Globe, Layers, Plus, Rocket, Serve
 import { api, type NodeItem, type Project, type ProjectMember, type Service, type User } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, StatusDot, Textarea } from '@/components/ui/primitives'
+import { NodeSelect, pickLowestLoadNode } from '@/components/NodeSelect'
 import {
   Dialog,
   DialogContent,
@@ -72,7 +73,10 @@ export function ProjectDetailPage() {
       setServices(res.services ?? [])
       setMembers(res.members ?? [])
       setNodes(nodeList)
-      if (!nodeId && nodeList.length > 0) setNodeId(nodeList[0].id)
+      if (!nodeId && nodeList.length > 0) {
+        const preferred = pickLowestLoadNode(nodeList)
+        if (preferred) setNodeId(preferred.id)
+      }
       api.listUsers().then(setAllUsers).catch(() => {})
     } catch (err: any) {
       toast.error(err?.message || 'Load failed')
@@ -82,6 +86,14 @@ export function ProjectDetailPage() {
   useEffect(() => {
     load()
   }, [id])
+
+  useEffect(() => {
+    if (!createOpen && !dbOpen) return
+    api.listNodes().then((nodeList) => {
+      setNodes(nodeList)
+      setNodeId((prev) => (prev && nodeList.some((n) => n.id === prev) ? prev : pickLowestLoadNode(nodeList)?.id ?? ''))
+    }).catch(() => {})
+  }, [createOpen, dbOpen])
 
   const handleCreateService = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -213,14 +225,12 @@ export function ProjectDetailPage() {
                 </div>
                 <div className="space-y-1.5">
                   <Label>{t('project.targetServer')}</Label>
-                  <Select value={nodeId} onValueChange={setNodeId}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {nodes.map((n) => (
-                        <SelectItem key={n.id} value={n.id}>{n.name} ({statusLabel(n.status)})</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <NodeSelect
+                    nodes={nodes}
+                    value={nodeId}
+                    onValueChange={setNodeId}
+                    placeholder={t('project.selectServer')}
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-5">
@@ -281,18 +291,12 @@ export function ProjectDetailPage() {
                 </div>
                 <div className="space-y-1.5">
                   <Label>{t('project.targetServer')}</Label>
-                  <Select value={nodeId} onValueChange={setNodeId}>
-                    <SelectTrigger>
-                      <SelectValue placeholder={t('project.selectServer')} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {nodes.map((n) => (
-                        <SelectItem key={n.id} value={n.id}>
-                          {n.name} ({statusLabel(n.status)})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <NodeSelect
+                    nodes={nodes}
+                    value={nodeId}
+                    onValueChange={setNodeId}
+                    placeholder={t('project.selectServer')}
+                  />
                 </div>
               </div>
 

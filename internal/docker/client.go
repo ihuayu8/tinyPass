@@ -37,6 +37,7 @@ func NewClient(socketPath string) *Client {
 			return d.DialContext(ctx, "unix", socketPath)
 		},
 		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		DisableCompression:    false,
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -242,6 +243,7 @@ type ContainerFullInspect struct {
 		OpenStdin    bool                `json:"OpenStdin"`
 	} `json:"Config"`
 	HostConfig struct {
+		AutoRemove   bool     `json:"AutoRemove"`
 		Binds        []string `json:"Binds"`
 		PortBindings map[string][]struct {
 			HostIP   string `json:"HostIp"`

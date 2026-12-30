@@ -76,6 +76,25 @@ type Node struct {
 	UpdatedAt       int64          `json:"updated_at"`
 }
 
+// IsHiddenControlPlane reports whether this node is the local control plane running
+// without a usable Docker Engine (control-plane-only mode), so it cannot host workloads
+// and should be automatically hidden from cluster listings.
+func (n Node) IsHiddenControlPlane() bool {
+	return n.Mode == "local" && !n.DockerAvailable
+}
+
+// FilterVisibleNodes removes an unavailable local control-plane-only node from a node list.
+func FilterVisibleNodes(nodes []Node) []Node {
+	out := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.IsHiddenControlPlane() {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 type Project struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`

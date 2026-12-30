@@ -195,19 +195,26 @@ func (s *Store) ListServicesByProject(ctx context.Context, projectID string) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := make([]Service, 0)
 	for rows.Next() {
 		sv, err := s.scanService(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
-		}
-		if domains, derr := s.ListDomainsByService(ctx, sv.ID); derr == nil {
-			sv.Domains = domains
 		}
 		out = append(out, *sv)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	for i := range out {
+		if domains, derr := s.ListDomainsByService(ctx, out[i].ID); derr == nil {
+			out[i].Domains = domains
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) ListAllServices(ctx context.Context, nodeID string) ([]Service, error) {
@@ -223,19 +230,26 @@ func (s *Store) ListAllServices(ctx context.Context, nodeID string) ([]Service, 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := make([]Service, 0)
 	for rows.Next() {
 		sv, err := s.scanService(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
-		}
-		if domains, derr := s.ListDomainsByService(ctx, sv.ID); derr == nil {
-			sv.Domains = domains
 		}
 		out = append(out, *sv)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	for i := range out {
+		if domains, derr := s.ListDomainsByService(ctx, out[i].ID); derr == nil {
+			out[i].Domains = domains
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) UpdateService(ctx context.Context, sv *Service) error {

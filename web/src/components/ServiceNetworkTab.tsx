@@ -4,6 +4,7 @@ import { Globe, Lock, Network, Plus, Rocket, Save, Trash2 } from 'lucide-react'
 import { api, type PortMapping, type Service } from '@/lib/api'
 import { formatDateTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
+import { DomainLink, PublishedPortLink } from '@/components/ServiceLinks'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
 import {
   Select,
@@ -21,11 +22,12 @@ import {
 
 interface ServiceNetworkTabProps {
   svc: Service
+  portHost: string
   onReload: () => Promise<void>
   onDeploy: () => Promise<void>
 }
 
-export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTabProps) {
+export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: ServiceNetworkTabProps) {
   const { lang, t } = useI18n()
 
   // Domain state
@@ -172,8 +174,7 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
                   {svc.domains.map((d) => (
                     <TableRow key={d.id}>
                       <TableCell className="font-mono font-medium">
-                        {d.host}
-                        {d.path_prefix !== '/' ? d.path_prefix : ''}
+                        <DomainLink domain={d} className="inline-flex items-center gap-1 text-sky-400 underline-offset-4 hover:underline" />
                       </TableCell>
                       <TableCell className="font-mono text-muted-foreground">
                         {d.target_service ? `${d.target_service}:` : ':'}
@@ -308,7 +309,9 @@ export function ServiceNetworkTab({ svc, onReload, onDeploy }: ServiceNetworkTab
                   {ports.map((p, idx) => (
                     <TableRow key={idx} className="font-mono">
                       <TableCell className="text-emerald-400 font-medium">
-                        {p.host_port > 0 ? `:${p.host_port}` : lang === 'zh' ? '自动分配' : 'Auto'}
+                        <PublishedPortLink host={portHost} port={p}>
+                          {p.host_port > 0 ? `:${p.host_port}` : lang === 'zh' ? '自动分配' : 'Auto'}
+                        </PublishedPortLink>
                       </TableCell>
                       <TableCell>:{p.container_port}</TableCell>
                       <TableCell>

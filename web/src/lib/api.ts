@@ -550,11 +550,21 @@ export interface MigrateImportResult {
   deployment?: Deployment
 }
 
-class ApiError extends Error {
+export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  code?: string
+  agentVersion?: string
+  canSelfUpdate?: boolean
+  constructor(
+    status: number,
+    message: string,
+    meta?: { code?: string; agentVersion?: string; canSelfUpdate?: boolean },
+  ) {
     super(message)
     this.status = status
+    this.code = meta?.code
+    this.agentVersion = meta?.agentVersion
+    this.canSelfUpdate = meta?.canSelfUpdate
   }
 }
 
@@ -569,13 +579,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     let msg = res.statusText
+    let meta: { code?: string; agentVersion?: string; canSelfUpdate?: boolean } | undefined
     try {
       const data = await res.json()
       if (data?.error) msg = data.error
+      if (data && (data.code || data.agent_version || typeof data.can_self_update === 'boolean')) {
+        meta = {
+          code: data.code,
+          agentVersion: data.agent_version,
+          canSelfUpdate: data.can_self_update,
+        }
+      }
     } catch {
       // ignore parse failure
     }
-    throw new ApiError(res.status, msg)
+    throw new ApiError(res.status, msg, meta)
   }
   return res.json() as Promise<T>
 }
@@ -676,7 +694,7 @@ export const api = {
     }),
   scanMigrateApps: (nodeId: string) =>
     request<{ node_id: string; apps: DiscoveredApp[] }>(`/api/v1/nodes/${nodeId}/migrate/scan`),
-  importMigrateApps: (nodeId: string, body: { project_id: string; items: { key: string; name?: string }[] }) =>
+  importMigrateApps: (nodeId: string, body: { project_id: string; remove_original?: boolean; items: { key: string; name?: string }[] }) =>
     request<{ project_id: string; node_id: string; results: MigrateImportResult[] }>(`/api/v1/nodes/${nodeId}/migrate/import`, {
       method: 'POST',
       body: JSON.stringify(body),

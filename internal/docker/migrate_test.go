@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -304,5 +305,54 @@ func TestShellJoinQuotesSingleQuotes(t *testing.T) {
 	want := "'echo' 'it'\\''s ok'"
 	if got != want {
 		t.Fatalf("shellJoin = %q, want %q", got, want)
+	}
+}
+
+func TestDiscoveredAppHydrateSourceMetaAfterJSONRoundTrip(t *testing.T) {
+	orig := []DiscoveredApp{
+		{
+			Key:            "compose:demo",
+			Kind:           "compose",
+			Name:           "demo",
+			ComposeProject: "demo",
+			ContainerIDs:   []string{"c1", "c2"},
+			Containers:     []DiscoveredContainer{{ID: "c1"}, {ID: "c2"}},
+		},
+		{
+			Key:          "container:abc123",
+			Kind:         "container",
+			Name:         "web",
+			ContainerIDs: []string{"abc123"},
+			Containers:   []DiscoveredContainer{{ID: "abc123"}},
+		},
+		{
+			Key:            "swarm:svc456",
+			Kind:           "swarm",
+			Name:           "worker",
+			SwarmServiceID: "svc456",
+			SwarmName:      "worker",
+		},
+	}
+
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded []DiscoveredApp
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	for i := range decoded {
+		decoded[i].HydrateSourceMeta()
+	}
+
+	if decoded[0].ComposeProject != "demo" || len(decoded[0].ContainerIDs) != 2 || decoded[0].ContainerIDs[0] != "c1" {
+		t.Fatalf("compose hydration failed: %+v", decoded[0])
+	}
+	if len(decoded[1].ContainerIDs) != 1 || decoded[1].ContainerIDs[0] != "abc123" {
+		t.Fatalf("container hydration failed: %+v", decoded[1])
+	}
+	if decoded[2].SwarmServiceID != "svc456" || decoded[2].SwarmName != "worker" {
+		t.Fatalf("swarm hydration failed: %+v", decoded[2])
 	}
 }

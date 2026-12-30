@@ -39,10 +39,202 @@ type TerminalBridge interface {
 	Close() error
 }
 
+// AgentUnsupportedCommandError reports that a connected remote Agent does not
+// support the requested RPC command (typically because it runs an older build).
+type AgentUnsupportedCommandError struct {
+	NodeID        string
+	NodeName      string
+	Command       string
+	AgentVersion  string
+	CanSelfUpdate bool
+}
+
+func (e *AgentUnsupportedCommandError) Error() string {
+	node := e.NodeName
+	if node == "" {
+		node = e.NodeID
+	}
+	ver := ""
+	if e.AgentVersion != "" {
+		ver = " (v" + e.AgentVersion + ")"
+	}
+	if e.CanSelfUpdate {
+		return fmt.Sprintf("远程节点 %s 的 Agent%s 版本过旧，不支持%s，请先更新该节点的 Agent", node, ver, commandDisplayName(e.Command))
+	}
+	return fmt.Sprintf("远程节点 %s 的 Agent%s 版本过旧，不支持%s，请在目标服务器拉取最新镜像并重建 tinypass-agent 容器", node, ver, commandDisplayName(e.Command))
+}
+
+func commandDisplayName(cmd string) string {
+	switch cmd {
+	case MsgDiscoverApps:
+		return "应用迁移扫描"
+	case MsgStopAppSource:
+		return "迁移时仅停止原应用"
+	case MsgRemoveAppSource:
+		return "应用迁移清理"
+	case MsgUpdateAgent:
+		return "在线自更新"
+	default:
+		return cmd
+	}
+}
+
+var (
+	preSelfUpdateSHAs = []string{"f269226", "3f9417f", "0e95a9c", "86f2c70", "3f4226d", "af60f56", "7334855"}
+	preMigrationSHAs  = []string{"f269226", "3f9417f", "0e95a9c", "86f2c70", "3f4226d", "af60f56", "7334855", "d2d935c"}
+)
+
+func versionMatchesLegacyBuild(ver string, shas []string) bool {
+	v := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ver), "v"))
+	if v == "" {
+		return false
+	}
+	for _, sha := range shas {
+		if strings.HasSuffix(v, "-"+sha) || v == sha {
+			return true
+		}
+	}
+	// Release builds 0.2.x - 0.4.x predated remote self-update and app migration.
+	// Keep 0.1.0 unrestricted because it is the default ldflags-less dev build version.
+	return strings.HasPrefix(v, "0.2.") || strings.HasPrefix(v, "0.3.") || strings.HasPrefix(v, "0.4.")
+}
+
+func knownPreCommandVersion(agentVersion, cmd string) bool {
+	switch cmd {
+	case MsgUpdateAgent:
+		return versionMatchesLegacyBuild(agentVersion, preSelfUpdateSHAs)
+	case MsgDiscoverApps, MsgRemoveAppSource:
+		return versionMatchesLegacyBuild(agentVersion, preMigrationSHAs)
+	default:
+		return false
+	}
+}
+
 type agentConn struct {
-	nodeID string
-	conn   *websocket.Conn
-	sendMu sync.Mutex
+	nodeID   string
+	nodeName string
+	conn     *websocket.Conn
+	sendMu   sync.Mutex
+
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	metaMu          sync.RWMutex
+	agentVersion    string
+	versionKnown    bool
+	hasCapabilities bool
+	capabilities    map[string]bool
+}
+
+func newAgentConn(nodeID, nodeName, fallbackVersion string, conn *websocket.Conn, headers http.Header) *agentConn {
+	ac := &agentConn{
+		nodeID:       nodeID,
+		nodeName:     nodeName,
+		conn:         conn,
+		closed:       make(chan struct{}),
+		agentVersion: strings.TrimSpace(fallbackVersion),
+	}
+	if hdrVer := strings.TrimSpace(headers.Get(HeaderAgentVersion)); hdrVer != "" {
+		ac.agentVersion = hdrVer
+		ac.versionKnown = true
+	}
+	if hdrCaps := strings.TrimSpace(headers.Get(HeaderAgentCapabilities)); hdrCaps != "" {
+		caps := make(map[string]bool)
+		for _, item := range strings.Split(hdrCaps, ",") {
+			if c := strings.TrimSpace(item); c != "" {
+				caps[c] = true
+			}
+		}
+		if len(caps) > 0 {
+			ac.capabilities = caps
+			ac.hasCapabilities = true
+		}
+	}
+	return ac
+}
+
+func (a *agentConn) displayName() string {
+	if a.nodeName != "" {
+		return a.nodeName
+	}
+	return a.nodeID
+}
+
+func (a *agentConn) markClosed() {
+	a.closeOnce.Do(func() { close(a.closed) })
+}
+
+func (a *agentConn) updateHeartbeat(agentVersion string, capabilities []string) {
+	a.metaMu.Lock()
+	defer a.metaMu.Unlock()
+	if v := strings.TrimSpace(agentVersion); v != "" {
+		a.agentVersion = v
+		a.versionKnown = true
+	}
+	if len(capabilities) > 0 {
+		caps := make(map[string]bool, len(capabilities))
+		for _, c := range capabilities {
+			if c = strings.TrimSpace(c); c != "" {
+				caps[c] = true
+			}
+		}
+		if len(caps) > 0 {
+			a.capabilities = caps
+			a.hasCapabilities = true
+		}
+	}
+}
+
+func (a *agentConn) advertisesCapabilities() bool {
+	a.metaMu.RLock()
+	defer a.metaMu.RUnlock()
+	return a.hasCapabilities
+}
+
+func (a *agentConn) unsupportedErr(cmd string) *AgentUnsupportedCommandError {
+	a.metaMu.RLock()
+	ver := a.agentVersion
+	hasCaps := a.hasCapabilities
+	caps := a.capabilities
+	a.metaMu.RUnlock()
+
+	canSelfUpdate := false
+	if cmd != MsgUpdateAgent {
+		if hasCaps {
+			canSelfUpdate = caps[MsgUpdateAgent]
+		} else {
+			canSelfUpdate = !knownPreCommandVersion(ver, MsgUpdateAgent)
+		}
+	}
+	return &AgentUnsupportedCommandError{
+		NodeID:        a.nodeID,
+		NodeName:      a.nodeName,
+		Command:       cmd,
+		AgentVersion:  ver,
+		CanSelfUpdate: canSelfUpdate,
+	}
+}
+
+func (a *agentConn) checkCommandSupport(cmd string) error {
+	a.metaMu.RLock()
+	hasCaps := a.hasCapabilities
+	supported := a.capabilities[cmd]
+	verKnown := a.versionKnown
+	ver := a.agentVersion
+	a.metaMu.RUnlock()
+
+	if hasCaps {
+		if !supported {
+			return a.unsupportedErr(cmd)
+		}
+		return nil
+	}
+	// Stop-only migration was introduced after capability negotiation. Never
+	// fall back to remove_app_source on an Agent that cannot confirm support.
+	if cmd == MsgStopAppSource || (verKnown && knownPreCommandVersion(ver, cmd)) {
+		return a.unsupportedErr(cmd)
+	}
+	return nil
 }
 
 func (a *agentConn) send(ctx context.Context, env Envelope) error {
@@ -52,7 +244,9 @@ func (a *agentConn) send(ctx context.Context, env Envelope) error {
 	}
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
-	return a.conn.Write(ctx, websocket.MessageText, raw)
+	wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return a.conn.Write(wCtx, websocket.MessageText, raw)
 }
 
 // Hub orchestrates both the local in-process node and connected remote Agent nodes.
@@ -126,11 +320,12 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 		h.logger.Warn("agent ws accept failed", "node", node.ID, "err", err)
 		return
 	}
-	conn.SetReadLimit(8 * 1024 * 1024)
+	conn.SetReadLimit(16 * 1024 * 1024)
 
-	ac := &agentConn{nodeID: node.ID, conn: conn}
+	ac := newAgentConn(node.ID, node.Name, node.AgentVersion, conn, r.Header)
 	h.mu.Lock()
 	if prev, exists := h.agents[node.ID]; exists {
+		prev.markClosed()
 		_ = prev.conn.Close(websocket.StatusGoingAway, "replaced by new connection")
 	}
 	h.agents[node.ID] = ac
@@ -139,25 +334,56 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 	_ = h.store.UpdateNodeStatus(context.Background(), node.ID, "online")
 	h.logger.Info("remote agent connected", "node_id", node.ID, "name", node.Name)
 
+	wsCtx, wsCancel := context.WithCancel(r.Context())
+	defer wsCancel()
+
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(wsCtx, 15*time.Second)
 		defer cancel()
 		_ = h.SyncNodeRoutes(ctx, node.ID)
 	}()
 
+	// Periodic Ping keepalive to evict stale/half-open connections quickly.
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-wsCtx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(wsCtx, 10*time.Second)
+				err := conn.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					h.logger.Warn("remote agent ping failed, closing stale connection", "node_id", node.ID, "name", node.Name, "err", err)
+					wsCancel()
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
 	defer func() {
+		wsCancel()
+		ac.markClosed()
 		h.mu.Lock()
+		removed := false
 		if cur, ok := h.agents[node.ID]; ok && cur == ac {
 			delete(h.agents, node.ID)
+			removed = true
 		}
 		h.mu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
-		_ = h.store.UpdateNodeStatus(context.Background(), node.ID, "offline")
-		h.logger.Info("remote agent disconnected", "node_id", node.ID, "name", node.Name)
+		if removed {
+			_ = h.store.UpdateNodeStatus(context.Background(), node.ID, "offline")
+			h.logger.Info("remote agent disconnected", "node_id", node.ID, "name", node.Name)
+		}
 	}()
 
 	for {
-		_, data, err := conn.Read(r.Context())
+		_, data, err := conn.Read(wsCtx)
 		if err != nil {
 			return
 		}
@@ -165,15 +391,17 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		h.handleAgentMessage(node.ID, env)
+		h.handleAgentMessage(ac, env)
 	}
 }
 
-func (h *Hub) handleAgentMessage(nodeID string, env Envelope) {
+func (h *Hub) handleAgentMessage(ac *agentConn, env Envelope) {
+	nodeID := ac.nodeID
 	switch env.Type {
 	case MsgHeartbeat:
 		var p HeartbeatPayload
 		if err := json.Unmarshal(env.Payload, &p); err == nil {
+			ac.updateHeartbeat(p.AgentVersion, p.Capabilities)
 			_ = h.store.UpdateNodeHeartbeat(context.Background(), nodeID, "online", p.HostIP, p.AgentVersion, p.SystemInfo, p.DockerAvailable)
 		}
 	case MsgMetricsBatch:
@@ -245,6 +473,9 @@ func (h *Hub) callAgent(ctx context.Context, nodeID, msgType string, payload any
 	if !ok {
 		return CommandResultPayload{}, fmt.Errorf("remote node %s is offline", nodeID)
 	}
+	if err := ac.checkCommandSupport(msgType); err != nil {
+		return CommandResultPayload{}, err
+	}
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
 		return CommandResultPayload{}, err
@@ -265,17 +496,46 @@ func (h *Hub) callAgent(ctx context.Context, nodeID, msgType string, payload any
 		RequestID: reqID,
 		Payload:   rawPayload,
 	}); err != nil {
-		return CommandResultPayload{}, err
+		return CommandResultPayload{}, fmt.Errorf("发送指令到远程节点 %s 失败: %w", ac.displayName(), err)
+	}
+
+	waitCtx := ctx
+	var waitCancel context.CancelFunc
+	// Legacy agents without capability advertisement silently drop unknown commands;
+	// cap the wait for fast discovery calls so the UI doesn't spin for a full minute.
+	if !ac.advertisesCapabilities() && (msgType == MsgDiscoverApps || msgType == MsgRemoveAppSource) {
+		waitCtx, waitCancel = context.WithTimeout(ctx, 20*time.Second)
+		defer waitCancel()
 	}
 
 	select {
 	case res := <-ch:
 		if !res.OK {
+			if strings.Contains(res.Error, "does not support command") {
+				return res, ac.unsupportedErr(msgType)
+			}
 			return res, errors.New(res.Error)
 		}
 		return res, nil
-	case <-ctx.Done():
-		return CommandResultPayload{}, ctx.Err()
+	case <-ac.closed:
+		return CommandResultPayload{}, fmt.Errorf("远程节点 %s 在执行%s期间断开连接，请稍后重试", ac.displayName(), commandDisplayName(msgType))
+	case <-waitCtx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return CommandResultPayload{}, context.Canceled
+		}
+		// Distinguish a dead/half-open WebSocket from an alive legacy agent that ignored the command.
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		pingErr := ac.conn.Ping(pingCtx)
+		pingCancel()
+		if pingErr != nil {
+			ac.markClosed()
+			_ = ac.conn.CloseNow()
+			return CommandResultPayload{}, fmt.Errorf("远程节点 %s 连接无响应，已重置连接，请等待节点重连后重试", ac.displayName())
+		}
+		if !ac.advertisesCapabilities() && (msgType == MsgDiscoverApps || msgType == MsgRemoveAppSource || msgType == MsgUpdateAgent) {
+			return CommandResultPayload{}, ac.unsupportedErr(msgType)
+		}
+		return CommandResultPayload{}, fmt.Errorf("远程节点 %s 执行%s超时，请检查该节点 Docker 服务状态后重试", ac.displayName(), commandDisplayName(msgType))
 	}
 }
 
@@ -441,22 +701,25 @@ func (h *Hub) DiscoverNodeApps(ctx context.Context, nodeID string) ([]docker.Dis
 	if apps == nil {
 		apps = []docker.DiscoveredApp{}
 	}
+	for i := range apps {
+		apps[i].HydrateSourceMeta()
+	}
 	return apps, nil
 }
 
-// RemoveNodeAppSource stops and removes the original local host workload (service / compose / container)
-// on the target node before tinyPass deploys its managed replacement. Volumes are preserved.
-func (h *Hub) RemoveNodeAppSource(ctx context.Context, nodeID string, app *docker.DiscoveredApp) error {
-	if nodeID == "" {
-		nodeID = h.localNodeID
+// StopNodeAppSource stops the original workload and removes it only on explicit request.
+func (h *Hub) StopNodeAppSource(ctx context.Context, nodeID string, app *docker.DiscoveredApp, removeOriginal bool) error {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return h.localExec.StopDiscoveredApp(ctx, app, removeOriginal)
 	}
-	if nodeID == h.localNodeID {
-		return h.localExec.RemoveDiscoveredApp(ctx, app)
+	if err := app.PrepareSource(removeOriginal); err != nil {
+		return err
 	}
-	if app == nil {
-		return errors.New("missing app")
+	cmd := MsgStopAppSource
+	if removeOriginal {
+		cmd = MsgRemoveAppSource
 	}
-	_, err := h.callAgent(ctx, nodeID, MsgRemoveAppSource, RemoveAppSourcePayload{
+	_, err := h.callAgent(ctx, nodeID, cmd, AppSourcePayload{
 		Kind:           app.Kind,
 		ContainerIDs:   app.ContainerIDs,
 		SwarmServiceID: app.SwarmServiceID,

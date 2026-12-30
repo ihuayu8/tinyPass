@@ -98,6 +98,8 @@ func buildAgentWSURL(serverURL string) string {
 func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+r.cfg.NodeToken)
+	headers.Set(hub.HeaderAgentVersion, r.version)
+	headers.Set(hub.HeaderAgentCapabilities, strings.Join(hub.AgentCapabilities(), ","))
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
@@ -106,9 +108,12 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		return err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
-	conn.SetReadLimit(8 * 1024 * 1024)
+	conn.SetReadLimit(16 * 1024 * 1024)
 
 	r.logger.Info("agent connected to control plane", "url", wsURL)
+
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 
 	var sendMu sync.Mutex
 	send := func(env hub.Envelope) error {
@@ -118,43 +123,67 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		}
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		wCtx, wCancel := context.WithTimeout(ctx, 10*time.Second)
+		wCtx, wCancel := context.WithTimeout(connCtx, 15*time.Second)
 		defer wCancel()
-		return conn.Write(wCtx, websocket.MessageText, raw)
+		if err := conn.Write(wCtx, websocket.MessageText, raw); err != nil {
+			r.logger.Warn("agent ws write failed, resetting connection", "type", env.Type, "err", err)
+			connCancel()
+			_ = conn.CloseNow()
+			return err
+		}
+		return nil
 	}
 
-	r.sendHeartbeat(ctx, send)
-
-	loopCtx, loopCancel := context.WithCancel(ctx)
-	defer loopCancel()
-
-	// Heartbeat + 3-tier metrics loop
+	// WebSocket Ping keepalive to detect half-open connections through proxies/NAT quickly.
 	go func() {
+		pingTicker := time.NewTicker(25 * time.Second)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-pingTicker.C:
+				pCtx, pCancel := context.WithTimeout(connCtx, 10*time.Second)
+				err := conn.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					r.logger.Warn("agent ws ping failed, reconnecting", "err", err)
+					connCancel()
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
+	// Heartbeat + 3-tier metrics loop (starts with an immediate heartbeat without blocking conn.Read).
+	go func() {
+		r.sendHeartbeat(connCtx, send)
 		hbTicker := time.NewTicker(15 * time.Second)
 		mTicker := time.NewTicker(5 * time.Second)
 		defer hbTicker.Stop()
 		defer mTicker.Stop()
 		for {
 			select {
-			case <-loopCtx.Done():
+			case <-connCtx.Done():
 				return
 			case <-hbTicker.C:
-				r.sendHeartbeat(loopCtx, send)
+				r.sendHeartbeat(connCtx, send)
 			case <-mTicker.C:
-				r.sendMetrics(loopCtx, send)
+				r.sendMetrics(connCtx, send)
 			}
 		}
 	}()
 
 	// Real-time Docker Events watcher forwarding anomalies (OOM / die / unhealthy)
 	go func() {
-		for loopCtx.Err() == nil {
-			_ = r.exec.Client().WatchContainerEvents(loopCtx, func(evt docker.ContainerEvent) {
+		for connCtx.Err() == nil {
+			_ = r.exec.Client().WatchContainerEvents(connCtx, func(evt docker.ContainerEvent) {
 				raw, _ := json.Marshal(evt)
 				_ = send(hub.Envelope{Type: hub.MsgContainerEvent, Payload: raw})
 			})
 			select {
-			case <-loopCtx.Done():
+			case <-connCtx.Done():
 				return
 			case <-time.After(5 * time.Second):
 			}
@@ -171,7 +200,7 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 	}()
 
 	for {
-		_, data, err := conn.Read(ctx)
+		_, data, err := conn.Read(connCtx)
 		if err != nil {
 			return err
 		}
@@ -179,24 +208,29 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		go r.handleCommand(ctx, env, send)
+		go r.handleCommand(connCtx, env, send)
 	}
 }
 
 func (r *Runner) sendHeartbeat(ctx context.Context, send func(hub.Envelope) error) {
-	info, ip, dockerAvail := r.collector.CollectSystemInfo(ctx)
+	hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	info, ip, dockerAvail := r.collector.CollectSystemInfo(hbCtx)
 	raw, _ := json.Marshal(hub.HeartbeatPayload{
 		AgentVersion:    r.version,
 		HostIP:          ip,
 		DockerAvailable: dockerAvail,
 		SystemInfo:      info,
+		Capabilities:    hub.AgentCapabilities(),
 	})
 	_ = send(hub.Envelope{Type: hub.MsgHeartbeat, Payload: raw})
 }
 
 func (r *Runner) sendMetrics(ctx context.Context, send func(hub.Envelope) error) {
-	hm := r.collector.CollectHost(ctx, "")
-	cms := r.collector.CollectContainers(ctx, "")
+	mCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+	hm := r.collector.CollectHost(mCtx, "")
+	cms := r.collector.CollectContainers(mCtx, "")
 	batch := hub.MetricsBatchPayload{
 		Host:       &hm,
 		Containers: cms,
@@ -221,6 +255,9 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 	}
 
 	switch env.Type {
+	case hub.MsgPing:
+		reply(hub.CommandResultPayload{OK: true})
+
 	case hub.MsgSyncRoutes:
 		var p hub.SyncRoutesPayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil || r.proxy == nil {
@@ -316,7 +353,9 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		reply(hub.CommandResultPayload{OK: true, Lines: lines, ImageTag: p.Image})
 
 	case hub.MsgDiscoverApps:
-		apps, err := r.exec.DiscoverHostApps(ctx)
+		scanCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
+		defer cancel()
+		apps, err := r.exec.DiscoverHostApps(scanCtx)
 		if err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
@@ -324,8 +363,8 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		data, _ := json.Marshal(apps)
 		reply(hub.CommandResultPayload{OK: true, Data: data})
 
-	case hub.MsgRemoveAppSource:
-		var p hub.RemoveAppSourcePayload
+	case hub.MsgStopAppSource, hub.MsgRemoveAppSource:
+		var p hub.AppSourcePayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
@@ -336,7 +375,9 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			SwarmServiceID: p.SwarmServiceID,
 			SwarmName:      p.SwarmName,
 		}
-		if err := r.exec.RemoveDiscoveredApp(ctx, app); err != nil {
+		stopCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		if err := r.exec.StopDiscoveredApp(stopCtx, app, env.Type == hub.MsgRemoveAppSource); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}
@@ -433,6 +474,14 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			if sess != nil {
 				_ = sess.Close()
 			}
+		}
+
+	default:
+		if env.RequestID != "" {
+			reply(hub.CommandResultPayload{
+				OK:    false,
+				Error: fmt.Sprintf("agent v%s does not support command %q; please update the agent", r.version, env.Type),
+			})
 		}
 	}
 }

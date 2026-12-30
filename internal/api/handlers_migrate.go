@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/hub"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -56,6 +58,20 @@ func (s *Server) scanMigrateableApps(ctx context.Context, nodeID string) ([]dock
 	return out, nil
 }
 
+func writeMigrateErr(w http.ResponseWriter, err error) {
+	var unsupported *hub.AgentUnsupportedCommandError
+	if errors.As(err, &unsupported) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error":           unsupported.Error(),
+			"code":            "agent_outdated",
+			"agent_version":   unsupported.AgentVersion,
+			"can_self_update": unsupported.CanSelfUpdate,
+		})
+		return
+	}
+	writeErr(w, http.StatusBadGateway, err.Error())
+}
+
 func (s *Server) handleDiscoverMigrateApps(w http.ResponseWriter, r *http.Request) {
 	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
 		writeErr(w, http.StatusForbidden, "admin permission required")
@@ -68,7 +84,7 @@ func (s *Server) handleDiscoverMigrateApps(w http.ResponseWriter, r *http.Reques
 	}
 	apps, err := s.scanMigrateableApps(r.Context(), nodeID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeMigrateErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -89,8 +105,9 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		ProjectID string              `json:"project_id"`
-		Items     []migrateImportItem `json:"items"`
+		ProjectID      string              `json:"project_id"`
+		Items          []migrateImportItem `json:"items"`
+		RemoveOriginal bool                `json:"remove_original"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json payload")
@@ -116,13 +133,13 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Detach from the request context so closing the browser mid-migration never leaves
-	// the original workload removed while the tinyPass service fails to be queued.
+	// the original workload stopped while the tinyPass service fails to be queued.
 	opCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	apps, err := s.scanMigrateableApps(opCtx, nodeID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeMigrateErr(w, err)
 		return
 	}
 	appByKey := make(map[string]docker.DiscoveredApp, len(apps))
@@ -172,12 +189,20 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 
-		removeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		removeErr := s.hub.RemoveNodeAppSource(removeCtx, nodeID, &app)
+		stopCtx, cancel := context.WithTimeout(opCtx, 60*time.Second)
+		stopErr := s.hub.StopNodeAppSource(stopCtx, nodeID, &app, req.RemoveOriginal)
 		cancel()
-		if removeErr != nil {
+		if stopErr != nil {
 			_ = s.store.DeleteService(opCtx, svc.ID)
-			res.Error = "停止并移除原应用失败: " + removeErr.Error()
+			var unsupported *hub.AgentUnsupportedCommandError
+			if len(results) == 0 && errors.As(stopErr, &unsupported) {
+				writeMigrateErr(w, stopErr)
+				return
+			}
+			res.Error = "停止原应用失败: " + stopErr.Error()
+			if req.RemoveOriginal {
+				res.Error = "停止并移除原应用失败: " + stopErr.Error()
+			}
 			results = append(results, res)
 			continue
 		}
@@ -187,6 +212,9 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 			_ = s.store.UpdateServiceRuntime(opCtx, svc.ID, "error", "", "")
 			res.Service = svc
 			res.Error = "原应用已停止，但创建部署任务失败: " + enqueueErr.Error()
+			if req.RemoveOriginal {
+				res.Error = "原应用已移除，但创建部署任务失败: " + enqueueErr.Error()
+			}
 			results = append(results, res)
 			continue
 		}
@@ -200,8 +228,9 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 
 	if len(succeededKeys) > 0 {
 		s.audit(r, "app.migrate", "project", req.ProjectID, map[string]any{
-			"node_id": nodeID,
-			"apps":    succeededKeys,
+			"node_id":         nodeID,
+			"apps":            succeededKeys,
+			"remove_original": req.RemoveOriginal,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

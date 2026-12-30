@@ -31,6 +31,7 @@ import {
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch, Textarea } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/overlays'
+import { NodeSelect } from '@/components/NodeSelect'
 
 interface EnvRow {
   key: string
@@ -343,14 +344,13 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                   </div>
                   <div className="space-y-1.5">
                     <Label>{lang === 'zh' ? '目标服务器节点' : 'Target Node'}</Label>
-                    <Select value={nodeId} onValueChange={setNodeId}>
-                      <SelectTrigger><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {nodes.map((n) => (
-                          <SelectItem key={n.id} value={n.id}>{n.name} ({n.mode})</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <NodeSelect
+                      nodes={nodes}
+                      value={nodeId}
+                      onValueChange={setNodeId}
+                      placeholder={lang === 'zh' ? '选择目标服务器' : 'Select target node'}
+                      fallbackName={svc.node_name}
+                    />
                   </div>
                 </div>
 

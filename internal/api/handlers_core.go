@@ -363,6 +363,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	nodes = store.FilterVisibleNodes(nodes)
 	snap := s.monitor.Snapshot()
 	out := make([]nodeWithMetrics, 0, len(nodes))
 	for _, n := range nodes {
@@ -382,6 +383,28 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) resolveDefaultNodeID(ctx context.Context) (string, error) {
+	nodes, err := s.store.ListNodes(ctx)
+	if err != nil {
+		return "", err
+	}
+	visible := store.FilterVisibleNodes(nodes)
+	for _, n := range visible {
+		if s.hub.IsNodeOnline(n.ID) && n.DockerAvailable {
+			return n.ID, nil
+		}
+	}
+	for _, n := range visible {
+		if n.DockerAvailable {
+			return n.ID, nil
+		}
+	}
+	if len(visible) > 0 {
+		return visible[0].ID, nil
+	}
+	return "", errors.New("当前为仅控制面模式且尚未接入远端服务器，请先在「服务器集群」中添加节点")
 }
 
 func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
@@ -752,7 +775,12 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	req.ProjectID = projectID
 	req.EnvironmentID = env.ID
 	if req.NodeID == "" {
-		req.NodeID = s.hub.LocalNodeID()
+		nid, err := s.resolveDefaultNodeID(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.NodeID = nid
 	}
 	if err := s.store.CreateService(r.Context(), &req); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

@@ -447,26 +447,42 @@ func (e *Engine) resolveDefaultNodeID(ctx context.Context, requested string) (st
 	if err != nil {
 		return "", err
 	}
+	visible := store.FilterVisibleNodes(nodes)
 	// Prefer online nodes with Docker available
-	for _, n := range nodes {
+	for _, n := range visible {
 		if e.hub.IsNodeOnline(n.ID) && n.DockerAvailable {
 			return n.ID, nil
 		}
 	}
-	for _, n := range nodes {
+	for _, n := range visible {
 		if n.DockerAvailable {
 			return n.ID, nil
 		}
 	}
-	return e.hub.LocalNodeID(), nil
+	if len(visible) > 0 {
+		return visible[0].ID, nil
+	}
+	return "", errors.New("no available server node: control plane has no local Docker engine, please connect a remote server first")
 }
 
 func (e *Engine) toolGetOverview(ctx context.Context, u *store.User, _ map[string]any) (any, error) {
 	nodes, _ := e.store.ListNodes(ctx)
+	nodes = store.FilterVisibleNodes(nodes)
+	visibleNodeIDs := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		visibleNodeIDs[n.ID] = struct{}{}
+	}
 	projects, _ := e.store.ListProjectsForUser(ctx, u.ID, u.GlobalRole)
 	services, _ := e.store.ListAllServices(ctx, "")
 	events, _ := e.store.ListAlertEvents(ctx, 20)
 	snap := e.monitor.Snapshot()
+	filteredHosts := make(map[string]store.HostMetric, len(snap.Hosts))
+	for nid, hm := range snap.Hosts {
+		if _, ok := visibleNodeIDs[nid]; ok {
+			filteredHosts[nid] = hm
+		}
+	}
+	snap.Hosts = filteredHosts
 
 	onlineNodes, dockerNodes := 0, 0
 	for _, n := range nodes {
@@ -510,6 +526,7 @@ func (e *Engine) toolListNodes(ctx context.Context, _ *store.User, _ map[string]
 	if err != nil {
 		return nil, err
 	}
+	nodes = store.FilterVisibleNodes(nodes)
 	snap := e.monitor.Snapshot()
 	out := make([]map[string]any, 0, len(nodes))
 	for _, n := range nodes {

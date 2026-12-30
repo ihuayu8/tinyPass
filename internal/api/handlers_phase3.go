@@ -59,7 +59,12 @@ func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := req.NodeID
 	if nodeID == "" {
-		nodeID = s.hub.LocalNodeID()
+		nid, err := s.resolveDefaultNodeID(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nodeID = nid
 	}
 
 	svc := &store.Service{
@@ -333,7 +338,12 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := req.NodeID
 	if nodeID == "" {
-		nodeID = s.hub.LocalNodeID()
+		nid, err := s.resolveDefaultNodeID(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nodeID = nid
 	}
 
 	svcName := strings.TrimSpace(req.ServiceName)

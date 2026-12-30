@@ -127,3 +127,26 @@ func TestStoreSQLiteLifecycleAndRebind(t *testing.T) {
 		t.Fatalf("expected 1 rolled-up 5m host metric, got %d (err=%v)", len(rolled), err)
 	}
 }
+
+func TestFilterVisibleNodesHidesUnavailableLocalControlPlane(t *testing.T) {
+	nodes := []Node{
+		{ID: "local-1", Name: "fly-control-plane", Mode: "local", DockerAvailable: false},
+		{ID: "remote-1", Name: "vps-1", Mode: "remote", DockerAvailable: true},
+		{ID: "remote-2", Name: "vps-2", Mode: "remote", DockerAvailable: false},
+	}
+
+	visible := FilterVisibleNodes(nodes)
+	if len(visible) != 2 {
+		t.Fatalf("expected 2 visible remote nodes, got %d: %+v", len(visible), visible)
+	}
+	if visible[0].ID != "remote-1" || visible[1].ID != "remote-2" {
+		t.Fatalf("unexpected visible nodes: %+v", visible)
+	}
+
+	// When local node has Docker available, it remains visible.
+	nodes[0].DockerAvailable = true
+	visibleWithDocker := FilterVisibleNodes(nodes)
+	if len(visibleWithDocker) != 3 || visibleWithDocker[0].ID != "local-1" {
+		t.Fatalf("expected local node visible when docker is available, got %+v", visibleWithDocker)
+	}
+}

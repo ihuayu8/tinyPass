@@ -40,11 +40,24 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(ctx)
 
 	nodes, _ := s.store.ListNodes(ctx)
+	nodes = store.FilterVisibleNodes(nodes)
+	visibleNodeIDs := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		visibleNodeIDs[n.ID] = struct{}{}
+	}
 	projects, _ := s.store.ListProjectsForUser(ctx, u.ID, u.GlobalRole)
 	services, _ := s.store.ListAllServices(ctx, "")
 	deployments, _ := s.store.ListDeployments(ctx, "", 8)
 	alerts, _ := s.store.ListAlertEvents(ctx, 8)
 	snap := s.monitor.Snapshot()
+
+	filteredHosts := make(map[string]store.HostMetric, len(snap.Hosts))
+	for nid, hm := range snap.Hosts {
+		if _, ok := visibleNodeIDs[nid]; ok {
+			filteredHosts[nid] = hm
+		}
+	}
+	snap.Hosts = filteredHosts
 
 	var onlineNodes int
 	for _, n := range nodes {
