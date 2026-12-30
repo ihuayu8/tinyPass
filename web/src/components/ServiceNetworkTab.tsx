@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { Globe, Lock, Network, Plus, Rocket, Save, Trash2 } from 'lucide-react'
-import { api, type PortMapping, type Service } from '@/lib/api'
+import { Globe, Lock, Network, Plus, RefreshCw, Rocket, Save, Trash2 } from 'lucide-react'
+import { api, ApiError, type DomainDNSCheck, type PortMapping, type Service } from '@/lib/api'
 import { formatDateTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
-import { DomainLink, PublishedPortLink } from '@/components/ServiceLinks'
+import { DomainDNSHelp } from '@/components/DomainDNSHelp'
+import { DomainLink, portAddress, PublishedPortLink } from '@/components/ServiceLinks'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
 import {
   Select,
@@ -37,6 +38,9 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
   const [targetService, setTargetService] = useState('')
   const [httpsEnabled, setHttpsEnabled] = useState(true)
   const [forceHttps, setForceHttps] = useState(true)
+  const [binding, setBinding] = useState(false)
+  const [checkingId, setCheckingId] = useState('')
+  const [dnsHelp, setDNSHelp] = useState<{ check: DomainDNSCheck; domainId?: string } | null>(null)
 
   // Port mapping state
   const [ports, setPorts] = useState<PortMapping[]>(svc.ports ?? [])
@@ -75,23 +79,52 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
     return st === 'pending' ? 'issuing' : st
   }
 
-  const handleAddDomain = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const handleAddDomain = async (skipDNSCheck = false) => {
+    if (binding || checkingId) return
+    setBinding(true)
     try {
       await api.createDomain(svc.id, {
-        host,
+        host: host.trim(),
+        skip_dns_check: skipDNSCheck,
         path_prefix: pathPrefix || '/',
         target_port: Number(targetPort) || 80,
         target_service: targetService,
         https_enabled: httpsEnabled,
         force_https: forceHttps,
       })
+      setDNSHelp(null)
       toast.success(lang === 'zh' ? `已绑定域名 ${host} 并热更新至内置反代` : `Bound ${host} to Go reverse proxy`)
       setHost('')
       setPathPrefix('/')
       await onReload()
     } catch (err: any) {
+      if (err instanceof ApiError && err.dnsCheck) {
+        setDNSHelp({ check: err.dnsCheck })
+        return
+      }
+      setDNSHelp(null)
       toast.error(err?.message || 'Failed')
+    } finally {
+      setBinding(false)
+    }
+  }
+
+  const handleCheckDomain = async (domainId: string) => {
+    if (checkingId || binding) return
+    setCheckingId(domainId)
+    try {
+      const { host } = await api.checkDomainDNS(domainId)
+      setDNSHelp(null)
+      toast.success(lang === 'zh' ? `${host} 已解析到节点公网 IP` : `${host} resolves to the node's public IP`)
+    } catch (err: any) {
+      if (err instanceof ApiError && err.dnsCheck) {
+        setDNSHelp({ check: err.dnsCheck, domainId })
+        return
+      }
+      setDNSHelp(null)
+      toast.error(err?.message || 'Failed')
+    } finally {
+      setCheckingId('')
     }
   }
 
@@ -161,7 +194,7 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
             {!svc.domains?.length ? (
               <div className="py-10 text-center text-xs text-muted-foreground">{t('svc.noDomains')}</div>
             ) : (
-              <Table>
+              <Table className="[&_td]:px-2 [&_th]:px-2">
                 <TableHeader>
                   <TableRow>
                     <TableHead>{t('svc.colHost')}</TableHead>
@@ -174,13 +207,16 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                   {svc.domains.map((d) => (
                     <TableRow key={d.id}>
                       <TableCell className="font-mono font-medium">
-                        <DomainLink domain={d} className="inline-flex items-center gap-1 text-sky-400 underline-offset-4 hover:underline" />
+                        <div className="flex flex-col items-start gap-1">
+                          <DomainLink domain={d} publicIP={portHost} ports={svc.ports}
+                            className="inline-flex items-center gap-1 text-sky-400 underline-offset-4 hover:underline" />
+                        </div>
                       </TableCell>
                       <TableCell className="font-mono text-muted-foreground">
                         {d.target_service ? `${d.target_service}:` : ':'}
                         {d.target_port}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="whitespace-nowrap">
                         {d.https_enabled ? (
                           <div className="space-y-0.5">
                             <Badge
@@ -207,8 +243,12 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                           <Badge variant="outline">{t('svc.httpOnly')}</Badge>
                         )}
                       </TableCell>
-                      <TableCell className="text-right">
-                        <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleDeleteDomain(d.id)}>
+                      <TableCell className="whitespace-nowrap text-right">
+                        <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={!!checkingId || binding} onClick={() => handleCheckDomain(d.id)}>
+                          <RefreshCw className={checkingId === d.id ? 'animate-spin' : ''} />
+                          {lang === 'zh' ? '检测解析' : 'Check DNS'}
+                        </Button>
+                        <Button variant="ghost" size="icon" disabled={checkingId === d.id} className="h-7 w-7 text-rose-400" onClick={() => handleDeleteDomain(d.id)}>
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
                       </TableCell>
@@ -224,44 +264,57 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
           <CardHeader>
             <CardTitle>{t('svc.bindDomain')}</CardTitle>
             <CardDescription>{t('svc.bindDomainDesc')}</CardDescription>
+            <div className="break-all font-mono text-xs text-muted-foreground">
+              {portHost ? `${t('nodes.publicIP')} · ${portHost}` : t('nodes.noPublicIP')}
+            </div>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleAddDomain} className="space-y-3">
-              <div className="space-y-1.5">
-                <Label>{t('svc.domainHost')}</Label>
-                <Input className="font-mono" placeholder="app.example.com" value={host} onChange={(e) => setHost(e.target.value)} required />
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
+            <form onSubmit={(e) => { e.preventDefault(); void handleAddDomain() }}>
+              <fieldset className="space-y-3" disabled={binding}>
                 <div className="space-y-1.5">
-                  <Label>{t('svc.containerPort')}</Label>
-                  <Input type="number" className="font-mono" value={targetPort} onChange={(e) => setTargetPort(e.target.value)} required />
+                  <Label>{t('svc.domainHost')}</Label>
+                  <Input className="font-mono" placeholder="app.example.com" value={host} onChange={(e) => setHost(e.target.value)} required />
                 </div>
-                <div className="space-y-1.5">
-                  <Label>{lang === 'zh' ? '路径前缀' : 'Path Prefix'}</Label>
-                  <Input className="font-mono" placeholder="/" value={pathPrefix} onChange={(e) => setPathPrefix(e.target.value)} />
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1.5">
+                    <Label>{t('svc.containerPort')}</Label>
+                    <Input type="number" className="font-mono" value={targetPort} onChange={(e) => setTargetPort(e.target.value)} required />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{lang === 'zh' ? '路径前缀' : 'Path Prefix'}</Label>
+                    <Input className="font-mono" placeholder="/" value={pathPrefix} onChange={(e) => setPathPrefix(e.target.value)} />
+                  </div>
                 </div>
-              </div>
-              {svc.type === 'compose' && (
-                <div className="space-y-1.5">
-                  <Label>{t('svc.composeSubSvc')}</Label>
-                  <Input className="font-mono" placeholder="web" value={targetService} onChange={(e) => setTargetService(e.target.value)} />
+                {svc.type === 'compose' && (
+                  <div className="space-y-1.5">
+                    <Label>{t('svc.composeSubSvc')}</Label>
+                    <Input className="font-mono" placeholder="web" value={targetService} onChange={(e) => setTargetService(e.target.value)} />
+                  </div>
+                )}
+                <div className="flex items-center justify-between pt-1">
+                  <Label>{t('svc.enableHttps')}</Label>
+                  <Switch checked={httpsEnabled} onCheckedChange={setHttpsEnabled} />
                 </div>
-              )}
-              <div className="flex items-center justify-between pt-1">
-                <Label>{t('svc.enableHttps')}</Label>
-                <Switch checked={httpsEnabled} onCheckedChange={setHttpsEnabled} />
-              </div>
-              <div className="flex items-center justify-between">
-                <Label>{t('svc.forceHttps')}</Label>
-                <Switch checked={forceHttps} onCheckedChange={setForceHttps} />
-              </div>
-              <Button type="submit" size="sm" className="w-full">
-                <Plus className="h-3.5 w-3.5" /> {t('svc.bindBtn')}
-              </Button>
+                <div className="flex items-center justify-between">
+                  <Label>{t('svc.forceHttps')}</Label>
+                  <Switch checked={forceHttps} onCheckedChange={setForceHttps} />
+                </div>
+                <Button type="submit" size="sm" className="w-full" disabled={!!checkingId}>
+                  <Plus className="h-3.5 w-3.5" /> {binding ? (lang === 'zh' ? '正在绑定…' : 'Binding…') : t('svc.bindBtn')}
+                </Button>
+              </fieldset>
             </form>
           </CardContent>
         </Card>
       </div>
+
+      <DomainDNSHelp
+        check={dnsHelp?.check ?? null}
+        busy={binding || !!checkingId}
+        onClose={() => setDNSHelp(null)}
+        onRetry={() => dnsHelp?.domainId ? handleCheckDomain(dnsHelp.domainId) : handleAddDomain()}
+        onSkip={dnsHelp?.domainId ? undefined : () => handleAddDomain(true)}
+      />
 
       {/* Section 2: Direct Port Mapping (Docker Swarm EndpointSpec Ports) */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -310,7 +363,7 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                     <TableRow key={idx} className="font-mono">
                       <TableCell className="text-emerald-400 font-medium">
                         <PublishedPortLink host={portHost} port={p}>
-                          {p.host_port > 0 ? `:${p.host_port}` : lang === 'zh' ? '自动分配' : 'Auto'}
+                          {p.host_port > 0 ? portAddress(portHost, p) : lang === 'zh' ? '自动分配' : 'Auto'}
                         </PublishedPortLink>
                       </TableCell>
                       <TableCell>:{p.container_port}</TableCell>

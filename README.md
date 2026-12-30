@@ -52,6 +52,7 @@ make build
 | `TINYPASS_ACME_EMAIL` | *(empty)* | Contact email for Let's Encrypt automatic certificates |
 | `TINYPASS_SECRET_KEY` | *(auto-generated)* | Master key for JWT signing and AES-256-GCM secret encryption |
 | `TINYPASS_PUBLIC_URL` | *(auto-detected)* | Public URL embedded in generated remote Agent install commands |
+| `TINYPASS_PUBLIC_IP` | *(auto-detected)* | Public IPv4 or IPv6 for this Docker host. Set it when the inbound address differs from the outbound address. A public IP entered at node registration takes precedence. Without an override the node checks its network interface, then queries [ipify](https://www.ipify.org/) over HTTPS behind NAT. |
 | `TINYPASS_SERVER_URL` | *(agent only)* | Control plane URL for `agent` mode |
 | `TINYPASS_NODE_TOKEN` | *(agent only)* | Node registration token for `agent` mode |
 

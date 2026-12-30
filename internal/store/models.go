@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+
+	"github.com/tinypass/tinypass/internal/netutil"
 )
 
 // NewID generates a lexicographically sortable ULID.
@@ -50,6 +52,7 @@ type AuditLog struct {
 }
 
 type NodeSystemInfo struct {
+	PublicIP      string `json:"public_ip,omitempty"`
 	OS            string `json:"os"`
 	Platform      string `json:"platform"`
 	Kernel        string `json:"kernel"`
@@ -74,6 +77,14 @@ type Node struct {
 	LastSeenAt      int64          `json:"last_seen_at"`
 	CreatedAt       int64          `json:"created_at"`
 	UpdatedAt       int64          `json:"updated_at"`
+}
+
+// PublicIP prefers the address supplied at registration over automated detection.
+func (n Node) PublicIP() string {
+	if ip := netutil.PublicIP(n.HostIP); ip != "" {
+		return ip
+	}
+	return netutil.PublicIP(n.SystemInfo.PublicIP)
 }
 
 // IsHiddenControlPlane reports whether this node is the local control plane running

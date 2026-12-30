@@ -1,0 +1,303 @@
+package docker
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+type rewriteHostTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = rt.target.Scheme
+	clone.URL.Host = rt.target.Host
+	clone.Host = rt.target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+func newMockDockerClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Client{
+		httpClient: &http.Client{
+			Transport: &rewriteHostTransport{target: u, base: srv.Client().Transport},
+		},
+	}
+}
+
+func TestInspectSwarmCluster_ActiveManager(t *testing.T) {
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/" + apiVersion + "/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Swarm": map[string]any{
+					"NodeID":           "mgr-1",
+					"NodeAddr":         "10.0.0.10",
+					"LocalNodeState":   "active",
+					"ControlAvailable": true,
+					"Managers":         1,
+					"Nodes":            3,
+					"RemoteManagers":   []map[string]any{{"NodeID": "mgr-1", "Addr": "10.0.0.10:2377"}},
+					"Cluster":          map[string]any{"ID": "cluster-xyz"},
+				},
+			})
+		case "/" + apiVersion + "/swarm":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ID": "cluster-xyz",
+				"JoinTokens": map[string]any{
+					"Worker":  "SWMTKN-1-worker",
+					"Manager": "SWMTKN-1-manager",
+				},
+			})
+		case "/" + apiVersion + "/nodes":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"ID":      "wrk-2",
+					"Version": map[string]any{"Index": 12},
+					"Spec": map[string]any{
+						"Role":         "worker",
+						"Availability": "active",
+						"Labels":       map[string]string{"zone": "hk"},
+					},
+					"Description": map[string]any{
+						"Hostname":  "worker-b",
+						"Platform":  map[string]any{"Architecture": "x86_64", "OS": "linux"},
+						"Resources": map[string]any{"NanoCPUs": int64(4_000_000_000), "MemoryBytes": int64(8 * 1024 * 1024 * 1024)},
+						"Engine":    map[string]any{"EngineVersion": "27.3.1"},
+					},
+					"Status": map[string]any{"State": "ready", "Addr": "10.0.0.12"},
+				},
+				{
+					"ID":      "mgr-1",
+					"Version": map[string]any{"Index": 7},
+					"Spec": map[string]any{
+						"Role":         "manager",
+						"Availability": "active",
+					},
+					"Description": map[string]any{
+						"Hostname":  "manager-a",
+						"Platform":  map[string]any{"Architecture": "x86_64", "OS": "linux"},
+						"Resources": map[string]any{"NanoCPUs": int64(2_000_000_000), "MemoryBytes": int64(4 * 1024 * 1024 * 1024)},
+						"Engine":    map[string]any{"EngineVersion": "27.3.1"},
+					},
+					"Status":        map[string]any{"State": "ready", "Addr": "10.0.0.10"},
+					"ManagerStatus": map[string]any{"Leader": true, "Reachability": "reachable", "Addr": "10.0.0.10:2377"},
+				},
+				{
+					"ID":      "mgr-2",
+					"Version": map[string]any{"Index": 9},
+					"Spec": map[string]any{
+						"Role":         "manager",
+						"Availability": "drain",
+					},
+					"Description": map[string]any{
+						"Hostname": "manager-b",
+					},
+					"Status":        map[string]any{"State": "ready", "Addr": "10.0.0.11"},
+					"ManagerStatus": map[string]any{"Leader": false, "Reachability": "reachable", "Addr": "10.0.0.11:2377"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	info, err := c.InspectSwarmCluster(context.Background())
+	if err != nil {
+		t.Fatalf("InspectSwarmCluster failed: %v", err)
+	}
+	if info.LocalNodeState != "active" || !info.ControlAvailable {
+		t.Fatalf("unexpected cluster state: %+v", info)
+	}
+	if info.ClusterID != "cluster-xyz" || info.WorkerToken != "SWMTKN-1-worker" || info.ManagerToken != "SWMTKN-1-manager" {
+		t.Fatalf("unexpected cluster metadata: %+v", info)
+	}
+	if !strings.Contains(info.JoinWorkerCmd, "SWMTKN-1-worker 10.0.0.10:2377") {
+		t.Fatalf("unexpected join worker cmd: %q", info.JoinWorkerCmd)
+	}
+	if info.Managers != 2 || info.NodesCount != 3 || len(info.SwarmNodes) != 3 {
+		t.Fatalf("expected 2 managers and 3 nodes, got managers=%d total=%d", info.Managers, info.NodesCount)
+	}
+	// Verify ordering: leader first, then manager, then worker
+	if info.SwarmNodes[0].ID != "mgr-1" || !info.SwarmNodes[0].Leader || !info.SwarmNodes[0].IsSelf {
+		t.Fatalf("expected mgr-1 leader first with IsSelf=true, got %+v", info.SwarmNodes[0])
+	}
+	if info.SwarmNodes[1].ID != "mgr-2" || info.SwarmNodes[2].ID != "wrk-2" {
+		t.Fatalf("unexpected node sort order: %+v", info.SwarmNodes)
+	}
+	if info.SwarmNodes[2].CPUCores != 4 || info.SwarmNodes[2].Labels["zone"] != "hk" {
+		t.Fatalf("unexpected worker fields: %+v", info.SwarmNodes[2])
+	}
+}
+
+func TestInspectSwarmCluster_InactiveSkipsManagerCalls(t *testing.T) {
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+apiVersion+"/info" {
+			t.Fatalf("unexpected call to %s for inactive swarm", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Swarm": map[string]any{
+				"LocalNodeState":   "inactive",
+				"ControlAvailable": false,
+			},
+		})
+	})
+
+	info, err := c.InspectSwarmCluster(context.Background())
+	if err != nil {
+		t.Fatalf("InspectSwarmCluster inactive failed: %v", err)
+	}
+	if info.LocalNodeState != "inactive" || info.ControlAvailable || len(info.SwarmNodes) != 0 {
+		t.Fatalf("unexpected inactive swarm info: %+v", info)
+	}
+}
+
+func TestSwarmActions_InitJoinLeaveUpdateRemove(t *testing.T) {
+	var seen []string
+	var lastUpdateBody map[string]any
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.RequestURI())
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/swarm/init":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["ListenAddr"] != "0.0.0.0:2377" || body["AdvertiseAddr"] != "10.0.0.10" {
+				t.Fatalf("unexpected init payload: %+v", body)
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/swarm/join":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["JoinToken"] != "SWMTKN-1-worker" {
+				t.Fatalf("unexpected join payload: %+v", body)
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/swarm/leave":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/"+apiVersion+"/nodes/node-abc":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ID":      "node-abc",
+				"Version": map[string]any{"Index": 42},
+				"Spec": map[string]any{
+					"Role":         "worker",
+					"Availability": "active",
+					"Labels":       map[string]string{"old": "1"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/nodes/node-abc/update":
+			if r.URL.Query().Get("version") != "42" {
+				t.Fatalf("expected version=42, got %q", r.URL.Query().Get("version"))
+			}
+			_ = json.NewDecoder(r.Body).Decode(&lastUpdateBody)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/"+apiVersion+"/nodes/node-abc":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	exec := NewExecutor(c, t.TempDir(), "tinypass-net")
+	ctx := context.Background()
+
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "init", AdvertiseAddr: "10.0.0.10"}); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "join", RemoteAddrs: []string{"10.0.0.10:2377"}, JoinToken: "SWMTKN-1-worker"}); err != nil {
+		t.Fatalf("join failed: %v", err)
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "join"}); err == nil {
+		t.Fatal("expected error when join missing token/addrs")
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "leave", Force: true}); err != nil {
+		t.Fatalf("leave failed: %v", err)
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{
+		Action:       "update_node",
+		SwarmNodeID:  "node-abc",
+		Role:         "manager",
+		Availability: "drain",
+		Labels:       map[string]string{"region": "sg", "  ": "ignored"},
+		UpdateLabels: true,
+	}); err != nil {
+		t.Fatalf("update_node failed: %v", err)
+	}
+	if lastUpdateBody["Role"] != "manager" || lastUpdateBody["Availability"] != "drain" {
+		t.Fatalf("unexpected updated spec: %+v", lastUpdateBody)
+	}
+	labels, _ := lastUpdateBody["Labels"].(map[string]any)
+	if len(labels) != 1 || labels["region"] != "sg" {
+		t.Fatalf("expected sanitized labels map, got %+v", labels)
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "update_node", SwarmNodeID: "node-abc", Role: "invalid"}); err == nil {
+		t.Fatal("expected error on invalid role")
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "remove_node", SwarmNodeID: "node-abc", Force: true}); err != nil {
+		t.Fatalf("remove_node failed: %v", err)
+	}
+	if err := exec.ExecuteSwarmAction(ctx, SwarmActionRequest{Action: "unknown"}); err == nil {
+		t.Fatal("expected error on unsupported action")
+	}
+
+	joined := strings.Join(seen, "\n")
+	for _, want := range []string{
+		"POST /" + apiVersion + "/swarm/init",
+		"POST /" + apiVersion + "/swarm/join",
+		"POST /" + apiVersion + "/swarm/leave?force=true",
+		"POST /" + apiVersion + "/nodes/node-abc/update?version=42",
+		"DELETE /" + apiVersion + "/nodes/node-abc?force=true",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected request %q in:\n%s", want, joined)
+		}
+	}
+}
+
+func TestContainerStatsUsesOneShotAndExposesCounters(t *testing.T) {
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+apiVersion+"/containers/cid123/stats" ||
+			r.URL.Query().Get("stream") != "false" ||
+			r.URL.Query().Get("one-shot") != "true" {
+			t.Fatalf("expected one-shot stats request, got %s", r.URL.RequestURI())
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cpu_stats": map[string]any{
+				"cpu_usage":        map[string]any{"total_usage": uint64(500_000_000)},
+				"system_cpu_usage": uint64(20_000_000_000),
+				"online_cpus":      uint64(4),
+			},
+			"memory_stats": map[string]any{
+				"usage": uint64(150 * 1024 * 1024),
+				"limit": uint64(512 * 1024 * 1024),
+				"stats": map[string]uint64{"inactive_file": 22 * 1024 * 1024},
+			},
+			"networks": map[string]any{
+				"eth0": map[string]uint64{"rx_bytes": 12345, "tx_bytes": 67890},
+			},
+			"pids_stats": map[string]uint64{"current": 14},
+		})
+	})
+
+	snap, err := c.ContainerStats(context.Background(), "cid123")
+	if err != nil {
+		t.Fatalf("ContainerStats failed: %v", err)
+	}
+	if snap.TotalCPUUsage != 500_000_000 || snap.SystemCPUUsage != 20_000_000_000 || snap.OnlineCPUs != 4 {
+		t.Fatalf("unexpected CPU counters: %+v", snap)
+	}
+	if snap.MemBytes != 128*1024*1024 || snap.NetRxBytes != 12345 || snap.NetTxBytes != 67890 || snap.PIDs != 14 {
+		t.Fatalf("unexpected mem/net/pids: %+v", snap)
+	}
+}

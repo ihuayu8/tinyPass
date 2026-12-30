@@ -35,6 +35,8 @@ const (
 	MsgDiscoverApps    = "discover_apps"
 	MsgStopAppSource   = "stop_app_source"
 	MsgRemoveAppSource = "remove_app_source"
+	MsgSwarmInspect    = "swarm_inspect"
+	MsgSwarmAction     = "swarm_action"
 	MsgCommandResult   = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
@@ -56,6 +58,8 @@ func AgentCapabilities() []string {
 		MsgDiscoverApps,
 		MsgStopAppSource,
 		MsgRemoveAppSource,
+		MsgSwarmInspect,
+		MsgSwarmAction,
 		MsgPruneNode,
 		MsgTerminalOpen,
 	}
@@ -141,6 +145,7 @@ type TerminalClosePayload struct {
 
 type UpdateAgentPayload struct {
 	Image string `json:"image"`
+	JobID string `json:"job_id,omitempty"`
 }
 
 type AppSourcePayload struct {

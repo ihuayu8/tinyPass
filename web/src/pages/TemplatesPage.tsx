@@ -2,10 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Globe, Layers, Rocket, Search, Sparkles } from 'lucide-react'
-import { api, type AppTemplate, type NodeItem, type Project } from '@/lib/api'
+import { api, ApiError, type AppTemplate, type DomainDNSCheck, type NodeItem, type Project } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
 import { NodeSelect, pickLowestLoadNode } from '@/components/NodeSelect'
+import { DomainDNSHelp } from '@/components/DomainDNSHelp'
 import {
   Dialog,
   DialogContent,
@@ -31,7 +32,7 @@ const categoryLabels: Record<string, { zh: string; en: string }> = {
 }
 
 export function TemplatesPage() {
-  const { lang } = useI18n()
+  const { lang, t } = useI18n()
   const navigate = useNavigate()
   const [templates, setTemplates] = useState<AppTemplate[]>([])
   const [projects, setProjects] = useState<Project[]>([])
@@ -50,6 +51,8 @@ export function TemplatesPage() {
   const [httpsEnable, setHttpsEnable] = useState(true)
   const [envValues, setEnvValues] = useState<Record<string, string>>({})
   const [deploying, setDeploying] = useState(false)
+  const [dnsHelp, setDNSHelp] = useState<DomainDNSCheck | null>(null)
+  const publicIP = nodes.find((n) => n.id === nodeId)?.public_ip
 
   useEffect(() => {
     Promise.all([api.listTemplates(), api.listProjects(), api.listNodes()])
@@ -94,9 +97,8 @@ export function TemplatesPage() {
     }
   }
 
-  const handleDeploy = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!activeTpl) return
+  const handleDeploy = async (skipDNSCheck = false) => {
+    if (!activeTpl || deploying) return
     if (!projectId) {
       toast.error(lang === 'zh' ? '请先在「项目与服务」中创建一个项目' : 'Please create a project first')
       return
@@ -108,15 +110,22 @@ export function TemplatesPage() {
         project_id: projectId,
         node_id: nodeId,
         service_name: serviceName,
-        domain_host: domainHost,
+        domain_host: domainHost.trim(),
+        skip_dns_check: skipDNSCheck,
         https_enabled: httpsEnable,
         env_values: envValues,
         custom_template: activeTpl,
       })
+      setDNSHelp(null)
       toast.success(lang === 'zh' ? `已一键部署「${activeTpl.name}」` : `Deploying ${activeTpl.name}...`)
       setActiveTpl(null)
       navigate(`/services/${res.service.id}`)
     } catch (err: any) {
+      if (err instanceof ApiError && err.dnsCheck) {
+        setDNSHelp(err.dnsCheck)
+        return
+      }
+      setDNSHelp(null)
       toast.error(err?.message || 'Deploy failed')
     } finally {
       setDeploying(false)
@@ -237,7 +246,7 @@ export function TemplatesPage() {
       </div>
 
       {/* Deploy Wizard Dialog */}
-      <Dialog open={!!activeTpl} onOpenChange={(o) => !o && setActiveTpl(null)}>
+      <Dialog open={!!activeTpl} onOpenChange={(o) => !o && !deploying && !dnsHelp && setActiveTpl(null)}>
         <DialogContent className="max-w-lg">
           {activeTpl && (
             <>
@@ -250,82 +259,97 @@ export function TemplatesPage() {
                   {lang === 'zh' ? activeTpl.description_zh : activeTpl.description}
                 </DialogDescription>
               </DialogHeader>
-              <form onSubmit={handleDeploy} className="space-y-3.5">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? '所属项目' : 'Project'}</Label>
-                    <Select value={projectId} onValueChange={setProjectId}>
-                      <SelectTrigger><SelectValue placeholder="Select project" /></SelectTrigger>
-                      <SelectContent>
-                        {projects.map((p) => (
-                          <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? '部署服务器' : 'Target Node'}</Label>
-                    <NodeSelect
-                      nodes={nodes}
-                      value={nodeId}
-                      onValueChange={setNodeId}
-                      placeholder={lang === 'zh' ? '选择部署节点' : 'Select server'}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? '服务名称' : 'Service Name'}</Label>
-                    <Input className="font-mono" value={serviceName} onChange={(e) => setServiceName(e.target.value)} required />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="flex items-center gap-1">
-                      <Globe className="h-3 w-3" /> {lang === 'zh' ? '绑定域名（可选）' : 'Domain (optional)'}
-                    </Label>
-                    <Input className="font-mono" placeholder={`${activeTpl.id}.example.com`} value={domainHost} onChange={(e) => setDomainHost(e.target.value)} />
-                  </div>
-                </div>
-
-                {domainHost && (
-                  <div className="flex items-center justify-between">
-                    <Label>{lang === 'zh' ? '自动签发 Let\'s Encrypt HTTPS 证书' : 'Enable Automatic HTTPS'}</Label>
-                    <Switch checked={httpsEnable} onCheckedChange={setHttpsEnable} />
-                  </div>
-                )}
-
-                {activeTpl.env_fields && activeTpl.env_fields.length > 0 && (
-                  <div className="space-y-2.5 rounded-lg border border-border/70 bg-secondary/30 p-3">
-                    <div className="text-[11px] font-medium text-muted-foreground">
-                      {lang === 'zh' ? '应用环境变量配置' : 'Application Parameters'}
+              <form onSubmit={(e) => { e.preventDefault(); void handleDeploy() }}>
+                <fieldset className="space-y-3.5" disabled={deploying}>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? '所属项目' : 'Project'}</Label>
+                      <Select value={projectId} onValueChange={setProjectId}>
+                        <SelectTrigger><SelectValue placeholder="Select project" /></SelectTrigger>
+                        <SelectContent>
+                          {projects.map((p) => (
+                            <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     </div>
-                    {activeTpl.env_fields.map((f) => (
-                      <div key={f.key} className="space-y-1">
-                        <Label className="font-mono text-[11px]">
-                          {lang === 'zh' ? f.label_zh : f.label} <span className="text-muted-foreground">({f.key})</span>
-                        </Label>
-                        <Input
-                          type={f.secret ? 'password' : 'text'}
-                          className="h-8 font-mono text-xs"
-                          value={envValues[f.key] ?? ''}
-                          onChange={(e) => setEnvValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
-                        />
-                      </div>
-                    ))}
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? '部署服务器' : 'Target Node'}</Label>
+                      <NodeSelect
+                        nodes={nodes}
+                        value={nodeId}
+                        onValueChange={setNodeId}
+                        placeholder={lang === 'zh' ? '选择部署节点' : 'Select server'}
+                      />
+                    </div>
                   </div>
-                )}
 
-                <DialogFooter>
-                  <Button type="submit" disabled={deploying}>
-                    <Rocket className="h-3.5 w-3.5" />
-                    {deploying ? (lang === 'zh' ? '正在创建并部署...' : 'Deploying...') : lang === 'zh' ? '确认并立即部署' : 'Deploy Now'}
-                  </Button>
-                </DialogFooter>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? '服务名称' : 'Service Name'}</Label>
+                      <Input className="font-mono" value={serviceName} onChange={(e) => setServiceName(e.target.value)} required />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="flex items-center gap-1">
+                        <Globe className="h-3 w-3" /> {lang === 'zh' ? '绑定域名（可选）' : 'Domain (optional)'}
+                      </Label>
+                      <Input className="font-mono" placeholder={`${activeTpl.id}.example.com`} value={domainHost} onChange={(e) => setDomainHost(e.target.value)} />
+                      {domainHost && (
+                        <p className="break-all font-mono text-xs text-muted-foreground">
+                          {publicIP ? `${t('nodes.publicIP')} · ${publicIP}` : t('nodes.noPublicIP')}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {domainHost && (
+                    <div className="flex items-center justify-between">
+                      <Label>{lang === 'zh' ? '自动签发 Let\'s Encrypt HTTPS 证书' : 'Enable Automatic HTTPS'}</Label>
+                      <Switch checked={httpsEnable} onCheckedChange={setHttpsEnable} />
+                    </div>
+                  )}
+
+                  {activeTpl.env_fields && activeTpl.env_fields.length > 0 && (
+                    <div className="space-y-2.5 rounded-lg border border-border/70 bg-secondary/30 p-3">
+                      <div className="text-[11px] font-medium text-muted-foreground">
+                        {lang === 'zh' ? '应用环境变量配置' : 'Application Parameters'}
+                      </div>
+                      {activeTpl.env_fields.map((f) => (
+                        <div key={f.key} className="space-y-1">
+                          <Label className="font-mono text-[11px]">
+                            {lang === 'zh' ? f.label_zh : f.label} <span className="text-muted-foreground">({f.key})</span>
+                          </Label>
+                          <Input
+                            type={f.secret ? 'password' : 'text'}
+                            className="h-8 font-mono text-xs"
+                            value={envValues[f.key] ?? ''}
+                            onChange={(e) => setEnvValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <DialogFooter>
+                    <Button type="submit" disabled={deploying}>
+                      <Rocket className="h-3.5 w-3.5" />
+                      {deploying ? (lang === 'zh' ? '正在创建并部署...' : 'Deploying...') : lang === 'zh' ? '确认并立即部署' : 'Deploy Now'}
+                    </Button>
+                  </DialogFooter>
+                </fieldset>
               </form>
             </>
           )}
         </DialogContent>
       </Dialog>
+      <DomainDNSHelp
+        check={dnsHelp}
+        busy={deploying}
+        deploy
+        onClose={() => setDNSHelp(null)}
+        onRetry={() => handleDeploy()}
+        onSkip={() => handleDeploy(true)}
+      />
     </div>
   )
 }

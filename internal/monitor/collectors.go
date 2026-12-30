@@ -2,7 +2,6 @@ package monitor
 
 import (
 	"context"
-	"net"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,7 +20,8 @@ import (
 
 // NodeCollector gathers Host (/proc) and Container (Docker API) metrics on a single machine.
 type NodeCollector struct {
-	docker *docker.Client
+	docker   *docker.Client
+	publicIP publicIPCache
 
 	mu           sync.Mutex
 	prevNetTime  time.Time
@@ -36,6 +36,8 @@ type NodeCollector struct {
 
 type containerIOCounters struct {
 	ts         time.Time
+	cpuTotal   uint64
+	sysCPU     uint64
 	netRx      uint64
 	netTx      uint64
 	blockRead  uint64
@@ -72,7 +74,10 @@ func (nc *NodeCollector) CollectSystemInfo(ctx context.Context) (store.NodeSyste
 			info.DockerVersion = dinfo.ServerVersion
 		}
 	}
-	return info, detectOutboundIP(), dockerAvail
+	if dockerAvail {
+		info.PublicIP = nc.publicIP.get(ctx, detectPublicIP)
+	}
+	return info, info.PublicIP, dockerAvail
 }
 
 // CollectHost reads live CPU, Load, Memory, Swap, Disk, Disk I/O, and Network I/O from the host.
@@ -170,7 +175,7 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 	var outMu sync.Mutex
 
 	// Bound concurrent container stats calls to avoid CPU spikes on low-end VPS
-	sem := make(chan struct{}, 6)
+	sem := make(chan struct{}, 12)
 
 	for _, c := range containers {
 		seen[c.ID] = struct{}{}
@@ -210,6 +215,9 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 				if insp.State.Health != nil {
 					base.Health = insp.State.Health.Status
 				}
+				if base.ServiceID == "" && insp.Config.Labels != nil {
+					base.ServiceID = insp.Config.Labels["tinypass.service_id"]
+				}
 			}
 
 			if snap, err := nc.docker.ContainerStats(cCtx, c.ID); err == nil {
@@ -221,6 +229,18 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 
 				nc.mu.Lock()
 				if prev, ok := nc.prevContainer[c.ID]; ok {
+					// Compute CPU% from consecutive one-shot samples when Docker did not return PreCPUStats
+					if base.CPUPct == 0 && snap.SystemCPUUsage > prev.sysCPU && snap.TotalCPUUsage >= prev.cpuTotal {
+						cpuDelta := float64(snap.TotalCPUUsage - prev.cpuTotal)
+						sysDelta := float64(snap.SystemCPUUsage - prev.sysCPU)
+						onlineCPUs := float64(snap.OnlineCPUs)
+						if onlineCPUs <= 0 {
+							onlineCPUs = 1
+						}
+						if sysDelta > 0 && cpuDelta > 0 {
+							base.CPUPct = round2((cpuDelta / sysDelta) * onlineCPUs * 100.0)
+						}
+					}
 					dt := now.Sub(prev.ts).Seconds()
 					if dt > 0 {
 						if snap.NetRxBytes >= prev.netRx {
@@ -239,6 +259,8 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 				}
 				nc.prevContainer[c.ID] = containerIOCounters{
 					ts:         now,
+					cpuTotal:   snap.TotalCPUUsage,
+					sysCPU:     snap.SystemCPUUsage,
 					netRx:      snap.NetRxBytes,
 					netTx:      snap.NetTxBytes,
 					blockRead:  snap.BlockRead,
@@ -264,18 +286,6 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 	nc.mu.Unlock()
 
 	return out
-}
-
-func detectOutboundIP() string {
-	conn, err := net.DialTimeout("udp", "1.1.1.1:80", 800*time.Millisecond)
-	if err != nil {
-		return "127.0.0.1"
-	}
-	defer conn.Close()
-	if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
-		return addr.IP.String()
-	}
-	return "127.0.0.1"
 }
 
 func round2(v float64) float64 {

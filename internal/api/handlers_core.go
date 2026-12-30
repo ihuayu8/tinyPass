@@ -13,6 +13,7 @@ import (
 
 	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/crypto"
+	"github.com/tinypass/tinypass/internal/netutil"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -352,9 +353,27 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 
 type nodeWithMetrics struct {
 	store.Node
-	LiveMetrics    *store.HostMetric `json:"live_metrics,omitempty"`
-	ContainerCount int               `json:"container_count"`
-	RunningCount   int               `json:"running_containers"`
+	PublicIP        string            `json:"public_ip"`
+	TargetVersion   string            `json:"target_version"`
+	NeedsUpdate     bool              `json:"needs_update"`
+	LiveMetrics     *store.HostMetric `json:"live_metrics,omitempty"`
+	ContainerCount  int               `json:"container_count"`
+	RunningCount    int               `json:"running_containers"`
+	ServiceCount    int               `json:"service_count"`
+	RunningServices int               `json:"running_services"`
+}
+
+func (s *Server) nodeView(n store.Node) nodeWithMetrics {
+	// Keep manual IPv6 addresses in the same canonical form as public_ip.
+	if configured := netutil.PublicIP(n.HostIP); configured != "" {
+		n.HostIP = configured
+	}
+	return nodeWithMetrics{
+		Node:          n,
+		PublicIP:      n.PublicIP(),
+		TargetVersion: s.version,
+		NeedsUpdate:   n.Mode != "local" && isAgentVersionOutdated(n.AgentVersion, s.version),
+	}
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
@@ -365,9 +384,20 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes = store.FilterVisibleNodes(nodes)
 	snap := s.monitor.Snapshot()
+	allServices, _ := s.store.ListAllServices(r.Context(), "")
+	svcTotals := map[string]int{}
+	svcRunning := map[string]int{}
+	for _, sv := range allServices {
+		svcTotals[sv.NodeID]++
+		if sv.Status == "running" {
+			svcRunning[sv.NodeID]++
+		}
+	}
 	out := make([]nodeWithMetrics, 0, len(nodes))
 	for _, n := range nodes {
-		item := nodeWithMetrics{Node: n}
+		item := s.nodeView(n)
+		item.ServiceCount = svcTotals[n.ID]
+		item.RunningServices = svcRunning[n.ID]
 		if hm, ok := snap.Hosts[n.ID]; ok {
 			hmCopy := hm
 			item.LiveMetrics = &hmCopy
@@ -383,6 +413,40 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) resolveAgentServerURL(r *http.Request) string {
+	serverURL := s.cfg.PublicURL
+	if serverURL == "" {
+		scheme := "http"
+		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+			scheme = "https"
+		}
+		serverURL = fmt.Sprintf("%s://%s", scheme, r.Host)
+	}
+	return serverURL
+}
+
+func (s *Server) buildAgentInstallCommand(r *http.Request, plainToken string) string {
+	serverURL := s.resolveAgentServerURL(r)
+	return fmt.Sprintf(
+		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n  %s",
+		serverURL, plainToken, s.cfg.AgentImage,
+	)
+}
+
+func sanitizeNodeLabels(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		l := strings.TrimSpace(item)
+		if l == "" || seen[l] {
+			continue
+		}
+		seen[l] = true
+		out = append(out, l)
+	}
+	return out
 }
 
 func (s *Server) resolveDefaultNodeID(ctx context.Context) (string, error) {
@@ -436,7 +500,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		Mode:      "remote",
 		HostIP:    strings.TrimSpace(req.HostIP),
 		TokenHash: crypto.HashToken(plainToken),
-		Labels:    req.Labels,
+		Labels:    sanitizeNodeLabels(req.Labels),
 		Status:    "offline",
 	}
 	if err := s.store.CreateNode(r.Context(), node); err != nil {
@@ -444,23 +508,11 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	serverURL := s.cfg.PublicURL
-	if serverURL == "" {
-		scheme := "http"
-		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-			scheme = "https"
-		}
-		serverURL = fmt.Sprintf("%s://%s", scheme, r.Host)
-	}
-
-	installCmd := fmt.Sprintf(
-		"docker run -d --name tinypass-agent --restart unless-stopped \\\n  -p 80:80 -p 443:443 \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v /var/lib/tinypass:/var/lib/tinypass \\\n  -e TINYPASS_MODE=agent \\\n  -e TINYPASS_SERVER_URL=%s \\\n  -e TINYPASS_NODE_TOKEN=%s \\\n  %s",
-		serverURL, plainToken, s.cfg.AgentImage,
-	)
+	installCmd := s.buildAgentInstallCommand(r, plainToken)
 
 	s.audit(r, "node.create", "node", node.ID, map[string]any{"name": node.Name, "host_ip": node.HostIP})
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"node":            node,
+		"node":            s.nodeView(*node),
 		"agent_token":     plainToken,
 		"install_command": installCmd,
 	})
@@ -477,7 +529,16 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := s.monitor.Snapshot()
-	item := nodeWithMetrics{Node: *node}
+	svcs, _ := s.store.ListAllServices(r.Context(), node.ID)
+	runningSvcs := 0
+	for _, sv := range svcs {
+		if sv.Status == "running" {
+			runningSvcs++
+		}
+	}
+	item := s.nodeView(*node)
+	item.ServiceCount = len(svcs)
+	item.RunningServices = runningSvcs
 	if hm, ok := snap.Hosts[node.ID]; ok {
 		hmCopy := hm
 		item.LiveMetrics = &hmCopy
@@ -493,6 +554,139 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	existing, err := s.store.GetNodeByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var req struct {
+		Name   string   `json:"name"`
+		HostIP string   `json:"host_ip"`
+		Labels []string `json:"labels"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "node name is required")
+		return
+	}
+	hostIP := strings.TrimSpace(req.HostIP)
+	labels := sanitizeNodeLabels(req.Labels)
+	if err := s.store.UpdateNode(r.Context(), existing.ID, name, hostIP, labels); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, err := s.store.GetNodeByID(r.Context(), existing.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "node.update", "node", existing.ID, map[string]any{"name": name, "host_ip": hostIP, "labels": labels})
+	writeJSON(w, http.StatusOK, s.nodeView(*updated))
+}
+
+func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if id == s.hub.LocalNodeID() {
+		writeErr(w, http.StatusBadRequest, "local control-plane node does not use an agent token")
+		return
+	}
+	node, err := s.store.GetNodeByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	plainToken, err := crypto.RandomToken(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.UpdateNodeTokenHash(r.Context(), node.ID, crypto.HashToken(plainToken)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.DisconnectNode(node.ID, "agent token rotated")
+
+	installCmd := s.buildAgentInstallCommand(r, plainToken)
+	reinstallCmd := "docker rm -f tinypass-agent >/dev/null 2>&1 || true\n" + installCmd
+	s.audit(r, "node.token_rotate", "node", node.ID, map[string]any{"name": node.Name})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":           node.ID,
+		"agent_token":       plainToken,
+		"install_command":   installCmd,
+		"reinstall_command": reinstallCmd,
+	})
+}
+
+func (s *Server) handlePingNode(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if _, err := s.store.GetNodeByID(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	pingCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	rtt, err := s.hub.PingNode(pingCtx, id)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":    id,
+		"online":     true,
+		"latency_ms": rtt,
+	})
+}
+
+func (s *Server) handleSyncNodeRoutes(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if _, err := s.store.GetNodeByID(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if !s.hub.IsNodeOnline(id) {
+		writeErr(w, http.StatusBadGateway, "node is offline")
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := s.hub.SyncNodeRoutes(syncCtx, id); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.audit(r, "node.sync_routes", "node", id, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "synced", "node_id": id})
+}
+
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
 		writeErr(w, http.StatusForbidden, "admin permission required")
@@ -503,10 +697,15 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot delete local control-plane node")
 		return
 	}
+	if svcs, err := s.store.ListAllServices(r.Context(), id); err == nil && len(svcs) > 0 {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("该节点上仍有 %d 个托管服务，请先迁移或删除服务后再移除节点", len(svcs)))
+		return
+	}
 	if err := s.store.DeleteNode(r.Context(), id); err != nil {
 		writeErr(w, http.StatusConflict, "cannot delete node while services are still assigned to it")
 		return
 	}
+	s.hub.DisconnectNode(id, "node deleted")
 	s.audit(r, "node.delete", "node", id, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
@@ -982,29 +1181,35 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "service not found")
 		return
 	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
 		writeErr(w, http.StatusForbidden, "write permission required")
 		return
 	}
-	var req store.Domain
+	var req struct {
+		store.Domain
+		SkipDNSCheck bool `json:"skip_dns_check"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	req.Host = strings.ToLower(strings.TrimSpace(req.Host))
+	req.Host = s.validateDomainBinding(w, r, sv.NodeID, req.Host, req.SkipDNSCheck)
 	if req.Host == "" {
-		writeErr(w, http.StatusBadRequest, "domain host is required")
 		return
 	}
 	req.ServiceID = sv.ID
 	req.NodeID = sv.NodeID
-	if err := s.store.CreateDomain(r.Context(), &req); err != nil {
+	if err := s.store.CreateDomain(r.Context(), &req.Domain); err != nil {
 		writeErr(w, http.StatusConflict, "domain already exists or invalid")
 		return
 	}
 	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
-	s.audit(r, "domain.create", "domain", req.ID, map[string]any{"host": req.Host, "service_id": sv.ID})
-	writeJSON(w, http.StatusCreated, req)
+	s.audit(r, "domain.create", "domain", req.ID, map[string]any{"host": req.Host, "service_id": sv.ID, "skip_dns_check": req.SkipDNSCheck})
+	writeJSON(w, http.StatusCreated, req.Domain)
 }
 
 func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {

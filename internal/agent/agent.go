@@ -156,9 +156,10 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		}
 	}()
 
-	// Heartbeat + 3-tier metrics loop (starts with an immediate heartbeat without blocking conn.Read).
+	// Heartbeat + 3-tier metrics loop (starts with immediate heartbeat & initial metrics sample).
 	go func() {
 		r.sendHeartbeat(connCtx, send)
+		r.sendMetrics(connCtx, send)
 		hbTicker := time.NewTicker(15 * time.Second)
 		mTicker := time.NewTicker(5 * time.Second)
 		defer hbTicker.Stop()
@@ -227,7 +228,7 @@ func (r *Runner) sendHeartbeat(ctx context.Context, send func(hub.Envelope) erro
 }
 
 func (r *Runner) sendMetrics(ctx context.Context, send func(hub.Envelope) error) {
-	mCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	mCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	hm := r.collector.CollectHost(mCtx, "")
 	cms := r.collector.CollectContainers(mCtx, "")
@@ -345,6 +346,10 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			if len(lines) < 100 {
 				lines = append(lines, line)
 			}
+			if p.JobID != "" {
+				raw, _ := json.Marshal(hub.DeployLogPayload{DeploymentID: p.JobID, Line: line})
+				_ = send(hub.Envelope{Type: hub.MsgDeployLog, Payload: raw})
+			}
 		}
 		if err := r.updateSelf(ctx, p.Image, logf); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error(), Lines: lines})
@@ -378,6 +383,31 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		stopCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		if err := r.exec.StopDiscoveredApp(stopCtx, app, env.Type == hub.MsgRemoveAppSource); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgSwarmInspect:
+		sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		info, err := r.exec.Client().InspectSwarmCluster(sCtx)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(info)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgSwarmAction:
+		var req docker.SwarmActionRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		aCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := r.exec.ExecuteSwarmAction(aCtx, req); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}

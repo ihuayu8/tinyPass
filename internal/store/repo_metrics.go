@@ -78,7 +78,11 @@ func (s *Store) InsertContainerMetric(ctx context.Context, m ContainerMetric) er
 			block_read_bps, block_write_bps, pids, status, restart_count
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id, container_id, granularity, ts_sec) DO UPDATE SET
-			cpu_pct = excluded.cpu_pct, mem_bytes = excluded.mem_bytes, mem_pct = excluded.mem_pct`,
+			service_id = CASE WHEN excluded.service_id != '' THEN excluded.service_id ELSE container_metrics.service_id END,
+			cpu_pct = excluded.cpu_pct, mem_bytes = excluded.mem_bytes, mem_limit_bytes = excluded.mem_limit_bytes,
+			mem_pct = excluded.mem_pct, net_rx_bps = excluded.net_rx_bps, net_tx_bps = excluded.net_tx_bps,
+			block_read_bps = excluded.block_read_bps, block_write_bps = excluded.block_write_bps,
+			pids = excluded.pids, status = excluded.status, restart_count = excluded.restart_count`,
 		m.NodeID, m.ServiceID, m.ContainerID, m.ContainerName, m.Timestamp, m.Granularity,
 		m.CPUPct, int64(m.MemBytes), int64(m.MemLimitBytes), m.MemPct, m.NetRxBps, m.NetTxBps,
 		m.BlockReadBps, m.BlockWriteBps, int64(m.PIDs), m.Status, m.RestartCount,

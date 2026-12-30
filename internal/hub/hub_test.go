@@ -83,6 +83,46 @@ func waitForOnline(t *testing.T, h *Hub, nodeID string) {
 	t.Fatalf("node %s did not come online", nodeID)
 }
 
+func TestHeartbeatPublicIP(t *testing.T) {
+	h, st, nodeID, _, _ := setupTestHub(t)
+	ac := &agentConn{nodeID: nodeID, peerIP: "203.0.113.12"}
+	heartbeat := func(hostIP, detectedIP string) *store.Node {
+		t.Helper()
+		raw, err := json.Marshal(HeartbeatPayload{
+			HostIP: hostIP, SystemInfo: store.NodeSystemInfo{PublicIP: detectedIP},
+			DockerAvailable: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.handleAgentMessage(ac, Envelope{Type: MsgHeartbeat, Payload: raw})
+		n, err := st.GetNodeByID(t.Context(), nodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := heartbeat("172.18.0.2", "").PublicIP(); got != ac.peerIP {
+		t.Fatalf("legacy container address should fall back to peer, got %q", got)
+	}
+	if got := heartbeat("172.18.0.2", "203.0.113.22").PublicIP(); got != "203.0.113.22" {
+		t.Fatalf("detected IP should take precedence over peer, got %q", got)
+	}
+	ac.peerIP = ""
+	if got := heartbeat("172.18.0.2", "").PublicIP(); got != "" {
+		t.Fatalf("unexpected public address %q", got)
+	}
+	configured := &store.Node{Name: "configured", Mode: "remote", HostIP: "203.0.113.30"}
+	if err := st.CreateNode(t.Context(), configured); err != nil {
+		t.Fatal(err)
+	}
+	ac.nodeID, nodeID = configured.ID, configured.ID
+	n := heartbeat("172.18.0.2", "203.0.113.22")
+	if n.HostIP != configured.HostIP || n.PublicIP() != configured.HostIP {
+		t.Fatalf("configured IP overwritten by heartbeat: %+v", n)
+	}
+}
+
 func TestCallAgentLegacyPreMigrationVersionFailsFast(t *testing.T) {
 	h, _, nodeID, token, srv := setupTestHub(t)
 	conn := dialTestAgent(t, srv, token, nil)

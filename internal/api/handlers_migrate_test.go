@@ -122,6 +122,101 @@ func TestImportRemoteAppSource(t *testing.T) {
 				len(result.Results) != 1 || !result.Results[0].OK || result.Results[0].Deployment == nil {
 				t.Fatalf("expected queued deployment, got %d %s", rec.Code, rec.Body)
 			}
+			if result.Results[0].Service == nil || result.Results[0].Service.Type != "app" {
+				t.Fatalf("expected migrated service to be Docker Service (type=app), got %+v", result.Results[0].Service)
+			}
 		})
+	}
+}
+
+func TestImportMultiServiceComposeCreatesMultipleDockerServices(t *testing.T) {
+	s, st, _, _, token := setupNodeVisibilityServer(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	node := &store.Node{Name: "remote", Mode: "remote", TokenHash: crypto.HashToken("mock-agent-2")}
+	if err := st.CreateNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	project := &store.Project{Name: "shop", Slug: "shop"}
+	if _, err := st.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	router := s.Router()
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	header := http.Header{}
+	header.Set("Authorization", "Bearer mock-agent-2")
+	header.Set(hub.HeaderAgentCapabilities, strings.Join(hub.AgentCapabilities(), ","))
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/agent/ws", &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+
+	read := func(want string) hub.Envelope {
+		t.Helper()
+		var msg hub.Envelope
+		if err := wsjson.Read(ctx, conn, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type != want {
+			t.Fatalf("Agent received %q, want %q", msg.Type, want)
+		}
+		return msg
+	}
+	reply := func(msg hub.Envelope, data json.RawMessage) {
+		t.Helper()
+		payload, _ := json.Marshal(hub.CommandResultPayload{OK: true, Data: data})
+		if err := wsjson.Write(ctx, conn, hub.Envelope{Type: hub.MsgCommandResult, RequestID: msg.RequestID, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	read(hub.MsgSyncRoutes)
+	body := `{"project_id":"` + project.ID + `","items":[{"key":"compose:shop"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/"+node.ID+"/migrate/import", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(rec, req)
+	}()
+
+	composeYAML := "services:\n  db:\n    image: postgres:16\n  web:\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n"
+	appsPayload, _ := json.Marshal([]map[string]any{{
+		"key":           "compose:shop",
+		"name":          "shop",
+		"kind":          "compose",
+		"service_count": 2,
+		"compose_yaml":  composeYAML,
+		"containers":    []map[string]any{{"id": "c1", "service": "db"}, {"id": "c2", "service": "web"}},
+	}})
+	reply(read(hub.MsgDiscoverApps), appsPayload)
+	reply(read(hub.MsgStopAppSource), nil)
+
+	select {
+	case <-ctx.Done():
+		t.Fatal("import did not finish")
+	case <-done:
+	}
+
+	var resp struct {
+		Results []migrateImportResult `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(resp.Results) != 1 || !resp.Results[0].OK {
+		t.Fatalf("unexpected result: %+v", resp.Results)
+	}
+	if len(resp.Results[0].Services) != 2 || len(resp.Results[0].Deployments) != 2 {
+		t.Fatalf("expected 2 Docker Services & 2 deployments, got services=%d deps=%d", len(resp.Results[0].Services), len(resp.Results[0].Deployments))
+	}
+	for _, sv := range resp.Results[0].Services {
+		if sv.Type != "app" || sv.SourceType != "image" {
+			t.Fatalf("expected Docker Service (type=app), got %+v", sv)
+		}
 	}
 }

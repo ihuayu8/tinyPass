@@ -356,3 +356,305 @@ func TestDiscoveredAppHydrateSourceMetaAfterJSONRoundTrip(t *testing.T) {
 		t.Fatalf("swarm hydration failed: %+v", decoded[2])
 	}
 }
+
+func TestBuildContainerAppDeduplicatesDualStackPortsAndPreservesLiveAndBindFallbacks(t *testing.T) {
+	var info ContainerFullInspect
+	info.ID = "dualstack001"
+	info.Name = "/web-app"
+	info.State.Status = "running"
+	info.State.Running = true
+	info.Config.Image = "nginx:alpine"
+	// Dual-stack IPv4 + IPv6 binding for the same port 8080->80/tcp, plus an ephemeral port 443->"" resolved via NetworkSettings.Ports,
+	// plus a PublishAllPorts (-P) port 9090 only present in NetworkSettings.Ports.
+	info.HostConfig.PortBindings = map[string][]struct {
+		HostIP   string `json:"HostIp"`
+		HostPort string `json:"HostPort"`
+	}{
+		"80/tcp": {
+			{HostIP: "0.0.0.0", HostPort: "8080"},
+			{HostIP: "::", HostPort: "8080"},
+		},
+		"443/tcp": {
+			{HostIP: "", HostPort: ""},
+		},
+	}
+	info.NetworkSettings.Ports = map[string][]struct {
+		HostIP   string `json:"HostIp"`
+		HostPort string `json:"HostPort"`
+	}{
+		"80/tcp": {
+			{HostIP: "0.0.0.0", HostPort: "8080"},
+			{HostIP: "::", HostPort: "8080"},
+		},
+		"443/tcp": {
+			{HostIP: "0.0.0.0", HostPort: "32443"},
+			{HostIP: "::", HostPort: "32443"},
+		},
+		"9090/tcp": {
+			{HostIP: "0.0.0.0", HostPort: "39090"},
+		},
+	}
+	// Volumes provided via HostConfig.Binds and HostConfig.Mounts (when info.Mounts is empty)
+	info.HostConfig.Binds = []string{
+		"app-data:/var/lib/app",
+		"/opt/app/config.yml:/etc/app/config.yml:ro",
+	}
+	info.HostConfig.Mounts = append(info.HostConfig.Mounts, struct {
+		Type     string `json:"Type"`
+		Source   string `json:"Source"`
+		Target   string `json:"Target"`
+		ReadOnly bool   `json:"ReadOnly"`
+	}{Type: "bind", Source: "/opt/app/logs", Target: "/var/log/app", ReadOnly: false})
+
+	app := buildContainerApp(ContainerSummary{ID: info.ID, Names: []string{"/web-app"}}, &info)
+	if len(app.Ports) != 3 {
+		t.Fatalf("expected 3 deduplicated ports (8080, 32443, 39090), got %+v", app.Ports)
+	}
+	portMap := map[int]int{}
+	for _, p := range app.Ports {
+		portMap[p.ContainerPort] = p.HostPort
+	}
+	if portMap[80] != 8080 || portMap[443] != 32443 || portMap[9090] != 39090 {
+		t.Fatalf("unexpected resolved ports: %+v", app.Ports)
+	}
+
+	if len(app.Volumes) != 3 {
+		t.Fatalf("expected 3 mounts from HostConfig.Mounts + HostConfig.Binds, got %+v", app.Volumes)
+	}
+	volByTarget := map[string]struct {
+		typ string
+		src string
+		ro  bool
+	}{}
+	for _, v := range app.Volumes {
+		volByTarget[v.Target] = struct {
+			typ string
+			src string
+			ro  bool
+		}{v.Type, v.Source, v.ReadOnly}
+	}
+	if got := volByTarget["/var/lib/app"]; got.typ != "volume" || got.src != "app-data" || got.ro {
+		t.Fatalf("unexpected named volume from Binds: %+v", got)
+	}
+	if got := volByTarget["/etc/app/config.yml"]; got.typ != "bind" || got.src != "/opt/app/config.yml" || !got.ro {
+		t.Fatalf("unexpected ro bind from Binds: %+v", got)
+	}
+	if got := volByTarget["/var/log/app"]; got.typ != "bind" || got.src != "/opt/app/logs" || got.ro {
+		t.Fatalf("unexpected bind from HostConfig.Mounts: %+v", got)
+	}
+
+	svc := ServiceFromDiscoveredApp(app, "p1", "e1", "n1", "web-app")
+	if len(svc.Ports) != 3 || len(svc.Volumes) != 3 {
+		t.Fatalf("ServiceFromDiscoveredApp must keep all ports and volumes: ports=%+v volumes=%+v", svc.Ports, svc.Volumes)
+	}
+}
+
+func TestComposeMigrationPreservesVolumesAndDeduplicatesDualStackPortsOnService(t *testing.T) {
+	var info ContainerFullInspect
+	info.ID = "cmp-web-1"
+	info.Name = "/portal-web-1"
+	info.State.Status = "running"
+	info.Config.Image = "nginx:1.27"
+	info.Config.Labels = map[string]string{
+		"com.docker.compose.project": "portal",
+		"com.docker.compose.service": "web",
+	}
+	info.HostConfig.PortBindings = map[string][]struct {
+		HostIP   string `json:"HostIp"`
+		HostPort string `json:"HostPort"`
+	}{
+		"80/tcp": {
+			{HostIP: "0.0.0.0", HostPort: "8080"},
+			{HostIP: "::", HostPort: "8080"},
+		},
+		"8443/tcp": {
+			{HostIP: "::1", HostPort: "8443"},
+		},
+	}
+	info.HostConfig.Binds = []string{
+		"portal_uploads:/uploads",
+		"/srv/portal/nginx.conf:/etc/nginx/nginx.conf:ro",
+	}
+
+	cs := []ContainerSummary{{ID: info.ID, Names: []string{info.Name}, Image: info.Config.Image, Labels: info.Config.Labels}}
+	app, err := buildComposeApp(context.Background(), nil, "portal", cs, func(string) (*ContainerFullInspect, error) {
+		return &info, nil
+	})
+	if err != nil {
+		t.Fatalf("buildComposeApp: %v", err)
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(app.ComposeYAML), &parsed); err != nil {
+		t.Fatalf("invalid compose yaml: %v\n%s", err, app.ComposeYAML)
+	}
+	web := parsed["services"].(map[string]any)["web"].(map[string]any)
+	yamlPorts := web["ports"].([]any)
+	if len(yamlPorts) != 2 || yamlPorts[0] != "8080:80" || yamlPorts[1] != "[::1]:8443:8443" {
+		t.Fatalf("expected deduplicated dual-stack ports + bracketed IPv6 in YAML, got %+v", yamlPorts)
+	}
+	yamlVols := web["volumes"].([]any)
+	if len(yamlVols) != 2 {
+		t.Fatalf("expected 2 volumes in compose YAML, got %+v", yamlVols)
+	}
+
+	svc := ServiceFromDiscoveredApp(app, "p1", "e1", "n1", "portal")
+	if svc.Type != "app" || svc.SourceType != "image" {
+		t.Fatalf("expected compose app migrated as Docker Service (type=app, source=image), got type=%q source=%q", svc.Type, svc.SourceType)
+	}
+	if svc.Image != "nginx:1.27" {
+		t.Fatalf("expected image nginx:1.27, got %q", svc.Image)
+	}
+	if len(svc.Ports) != 2 {
+		t.Fatalf("expected migrated service.Ports preserved (2), got %+v", svc.Ports)
+	}
+	if len(svc.Volumes) != 2 {
+		t.Fatalf("expected migrated service.Volumes preserved (2), got %+v", svc.Volumes)
+	}
+}
+
+func TestServicesFromMultiServiceComposeConvertsAllToDockerServices(t *testing.T) {
+	mkInfo := func(id, name, subSvc, img string, env []string, hostPort string, cPort string, volName, volDst string) *ContainerFullInspect {
+		var info ContainerFullInspect
+		info.ID = id
+		info.Name = "/" + name
+		info.State.Status = "running"
+		info.State.Running = true
+		info.Config.Image = img
+		info.Config.Env = env
+		info.Config.WorkingDir = "/app"
+		info.Config.Labels = map[string]string{
+			"com.docker.compose.project": "shop",
+			"com.docker.compose.service": subSvc,
+			"app.tier":                   subSvc,
+		}
+		info.HostConfig.RestartPolicy.Name = "unless-stopped"
+		info.HostConfig.Memory = 512 * 1024 * 1024
+		info.HostConfig.NanoCpus = 1_500_000_000
+		if hostPort != "" && cPort != "" {
+			info.HostConfig.PortBindings = map[string][]struct {
+				HostIP   string `json:"HostIp"`
+				HostPort string `json:"HostPort"`
+			}{
+				cPort + "/tcp": {{HostPort: hostPort}},
+			}
+		}
+		if volName != "" {
+			info.Mounts = append(info.Mounts, struct {
+				Type        string `json:"Type"`
+				Name        string `json:"Name"`
+				Source      string `json:"Source"`
+				Destination string `json:"Destination"`
+				RW          bool   `json:"RW"`
+			}{Type: "volume", Name: volName, Destination: volDst, RW: true})
+		}
+		return &info
+	}
+	infos := map[string]*ContainerFullInspect{
+		"c-db":  mkInfo("c-db", "shop-db-1", "db", "postgres:16", []string{"POSTGRES_PASSWORD=secret"}, "15432", "5432", "shop_pgdata", "/var/lib/postgresql/data"),
+		"c-web": mkInfo("c-web", "shop-web-1", "web", "ghcr.io/shop/web:1.0", []string{"DATABASE_URL=postgres://db:5432/shop"}, "8080", "80", "", ""),
+	}
+	cs := []ContainerSummary{
+		{ID: "c-db", Names: []string{"/shop-db-1"}, Image: "postgres:16", Labels: infos["c-db"].Config.Labels},
+		{ID: "c-web", Names: []string{"/shop-web-1"}, Image: "ghcr.io/shop/web:1.0", Labels: infos["c-web"].Config.Labels},
+	}
+	app, err := buildComposeApp(context.Background(), nil, "shop", cs, func(id string) (*ContainerFullInspect, error) {
+		return infos[id], nil
+	})
+	if err != nil {
+		t.Fatalf("buildComposeApp: %v", err)
+	}
+
+	svcs := ServicesFromDiscoveredApp(app, "proj-1", "env-1", "node-1", "shop")
+	if len(svcs) != 2 {
+		t.Fatalf("expected 2 Docker Services from 2-service compose stack, got %d", len(svcs))
+	}
+	dbSvc, webSvc := svcs[0], svcs[1]
+	if dbSvc.Name != "shop-db" || webSvc.Name != "shop-web" {
+		t.Fatalf("unexpected service names: %q, %q", dbSvc.Name, webSvc.Name)
+	}
+	for _, sv := range svcs {
+		if sv.Type != "app" || sv.SourceType != "image" {
+			t.Fatalf("every migrated service must be a Docker Service (type=app), got %+v", sv)
+		}
+		if sv.CustomLabels["tinypass.stack_network"] != "tp-stack-shop" {
+			t.Fatalf("expected shared stack overlay network tp-stack-shop, got %+v", sv.CustomLabels)
+		}
+	}
+	if dbSvc.CustomLabels["tinypass.stack_alias"] != "db" || webSvc.CustomLabels["tinypass.stack_alias"] != "web" {
+		t.Fatalf("expected original compose service DNS aliases preserved: db=%+v web=%+v", dbSvc.CustomLabels, webSvc.CustomLabels)
+	}
+	if dbSvc.Image != "postgres:16" || dbSvc.MemLimitMB != 512 || dbSvc.CPULimit != 1.5 {
+		t.Fatalf("unexpected db runtime config: %+v", dbSvc)
+	}
+	if len(dbSvc.Volumes) != 1 || dbSvc.Volumes[0].Source != "shop_pgdata" || dbSvc.Volumes[0].Target != "/var/lib/postgresql/data" {
+		t.Fatalf("expected external volume name restored on db service, got %+v", dbSvc.Volumes)
+	}
+	if len(dbSvc.Ports) != 1 || dbSvc.Ports[0].HostPort != 15432 || dbSvc.Ports[0].ContainerPort != 5432 {
+		t.Fatalf("expected db ports restored, got %+v", dbSvc.Ports)
+	}
+	if len(webSvc.Ports) != 1 || webSvc.Ports[0].HostPort != 8080 || webSvc.Ports[0].ContainerPort != 80 {
+		t.Fatalf("expected web ports restored, got %+v", webSvc.Ports)
+	}
+}
+
+func TestParseSwarmCommand(t *testing.T) {
+	direct := parseSwarmCommand("exec '/docker-entrypoint.sh' 'nginx' '-g' 'daemon off;'")
+	wantDirect := []string{"/docker-entrypoint.sh", "nginx", "-g", "daemon off;"}
+	if len(direct) != len(wantDirect) {
+		t.Fatalf("parseSwarmCommand direct = %#v, want %#v", direct, wantDirect)
+	}
+	for i := range wantDirect {
+		if direct[i] != wantDirect[i] {
+			t.Fatalf("direct[%d] = %q, want %q", i, direct[i], wantDirect[i])
+		}
+	}
+
+	escaped := parseSwarmCommand("exec '/bin/echo' 'it'\\''s ok'")
+	if len(escaped) != 2 || escaped[0] != "/bin/echo" || escaped[1] != "it's ok" {
+		t.Fatalf("parseSwarmCommand escaped = %#v", escaped)
+	}
+
+	shell := parseSwarmCommand("npm start && echo done")
+	if len(shell) != 3 || shell[0] != "/bin/sh" || shell[1] != "-c" || shell[2] != "npm start && echo done" {
+		t.Fatalf("parseSwarmCommand shell = %#v", shell)
+	}
+}
+
+func TestBuildSwarmAppResolvesEndpointPortsAndSkipsTmpfs(t *testing.T) {
+	spec := map[string]any{
+		"Name": "edge-proxy",
+		"TaskTemplate": map[string]any{
+			"ContainerSpec": map[string]any{
+				"Image": "caddy:2",
+				"Mounts": []any{
+					map[string]any{"Type": "volume", "Source": "caddy-data", "Target": "/data"},
+					map[string]any{"Type": "tmpfs", "Target": "/tmp/cache"},
+				},
+			},
+		},
+		"EndpointSpec": map[string]any{
+			"Ports": []any{
+				map[string]any{"Protocol": "tcp", "TargetPort": float64(80), "PublishMode": "ingress"},
+			},
+		},
+	}
+	endpoint := map[string]any{
+		"Ports": []any{
+			map[string]any{"Protocol": "tcp", "TargetPort": float64(80), "PublishedPort": float64(30080), "PublishMode": "ingress"},
+		},
+	}
+	app := buildSwarmApp(context.Background(), &Client{}, SwarmServiceSummary{ID: "sw1", Spec: spec, Endpoint: endpoint})
+	if app == nil {
+		t.Fatal("expected app")
+	}
+	if len(app.Ports) != 1 || app.Ports[0].HostPort != 30080 || app.Ports[0].ContainerPort != 80 {
+		t.Fatalf("expected live Endpoint.Ports resolved to 30080->80, got %+v", app.Ports)
+	}
+	if len(app.Volumes) != 1 || app.Volumes[0].Type != "volume" || app.Volumes[0].Source != "caddy-data" {
+		t.Fatalf("expected tmpfs skipped and volume kept, got %+v", app.Volumes)
+	}
+	if len(app.Warnings) == 0 {
+		t.Fatalf("expected warning for skipped tmpfs mount")
+	}
+}

@@ -1,10 +1,63 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Check, Copy, Cpu, Loader2, Plus, RefreshCw, Server, Terminal, Trash2, Wrench } from 'lucide-react'
-import { api, type HostMetric, type NodeItem } from '@/lib/api'
-import { formatBytes, formatRate, formatRelativeTime, formatUptime } from '@/lib/utils'
+import {
+  Activity,
+  ArrowRightLeft,
+  ArrowUpRight,
+  Box,
+  Check,
+  Copy,
+  Cpu,
+  DownloadCloud,
+  KeyRound,
+  Layers,
+  Loader2,
+  Network,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Rocket,
+  RotateCw,
+  Route,
+  Search,
+  Server,
+  ShieldAlert,
+  Square,
+  Tag,
+  Terminal,
+  Trash2,
+  Wifi,
+  Wrench,
+} from 'lucide-react'
+import {
+  api,
+  type AgentUpdateJob,
+  type ContainerMetric,
+  type HostMetric,
+  type NodeItem,
+  type Service,
+} from '@/lib/api'
+import { cn, formatBytes, formatRate, formatRelativeTime, formatUptime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, MetricBar, StatusDot, Textarea } from '@/components/ui/primitives'
+import { getNodeLoadMeta } from '@/components/NodeSelect'
+import { AgentUpdateProgressCard } from '@/components/AgentUpdateProgressCard'
+import { NodeSwarmPanel } from '@/components/NodeSwarmPanel'
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Input,
+  Label,
+  MetricBar,
+  StatusDot,
+  Textarea,
+} from '@/components/ui/primitives'
 import {
   Dialog,
   DialogContent,
@@ -13,6 +66,12 @@ import {
   DialogHeader,
   DialogTitle,
   DialogTrigger,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
   Tabs,
   TabsContent,
   TabsList,
@@ -20,22 +79,34 @@ import {
 } from '@/components/ui/overlays'
 import { TelemetryAreaChart } from '@/components/Charts'
 
+const METRIC_RANGES = ['15m', '1h', '6h', '24h', '7d'] as const
+
 export function NodesPage() {
   const { lang, t, statusLabel } = useI18n()
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [loaded, setLoaded] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [selectedId, setSelectedId] = useState<string>('')
+  const [detailTab, setDetailTab] = useState('metrics')
+  const [metricRange, setMetricRange] = useState<string>('1h')
   const [hostSeries, setHostSeries] = useState<HostMetric[]>([])
-  const [createOpen, setCreateOpen] = useState(false)
+  const [nodeServices, setNodeServices] = useState<Service[]>([])
+  const [nodeContainers, setNodeContainers] = useState<ContainerMetric[]>([])
+  const [loadingDetail, setLoadingDetail] = useState(false)
 
-  // Manual command form
+  // Search & filter
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
+  const [labelFilter, setLabelFilter] = useState<string>('')
+
+  // Add remote node dialog
+  const [createOpen, setCreateOpen] = useState(false)
   const [name, setName] = useState('')
   const [hostIP, setHostIP] = useState('')
   const [labelsText, setLabelsText] = useState('edge,production')
   const [installCmd, setInstallCmd] = useState('')
   const [copied, setCopied] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [updatingNodeId, setUpdatingNodeId] = useState('')
 
   // SSH one-click install form
   const [sshName, setSshName] = useState('')
@@ -47,7 +118,37 @@ export function NodesPage() {
   const [sshOutput, setSshOutput] = useState('')
   const [sshRunning, setSshRunning] = useState(false)
 
-  const loadNodes = async () => {
+  // Edit node dialog
+  const [editNode, setEditNode] = useState<NodeItem | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editHostIP, setEditHostIP] = useState('')
+  const [editLabels, setEditLabels] = useState('')
+  const [savingEdit, setSavingEdit] = useState(false)
+
+  // Rotate token dialog
+  const [rotateNode, setRotateNode] = useState<NodeItem | null>(null)
+  const [rotatingToken, setRotatingToken] = useState(false)
+  const [rotatedCmd, setRotatedCmd] = useState('')
+  const [copiedRotated, setCopiedRotated] = useState(false)
+
+  // Delete node dialog
+  const [deleteNodeTarget, setDeleteNodeTarget] = useState<NodeItem | null>(null)
+  const [deletingNode, setDeletingNode] = useState(false)
+
+  // Per-node action states
+  const [pingingNodeId, setPingingNodeId] = useState('')
+  const [nodeLatencies, setNodeLatencies] = useState<Record<string, number>>({})
+  const [syncingNodeId, setSyncingNodeId] = useState('')
+  const [pruningNodeId, setPruningNodeId] = useState('')
+  const [svcActionId, setSvcActionId] = useState('')
+
+  // Batch & tracked Agent updates
+  const [updateJob, setUpdateJob] = useState<AgentUpdateJob | null>(null)
+  const [updateJobDismissedId, setUpdateJobDismissedId] = useState('')
+  const [startingBatchUpdate, setStartingBatchUpdate] = useState(false)
+
+  const loadNodes = async (showSpinner = false) => {
+    if (showSpinner) setRefreshing(true)
     try {
       const list = await api.listNodes()
       setNodes(list)
@@ -56,19 +157,153 @@ export function NodesPage() {
       toast.error(err?.message || 'Failed to load servers')
     } finally {
       setLoaded(true)
+      if (showSpinner) setRefreshing(false)
     }
   }
 
+  const loadNodeDetail = async (nodeId: string, range: string) => {
+    if (!nodeId) return
+    setLoadingDetail(true)
+    try {
+      const [hm, svcs, cm] = await Promise.all([
+        api.hostMetrics(nodeId, range).catch(() => ({ node_id: nodeId, points: [] as HostMetric[] })),
+        api.listServices({ node_id: nodeId }).catch(() => [] as Service[]),
+        api.containerMetrics({ node_id: nodeId, range }).catch(() => ({ containers: [] as ContainerMetric[], series: [] })),
+      ])
+      setHostSeries(hm.points ?? [])
+      setNodeServices(svcs ?? [])
+      setNodeContainers(cm.containers ?? [])
+    } finally {
+      setLoadingDetail(false)
+    }
+  }
+
+  // Initial load + periodic refresh
   useEffect(() => {
     loadNodes()
-    const timer = setInterval(loadNodes, 8000)
+    api
+      .getAgentUpdateStatus()
+      .then((res) => {
+        if (res.job && res.job.status === 'running') {
+          setUpdateJob(res.job)
+        }
+      })
+      .catch(() => {})
+    const timer = setInterval(() => loadNodes(false), 8000)
     return () => clearInterval(timer)
   }, [])
 
+  // Poll active batch Agent update job every 2s until finished
   useEffect(() => {
-    if (!selectedId) return
-    api.hostMetrics(selectedId, '1h').then((r) => setHostSeries(r.points)).catch(() => {})
-  }, [selectedId])
+    if (!updateJob || updateJob.status !== 'running') return
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.getAgentUpdateStatus(updateJob.id)
+        if (res.job) {
+          setUpdateJob(res.job)
+          if (res.job.status !== 'running') {
+            loadNodes(false)
+          }
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [updateJob?.id, updateJob?.status])
+
+  useEffect(() => {
+    if (!selectedId) {
+      setHostSeries([])
+      setNodeServices([])
+      setNodeContainers([])
+      return
+    }
+    loadNodeDetail(selectedId, metricRange)
+  }, [selectedId, metricRange])
+
+  // Aggregate cluster metrics
+  const clusterStats = useMemo(() => {
+    let online = 0
+    let totalCores = 0
+    let totalMem = 0
+    let cpuSum = 0
+    let memSum = 0
+    let sampled = 0
+    let totalServices = 0
+    let runningServices = 0
+    let totalContainers = 0
+    let runningContainers = 0
+    let outdated = 0
+    const loadCounts = { low: 0, medium: 0, high: 0, offline: 0 }
+
+    for (const n of nodes) {
+      if (n.status === 'online') online++
+      totalCores += n.system_info?.cpu_cores || 0
+      totalMem += n.system_info?.mem_total_bytes || 0
+      totalServices += n.service_count ?? 0
+      runningServices += n.running_services ?? 0
+      totalContainers += n.container_count ?? 0
+      runningContainers += n.running_containers ?? 0
+      if (n.mode !== 'local' && n.needs_update) outdated++
+      if (n.live_metrics) {
+        cpuSum += n.live_metrics.cpu_pct || 0
+        memSum += n.live_metrics.mem_pct || 0
+        sampled++
+      }
+      const meta = getNodeLoadMeta(n, lang)
+      if (meta.level === 'low' || meta.level === 'unknown') loadCounts.low++
+      else if (meta.level === 'medium') loadCounts.medium++
+      else if (meta.level === 'high') loadCounts.high++
+      else loadCounts.offline++
+    }
+    return {
+      total: nodes.length,
+      online,
+      totalCores,
+      totalMem,
+      avgCPU: sampled > 0 ? cpuSum / sampled : 0,
+      avgMem: sampled > 0 ? memSum / sampled : 0,
+      totalServices,
+      runningServices,
+      totalContainers,
+      runningContainers,
+      outdated,
+      loadCounts,
+    }
+  }, [nodes, lang])
+
+  const allLabels = useMemo(() => {
+    const set = new Set<string>()
+    for (const n of nodes) {
+      for (const l of n.labels ?? []) {
+        if (l) set.add(l)
+      }
+    }
+    return Array.from(set).sort()
+  }, [nodes])
+
+  const filteredNodes = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return nodes.filter((n) => {
+      if (statusFilter === 'online' && n.status !== 'online') return false
+      if (statusFilter === 'offline' && n.status === 'online') return false
+      if (labelFilter && !(n.labels ?? []).includes(labelFilter)) return false
+      if (!q) return true
+      return (
+        n.name.toLowerCase().includes(q) ||
+        (n.host_ip || '').toLowerCase().includes(q) ||
+        (n.public_ip || '').toLowerCase().includes(q) ||
+        (n.agent_version || '').toLowerCase().includes(q) ||
+        (n.labels ?? []).some((l) => l.toLowerCase().includes(q))
+      )
+    })
+  }, [nodes, search, statusFilter, labelFilter])
+
+  const selectedNode = nodes.find((n) => n.id === selectedId) ?? filteredNodes[0] ?? nodes[0]
+  const hasRemoteNodes = nodes.some((n) => n.mode !== 'local')
+  const isUpdatingCluster = updateJob?.status === 'running'
+  const showUpdateCard = !!updateJob && updateJob.id !== updateJobDismissedId
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -118,184 +353,465 @@ export function NodesPage() {
     setTimeout(() => setCopied(false), 2000)
   }
 
-  const handleUpdateAgent = async (node: NodeItem) => {
-    if (!confirm(`${t('nodes.confirmUpdateAgent')} (${node.name})`)) return
-    setUpdatingNodeId(node.id)
+  const handleStartBatchUpdate = async (nodeIds?: string[], force = false) => {
+    setStartingBatchUpdate(true)
     try {
-      await api.updateNodeAgent(node.id)
-      toast.success(t('nodes.agentUpdateSent'))
-      // Agent restarts its own container; refresh soon and rely on polling to pick up the new version.
-      setTimeout(() => { loadNodes() }, 4000)
-      setTimeout(() => { loadNodes() }, 10000)
+      const job = await api.startBatchAgentUpdate({ node_ids: nodeIds, force })
+      setUpdateJob(job)
+      setUpdateJobDismissedId('')
+      if (job.updating > 0) {
+        toast.success(
+          lang === 'zh'
+            ? `已启动版本更新任务，共 ${job.updating} 个节点正在升级`
+            : `Started Agent update for ${job.updating} node(s)`,
+        )
+      } else if (job.up_to_date > 0 && job.skipped === 0) {
+        toast.success(lang === 'zh' ? '校验完成：所有在线节点均已是最新版本' : 'All online agents are already up to date')
+      } else if (job.total === 0) {
+        toast.info(lang === 'zh' ? '暂无可更新的远端 Agent 节点' : 'No remote agent nodes to update')
+      }
     } catch (err: any) {
       toast.error(`${t('nodes.agentUpdateFailed')}: ${err?.message || ''}`)
     } finally {
-      setUpdatingNodeId('')
+      setStartingBatchUpdate(false)
+    }
+  }
+
+  const openEditNode = (node: NodeItem) => {
+    setEditNode(node)
+    setEditName(node.name)
+    setEditHostIP(node.host_ip === node.public_ip ? node.host_ip : '')
+    setEditLabels((node.labels ?? []).join(', '))
+  }
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!editNode) return
+    setSavingEdit(true)
+    try {
+      const labels = editLabels.split(',').map((s) => s.trim()).filter(Boolean)
+      // Keep a legacy SSH host separate from the public address shown in the form.
+      const previousHost = editNode.host_ip === editNode.public_ip ? '' : editNode.host_ip
+      await api.updateNode(editNode.id, { name: editName.trim(), host_ip: editHostIP.trim() || previousHost, labels })
+      toast.success(lang === 'zh' ? '节点配置已更新' : 'Server settings updated')
+      setEditNode(null)
+      await loadNodes()
+    } catch (err: any) {
+      toast.error(err?.message || 'Update failed')
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleRotateToken = async () => {
+    if (!rotateNode) return
+    setRotatingToken(true)
+    try {
+      const res = await api.rotateNodeToken(rotateNode.id)
+      setRotatedCmd(res.reinstall_command)
+      toast.success(lang === 'zh' ? '令牌已重置，旧连接已断开，请使用下方命令重新接入' : 'Token rotated; run the command to reconnect')
+      await loadNodes()
+    } catch (err: any) {
+      toast.error(err?.message || 'Rotate token failed')
+    } finally {
+      setRotatingToken(false)
+    }
+  }
+
+  const handlePing = async (node: NodeItem) => {
+    setPingingNodeId(node.id)
+    try {
+      const res = await api.pingNode(node.id)
+      setNodeLatencies((prev) => ({ ...prev, [node.id]: res.latency_ms }))
+      toast.success(lang === 'zh' ? `${node.name} 连通正常，延迟 ${res.latency_ms} ms` : `${node.name} reachable (${res.latency_ms} ms)`)
+    } catch (err: any) {
+      toast.error(`${node.name}: ${err?.message || 'Ping failed'}`)
+    } finally {
+      setPingingNodeId('')
+    }
+  }
+
+  const handleSyncRoutes = async (node: NodeItem) => {
+    setSyncingNodeId(node.id)
+    try {
+      await api.syncNodeRoutes(node.id)
+      toast.success(lang === 'zh' ? `已向 ${node.name} 重新同步反代路由` : `Routes synced to ${node.name}`)
+    } catch (err: any) {
+      toast.error(err?.message || 'Sync routes failed')
+    } finally {
+      setSyncingNodeId('')
     }
   }
 
   const handlePrune = async (node: NodeItem) => {
+    setPruningNodeId(node.id)
     try {
       const res = await api.pruneNode(node.id)
-      toast.success(`${t('nodes.toastPruned')} ${formatBytes(res.space_reclaimed)}`)
+      toast.success(
+        lang === 'zh'
+          ? `已清理 ${node.name}：移除 ${res.containers_deleted} 容器、${res.images_deleted} 镜像，释放 ${formatBytes(res.space_reclaimed)}`
+          : `Pruned ${node.name}: ${res.containers_deleted} containers, ${res.images_deleted} images, reclaimed ${formatBytes(res.space_reclaimed)}`,
+      )
     } catch (err: any) {
       toast.error(err?.message || 'Prune failed')
+    } finally {
+      setPruningNodeId('')
     }
   }
 
-  const handleDelete = async (node: NodeItem) => {
-    if (!confirm(`${t('nodes.confirmDelete')} (${node.name})`)) return
+  const handleConfirmDelete = async () => {
+    if (!deleteNodeTarget) return
+    setDeletingNode(true)
     try {
-      await api.deleteNode(node.id)
+      await api.deleteNode(deleteNodeTarget.id)
       toast.success(t('nodes.toastDeleted'))
-      if (selectedId === node.id) setSelectedId('')
+      if (selectedId === deleteNodeTarget.id) setSelectedId('')
+      setDeleteNodeTarget(null)
       await loadNodes()
     } catch (err: any) {
       toast.error(err?.message || 'Delete failed')
+    } finally {
+      setDeletingNode(false)
     }
   }
 
-  const selectedNode = nodes.find((n) => n.id === selectedId) ?? nodes[0]
+  const handleQuickServiceAction = async (svc: Service, action: 'start' | 'stop' | 'restart' | 'deploy') => {
+    setSvcActionId(`${svc.id}:${action}`)
+    try {
+      if (action === 'deploy') {
+        await api.deployService(svc.id)
+        toast.success(lang === 'zh' ? `已提交「${svc.name}」部署任务` : `Deployment queued for ${svc.name}`)
+      } else {
+        await api.serviceAction(svc.id, action)
+        toast.success(lang === 'zh' ? `已对「${svc.name}」执行 ${action}` : `Executed ${action} on ${svc.name}`)
+      }
+      if (selectedNode) await loadNodeDetail(selectedNode.id, metricRange)
+      await loadNodes(false)
+    } catch (err: any) {
+      toast.error(err?.message || 'Service action failed')
+    } finally {
+      setSvcActionId('')
+    }
+  }
 
   return (
     <div className="space-y-6">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t('nodes.title')}</h1>
           <p className="text-xs text-muted-foreground mt-1">{t('nodes.subtitle')}</p>
         </div>
 
-        <Dialog
-          open={createOpen}
-          onOpenChange={(open) => {
-            setCreateOpen(open)
-            if (!open) {
-              setInstallCmd('')
-              setName('')
-              setHostIP('')
-              setSshOutput('')
-              setSshPassword('')
-              setSshKey('')
-            }
-          }}
-        >
-          <DialogTrigger asChild>
-            <Button size="sm">
-              <Plus className="h-3.5 w-3.5" /> {t('nodes.addRemote')}
+        <div className="flex flex-wrap items-center gap-2">
+          {hasRemoteNodes && (
+            <Button
+              size="sm"
+              variant={clusterStats.outdated > 0 || isUpdatingCluster ? 'default' : 'outline'}
+              disabled={startingBatchUpdate || isUpdatingCluster}
+              onClick={() => handleStartBatchUpdate(undefined, false)}
+            >
+              {startingBatchUpdate || isUpdatingCluster ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <DownloadCloud className="h-3.5 w-3.5" />
+              )}
+              {isUpdatingCluster
+                ? lang === 'zh'
+                  ? `更新中 ${updateJob?.progress_pct ?? 0}%`
+                  : `Updating ${updateJob?.progress_pct ?? 0}%`
+                : lang === 'zh'
+                  ? '一键更新版本'
+                  : 'Update All Agents'}
+              {!isUpdatingCluster && clusterStats.outdated > 0 && (
+                <span className="ml-0.5 rounded-full bg-background/20 px-1.5 py-0.5 font-mono text-[10px] leading-none">
+                  {clusterStats.outdated}
+                </span>
+              )}
             </Button>
-          </DialogTrigger>
-          <DialogContent className="max-w-xl">
-            <DialogHeader>
-              <DialogTitle>{t('nodes.dialogTitle')}</DialogTitle>
-              <DialogDescription>{t('nodes.dialogDesc')}</DialogDescription>
-            </DialogHeader>
+          )}
 
-            <Tabs defaultValue="manual">
-              <TabsList className="w-full grid grid-cols-2">
-                <TabsTrigger value="manual">
-                  <Terminal className="h-3.5 w-3.5" /> {lang === 'zh' ? '命令行一键接入' : 'Docker Command'}
-                </TabsTrigger>
-                <TabsTrigger value="ssh">
-                  <Server className="h-3.5 w-3.5" /> {lang === 'zh' ? 'SSH 自动安装' : 'SSH One-Click'}
-                </TabsTrigger>
-              </TabsList>
+          <Button size="sm" variant="outline" disabled={refreshing} onClick={() => loadNodes(true)}>
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            {lang === 'zh' ? '刷新' : 'Refresh'}
+          </Button>
 
-              <TabsContent value="manual">
-                {!installCmd ? (
-                  <form onSubmit={handleCreate} className="space-y-4">
-                    <div className="space-y-1.5">
-                      <Label>{t('nodes.serverName')}</Label>
-                      <Input placeholder="hk-edge-01" value={name} onChange={(e) => setName(e.target.value)} required />
+          <Dialog
+            open={createOpen}
+            onOpenChange={(open) => {
+              setCreateOpen(open)
+              if (!open) {
+                setInstallCmd('')
+                setName('')
+                setHostIP('')
+                setSshOutput('')
+                setSshPassword('')
+                setSshKey('')
+              }
+            }}
+          >
+            <DialogTrigger asChild>
+              <Button size="sm">
+                <Plus className="h-3.5 w-3.5" /> {t('nodes.addRemote')}
+              </Button>
+            </DialogTrigger>
+            <DialogContent className="max-w-xl">
+              <DialogHeader>
+                <DialogTitle>{t('nodes.dialogTitle')}</DialogTitle>
+                <DialogDescription>{t('nodes.dialogDesc')}</DialogDescription>
+              </DialogHeader>
+
+              <Tabs defaultValue="manual">
+                <TabsList className="w-full grid grid-cols-2">
+                  <TabsTrigger value="manual">
+                    <Terminal className="h-3.5 w-3.5" /> {lang === 'zh' ? '命令行一键接入' : 'Docker Command'}
+                  </TabsTrigger>
+                  <TabsTrigger value="ssh">
+                    <Server className="h-3.5 w-3.5" /> {lang === 'zh' ? 'SSH 自动安装' : 'SSH One-Click'}
+                  </TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="manual">
+                  {!installCmd ? (
+                    <form onSubmit={handleCreate} className="space-y-4">
+                      <div className="space-y-1.5">
+                        <Label>{t('nodes.serverName')}</Label>
+                        <Input placeholder="hk-edge-01" value={name} onChange={(e) => setName(e.target.value)} required />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>{t('nodes.hostIP')}</Label>
+                        <Input placeholder="203.0.113.42" value={hostIP} onChange={(e) => setHostIP(e.target.value)} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>{t('nodes.labels')}</Label>
+                        <Input value={labelsText} onChange={(e) => setLabelsText(e.target.value)} />
+                      </div>
+                      <DialogFooter>
+                        <Button type="submit" disabled={loading}>
+                          {loading ? t('nodes.generating') : t('nodes.generateCmd')}
+                        </Button>
+                      </DialogFooter>
+                    </form>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs text-emerald-400">
+                        {t('nodes.registeredHint')}
+                      </div>
+                      <div className="relative rounded-lg border border-border bg-black/60 p-3.5 font-mono text-[11px] leading-relaxed text-zinc-200 overflow-x-auto">
+                        <pre className="whitespace-pre-wrap break-all pr-24">{installCmd}</pre>
+                        <Button size="sm" variant="secondary" className="absolute right-2.5 top-2.5 h-7 px-2" onClick={handleCopy}>
+                          {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copied ? t('common.copied') : t('common.copy')}
+                        </Button>
+                      </div>
+                      <DialogFooter>
+                        <Button variant="outline" onClick={() => setCreateOpen(false)}>
+                          {t('common.done')}
+                        </Button>
+                      </DialogFooter>
+                    </div>
+                  )}
+                </TabsContent>
+
+                <TabsContent value="ssh">
+                  <form onSubmit={handleSSHBootstrap} className="space-y-3.5">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label>{t('nodes.serverName')}</Label>
+                        <Input placeholder="sg-worker-02" value={sshName} onChange={(e) => setSshName(e.target.value)} required />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>{lang === 'zh' ? 'SSH 主机 IP / 域名' : 'SSH Host'}</Label>
+                        <Input className="font-mono" placeholder="203.0.113.88" value={sshHost} onChange={(e) => setSshHost(e.target.value)} required />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                      <div className="space-y-1.5">
+                        <Label>{lang === 'zh' ? '用户名' : 'Username'}</Label>
+                        <Input className="font-mono" value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>{lang === 'zh' ? '端口' : 'Port'}</Label>
+                        <Input type="number" className="font-mono" value={sshPort} onChange={(e) => setSshPort(e.target.value)} />
+                      </div>
+                      <div className="col-span-2 space-y-1.5 sm:col-span-1">
+                        <Label>{lang === 'zh' ? '密码（可选）' : 'Password (opt)'}</Label>
+                        <Input type="password" value={sshPassword} onChange={(e) => setSshPassword(e.target.value)} />
+                      </div>
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('nodes.hostIP')}</Label>
-                      <Input placeholder="203.0.113.42" value={hostIP} onChange={(e) => setHostIP(e.target.value)} />
+                      <Label>{lang === 'zh' ? 'SSH 私钥（推荐，仅本次引导使用，绝不落盘存储）' : 'SSH Private Key (ephemeral, never persisted)'}</Label>
+                      <Textarea
+                        className="font-mono text-[11px] min-h-[84px]"
+                        placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                        value={sshKey}
+                        onChange={(e) => setSshKey(e.target.value)}
+                      />
                     </div>
-                    <div className="space-y-1.5">
-                      <Label>{t('nodes.labels')}</Label>
-                      <Input value={labelsText} onChange={(e) => setLabelsText(e.target.value)} />
-                    </div>
+                    {sshOutput && (
+                      <pre className="max-h-36 overflow-y-auto rounded-lg border border-border bg-black/60 p-3 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap">
+                        {sshOutput}
+                      </pre>
+                    )}
                     <DialogFooter>
-                      <Button type="submit" disabled={loading}>
-                        {loading ? t('nodes.generating') : t('nodes.generateCmd')}
+                      <Button type="submit" disabled={sshRunning}>
+                        {sshRunning
+                          ? lang === 'zh' ? '正在通过 SSH 安装 Agent...' : 'Installing via SSH...'
+                          : lang === 'zh' ? '立即通过 SSH 一键纳管' : 'Bootstrap via SSH'}
                       </Button>
                     </DialogFooter>
                   </form>
-                ) : (
-                  <div className="space-y-4">
-                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs text-emerald-400">
-                      {t('nodes.registeredHint')}
-                    </div>
-                    <div className="relative rounded-lg border border-border bg-black/60 p-3.5 font-mono text-[11px] leading-relaxed text-zinc-200 overflow-x-auto">
-                      <pre className="whitespace-pre-wrap break-all pr-24">{installCmd}</pre>
-                      <Button size="sm" variant="secondary" className="absolute right-2.5 top-2.5 h-7 px-2" onClick={handleCopy}>
-                        {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copied ? t('common.copied') : t('common.copy')}
-                      </Button>
-                    </div>
-                    <DialogFooter>
-                      <Button variant="outline" onClick={() => setCreateOpen(false)}>
-                        {t('common.done')}
-                      </Button>
-                    </DialogFooter>
-                  </div>
-                )}
-              </TabsContent>
-
-              <TabsContent value="ssh">
-                <form onSubmit={handleSSHBootstrap} className="space-y-3.5">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label>{t('nodes.serverName')}</Label>
-                      <Input placeholder="sg-worker-02" value={sshName} onChange={(e) => setSshName(e.target.value)} required />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label>{lang === 'zh' ? 'SSH 主机 IP / 域名' : 'SSH Host'}</Label>
-                      <Input className="font-mono" placeholder="203.0.113.88" value={sshHost} onChange={(e) => setSshHost(e.target.value)} required />
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                    <div className="space-y-1.5">
-                      <Label>{lang === 'zh' ? '用户名' : 'Username'}</Label>
-                      <Input className="font-mono" value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label>{lang === 'zh' ? '端口' : 'Port'}</Label>
-                      <Input type="number" className="font-mono" value={sshPort} onChange={(e) => setSshPort(e.target.value)} />
-                    </div>
-                    <div className="col-span-2 space-y-1.5 sm:col-span-1">
-                      <Label>{lang === 'zh' ? '密码（可选）' : 'Password (opt)'}</Label>
-                      <Input type="password" value={sshPassword} onChange={(e) => setSshPassword(e.target.value)} />
-                    </div>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? 'SSH 私钥（推荐，仅本次引导使用，绝不落盘存储）' : 'SSH Private Key (ephemeral, never persisted)'}</Label>
-                    <Textarea
-                      className="font-mono text-[11px] min-h-[84px]"
-                      placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                      value={sshKey}
-                      onChange={(e) => setSshKey(e.target.value)}
-                    />
-                  </div>
-                  {sshOutput && (
-                    <pre className="max-h-36 overflow-y-auto rounded-lg border border-border bg-black/60 p-3 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap">
-                      {sshOutput}
-                    </pre>
-                  )}
-                  <DialogFooter>
-                    <Button type="submit" disabled={sshRunning}>
-                      {sshRunning
-                        ? lang === 'zh' ? '正在通过 SSH 安装 Agent...' : 'Installing via SSH...'
-                        : lang === 'zh' ? '立即通过 SSH 一键纳管' : 'Bootstrap via SSH'}
-                    </Button>
-                  </DialogFooter>
-                </form>
-              </TabsContent>
-            </Tabs>
-          </DialogContent>
-        </Dialog>
+                </TabsContent>
+              </Tabs>
+            </DialogContent>
+          </Dialog>
+        </div>
       </div>
 
+      {/* Cluster Summary KPIs */}
+      {nodes.length > 0 && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <Card>
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <span>{lang === 'zh' ? '节点在线状态' : 'Cluster Nodes'}</span>
+                <Server className="h-3.5 w-3.5 text-sky-400" />
+              </div>
+              <div className="mt-2 flex items-baseline gap-2 font-mono">
+                <span className="text-xl font-semibold tabular-nums">{clusterStats.online}</span>
+                <span className="text-xs text-muted-foreground">/ {clusterStats.total} {t('common.online')}</span>
+                {clusterStats.outdated > 0 && (
+                  <Badge variant="warning" className="ml-auto text-[10px]">
+                    {clusterStats.outdated} {lang === 'zh' ? '待更新' : 'outdated'}
+                  </Badge>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <span>{lang === 'zh' ? '集群总算力' : 'Fleet Capacity'}</span>
+                <Cpu className="h-3.5 w-3.5 text-violet-400" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2 font-mono">
+                <span className="text-xl font-semibold tabular-nums">{clusterStats.totalCores}c</span>
+                <span className="text-xs text-muted-foreground">{formatBytes(clusterStats.totalMem)}</span>
+              </div>
+              <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                Avg CPU {clusterStats.avgCPU.toFixed(1)}% · RAM {clusterStats.avgMem.toFixed(1)}%
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <span>{lang === 'zh' ? '工作负载分布' : 'Workloads'}</span>
+                <Layers className="h-3.5 w-3.5 text-emerald-400" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2 font-mono">
+                <span className="text-xl font-semibold tabular-nums">
+                  {clusterStats.runningServices}
+                  <span className="text-xs font-normal text-muted-foreground">/{clusterStats.totalServices}</span>
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  {clusterStats.runningContainers}/{clusterStats.totalContainers} {t('nodes.containers')}
+                </span>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <span>{lang === 'zh' ? '节点负载健康' : 'Load Health'}</span>
+                <Activity className="h-3.5 w-3.5 text-amber-400" />
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                <Badge variant="success" className="text-[10px]">
+                  {lang === 'zh' ? '低负载' : 'Low'} {clusterStats.loadCounts.low}
+                </Badge>
+                <Badge variant="warning" className="text-[10px]">
+                  {lang === 'zh' ? '中等' : 'Med'} {clusterStats.loadCounts.medium}
+                </Badge>
+                <Badge variant="destructive" className="text-[10px]">
+                  {lang === 'zh' ? '高负载' : 'High'} {clusterStats.loadCounts.high}
+                </Badge>
+                {clusterStats.loadCounts.offline > 0 && (
+                  <Badge variant="secondary" className="text-[10px]">
+                    {lang === 'zh' ? '离线' : 'Off'} {clusterStats.loadCounts.offline}
+                  </Badge>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* Real-Time Batch / Single Agent Update Progress Card */}
+      {showUpdateCard && updateJob && (
+        <AgentUpdateProgressCard
+          job={updateJob}
+          onDismiss={() => setUpdateJobDismissedId(updateJob.id)}
+          onRetryNode={(nid) => handleStartBatchUpdate([nid], true)}
+        />
+      )}
+
+      {/* Search & Filter Toolbar */}
+      {nodes.length > 0 && (
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="relative w-full sm:max-w-xs">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              className="h-8 pl-8 text-xs"
+              placeholder={lang === 'zh' ? '搜索节点名称、IP、标签或版本...' : 'Filter by name, IP, label or version...'}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-border bg-secondary/50 p-0.5 text-[11px]">
+              {(['all', 'online', 'offline'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={cn(
+                    'cursor-pointer rounded-md px-2.5 py-1 transition-colors',
+                    statusFilter === st ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {st === 'all' ? (lang === 'zh' ? '全部' : 'All') : st === 'online' ? t('common.online') : t('common.offline')}
+                </button>
+              ))}
+            </div>
+            {allLabels.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {allLabels.slice(0, 8).map((lb) => (
+                  <button
+                    key={lb}
+                    type="button"
+                    onClick={() => setLabelFilter((prev) => (prev === lb ? '' : lb))}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] transition-colors',
+                      labelFilter === lb
+                        ? 'border-foreground bg-foreground text-background'
+                        : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <Tag className="h-2.5 w-2.5" />
+                    {lb}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Node Cards Grid */}
       {loaded && nodes.length === 0 ? (
         <Card className="border-dashed">
           <CardContent className="flex flex-col items-center justify-center py-14 text-center sm:py-16">
@@ -311,163 +827,621 @@ export function NodesPage() {
             </Button>
           </CardContent>
         </Card>
+      ) : filteredNodes.length === 0 ? (
+        <Card className="border-dashed">
+          <CardContent className="py-10 text-center text-xs text-muted-foreground">
+            {lang === 'zh' ? '没有匹配当前筛选条件的服务器节点。' : 'No servers match the current filter.'}
+          </CardContent>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {nodes.map((node) => {
-          const m = node.live_metrics
-          const isSelected = selectedNode?.id === node.id
-          return (
-            <Card
-              key={node.id}
-              onClick={() => setSelectedId(node.id)}
-              className={`cursor-pointer transition-all ${
-                isSelected ? 'ring-1 ring-foreground/40 border-foreground/30' : 'hover:border-foreground/20'
-              }`}
-            >
-              <CardHeader className="pb-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-secondary border border-border">
-                      <Server className="h-4 w-4 text-sky-400" />
+          {filteredNodes.map((node) => {
+            const m = node.live_metrics
+            const isSelected = selectedNode?.id === node.id
+            const loadMeta = getNodeLoadMeta(node, lang)
+            const displayIP = node.public_ip
+            const latency = nodeLatencies[node.id]
+            return (
+              <Card
+                key={node.id}
+                onClick={() => setSelectedId(node.id)}
+                className={cn(
+                  'cursor-pointer transition-all',
+                  isSelected ? 'ring-1 ring-foreground/40 border-foreground/30' : 'hover:border-foreground/20',
+                )}
+              >
+                <CardHeader className="pb-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-secondary border border-border">
+                        <Server className="h-4 w-4 text-sky-400" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-sm truncate">{node.name}</span>
+                          <Badge variant={node.mode === 'local' ? 'info' : 'secondary'} className="shrink-0 whitespace-nowrap text-[10px]">
+                            {statusLabel(node.mode)}
+                          </Badge>
+                          {node.needs_update && (
+                            <Badge variant="warning" className="shrink-0 whitespace-nowrap text-[10px]">
+                              {lang === 'zh' ? '可更新' : 'Update'}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] font-mono text-muted-foreground">
+                          <span className="truncate" title={displayIP}>{displayIP ? `${t('nodes.publicIP')} ${displayIP}` : t('nodes.noPublicIP')}</span>
+                          {displayIP && (
+                            <button
+                              type="button"
+                              title={lang === 'zh' ? '复制 IP' : 'Copy IP'}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                navigator.clipboard.writeText(displayIP)
+                                toast.success(lang === 'zh' ? `已复制 ${displayIP}` : `Copied ${displayIP}`)
+                              }}
+                              className="inline-flex shrink-0 cursor-pointer text-muted-foreground/70 hover:text-foreground"
+                            >
+                              <Copy className="h-2.5 w-2.5" />
+                            </button>
+                          )}
+                          <span>· {node.system_info.arch || 'linux'}</span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 truncate font-mono text-[10px] text-muted-foreground/80">
+                          <span>Agent v{node.agent_version || '—'}</span>
+                          {typeof latency === 'number' && (
+                            <span className="text-emerald-500">{latency}ms</span>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-sm truncate">{node.name}</span>
-                        <Badge variant={node.mode === 'local' ? 'info' : 'secondary'} className="shrink-0 whitespace-nowrap text-[10px]">
-                          {statusLabel(node.mode)}
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      <Badge variant={node.status === 'online' ? 'success' : 'destructive'} className="whitespace-nowrap">
+                        <StatusDot status={node.status} />
+                        {statusLabel(node.status)}
+                      </Badge>
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[9px] leading-none font-medium',
+                          loadMeta.badgeClass,
+                        )}
+                      >
+                        <span className={cn('h-1.5 w-1.5 rounded-full', loadMeta.dotClass)} />
+                        {loadMeta.shortLabel}
+                      </span>
+                    </div>
+                  </div>
+
+                  {node.labels && node.labels.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {node.labels.map((lb) => (
+                        <Badge key={lb} variant="outline" className="font-mono text-[10px] px-1.5 py-0">
+                          {lb}
                         </Badge>
-                      </div>
-                      <div className="mt-0.5 truncate text-[11px] font-mono text-muted-foreground">
-                        {node.host_ip || '—'} · {node.system_info.arch || 'linux'}
-                      </div>
-                      <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground/80">
-                        Agent v{node.agent_version || '—'}
-                      </div>
+                      ))}
                     </div>
-                  </div>
-                  <Badge variant={node.status === 'online' ? 'success' : 'destructive'} className="shrink-0 whitespace-nowrap">
-                    <StatusDot status={node.status} />
-                    {statusLabel(node.status)}
-                  </Badge>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="space-y-2 text-xs font-mono tabular-nums">
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-muted-foreground">{t('nodes.cpu')} ({node.system_info.cpu_cores || '—'}c)</span>
-                      <span>{(m?.cpu_pct ?? 0).toFixed(1)}%</span>
-                    </div>
-                    <MetricBar value={m?.cpu_pct ?? 0} color="sky" />
-                  </div>
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-muted-foreground">{t('nodes.mem')}</span>
-                      <span>{m ? `${formatBytes(m.mem_used_bytes)} / ${formatBytes(m.mem_total_bytes)}` : '—'}</span>
-                    </div>
-                    <MetricBar value={m?.mem_pct ?? 0} color="violet" />
-                  </div>
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-muted-foreground">{t('nodes.disk')}</span>
-                      <span>{(m?.disk_pct ?? 0).toFixed(1)}%</span>
-                    </div>
-                    <MetricBar value={m?.disk_pct ?? 0} color="amber" />
-                  </div>
-                </div>
+                  )}
+                </CardHeader>
 
-                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground font-mono">
-                  <span>
-                    Docker: {node.docker_available ? node.system_info.docker_version || t('nodes.dockerReady') : t('nodes.dockerDisconnected')}
-                  </span>
-                  <span>{node.running_containers}/{node.container_count} {t('nodes.containers')}</span>
-                </div>
+                <CardContent className="space-y-3">
+                  <div className="space-y-2 text-xs font-mono tabular-nums">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-muted-foreground">{t('nodes.cpu')} ({node.system_info.cpu_cores || '—'}c)</span>
+                        <span>{(m?.cpu_pct ?? 0).toFixed(1)}%</span>
+                      </div>
+                      <MetricBar value={m?.cpu_pct ?? 0} color="sky" />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-muted-foreground">{t('nodes.mem')}</span>
+                        <span>{m ? `${formatBytes(m.mem_used_bytes)} / ${formatBytes(m.mem_total_bytes)}` : '—'}</span>
+                      </div>
+                      <MetricBar value={m?.mem_pct ?? 0} color="violet" />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-muted-foreground">{t('nodes.disk')}</span>
+                        <span>{(m?.disk_pct ?? 0).toFixed(1)}%</span>
+                      </div>
+                      <MetricBar value={m?.disk_pct ?? 0} color="amber" />
+                    </div>
+                  </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
-                  <span className="text-[10px] font-mono text-muted-foreground">
-                    {t('nodes.uptime')} {formatUptime(node.system_info.uptime_sec, lang)} · {t('nodes.seen')} {formatRelativeTime(node.last_seen_at, lang)}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {node.mode !== 'local' && (
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground font-mono">
+                    <span>
+                      Docker: {node.docker_available ? node.system_info.docker_version || t('nodes.dockerReady') : t('nodes.dockerDisconnected')}
+                    </span>
+                    <span>
+                      {node.running_services ?? 0}/{node.service_count ?? 0} {lang === 'zh' ? '服务' : 'svc'} · {node.running_containers}/{node.container_count} {t('nodes.containers')}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                    <span className="text-[10px] font-mono text-muted-foreground">
+                      {t('nodes.uptime')} {formatUptime(node.system_info.uptime_sec, lang)} · {t('nodes.seen')} {formatRelativeTime(node.last_seen_at, lang)}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-0.5">
                       <Button
                         variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-[11px]"
-                        disabled={updatingNodeId === node.id || node.status !== 'online'}
-                        title={node.status !== 'online' ? (lang === 'zh' ? '节点离线，无法更新' : 'Node is offline') : undefined}
-                        onClick={() => handleUpdateAgent(node)}
+                        size="icon"
+                        className="h-7 w-7"
+                        title={lang === 'zh' ? '编辑节点配置' : 'Edit node'}
+                        onClick={() => openEditNode(node)}
                       >
-                        {updatingNodeId === node.id ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <RefreshCw className="h-3 w-3" />
-                        )}
-                        {updatingNodeId === node.id ? t('nodes.updatingAgent') : t('nodes.updateAgent')}
+                        <Pencil className="h-3.5 w-3.5" />
                       </Button>
-                    )}
-                    <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px]" onClick={() => handlePrune(node)}>
-                      <Wrench className="h-3 w-3" /> {t('nodes.prune')}
-                    </Button>
-                    {node.mode !== 'local' && (
-                      <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400 hover:text-rose-300" onClick={() => handleDelete(node)}>
-                        <Trash2 className="h-3.5 w-3.5" />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        disabled={pingingNodeId === node.id || node.status !== 'online'}
+                        title={lang === 'zh' ? '测试节点延迟 (Ping)' : 'Ping latency'}
+                        onClick={() => handlePing(node)}
+                      >
+                        {pingingNodeId === node.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}
                       </Button>
-                    )}
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        disabled={syncingNodeId === node.id || node.status !== 'online'}
+                        title={lang === 'zh' ? '同步反向代理路由' : 'Sync proxy routes'}
+                        onClick={() => handleSyncRoutes(node)}
+                      >
+                        {syncingNodeId === node.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Route className="h-3.5 w-3.5" />}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        disabled={pruningNodeId === node.id || node.status !== 'online'}
+                        title={lang === 'zh' ? '清理无用容器与镜像 (Prune)' : 'Prune Docker cache'}
+                        onClick={() => handlePrune(node)}
+                      >
+                        {pruningNodeId === node.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wrench className="h-3.5 w-3.5" />}
+                      </Button>
+                      {node.mode !== 'local' && (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className={cn('h-7 w-7', node.needs_update && 'text-amber-500 hover:text-amber-400')}
+                            disabled={startingBatchUpdate || isUpdatingCluster || node.status !== 'online'}
+                            title={lang === 'zh' ? '更新该节点 Agent' : 'Update node Agent'}
+                            onClick={() => handleStartBatchUpdate([node.id], true)}
+                          >
+                            <DownloadCloud className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7"
+                            title={lang === 'zh' ? '重置令牌 / 获取重连命令' : 'Rotate token / Reconnect command'}
+                            onClick={() => {
+                              setRotateNode(node)
+                              setRotatedCmd('')
+                              setCopiedRotated(false)
+                            }}
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-rose-400 hover:text-rose-300"
+                            title={lang === 'zh' ? '移除节点' : 'Delete node'}
+                            onClick={() => setDeleteNodeTarget(node)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
-              </CardContent>
-            </Card>
-          )
-        })}
+                </CardContent>
+              </Card>
+            )
+          })}
         </div>
       )}
 
+      {/* Selected Node Detailed Management Workbench */}
       {selectedNode && (
         <Card>
-          <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Cpu className="h-4 w-4 text-sky-400" />
-                {selectedNode.name} — {t('nodes.hostMetricsTitle')}
+          <CardHeader className="flex flex-wrap flex-row items-start justify-between gap-3 pb-3">
+            <div className="min-w-0">
+              <CardTitle className="flex flex-wrap items-center gap-2">
+                <Server className="h-4 w-4 text-sky-400" />
+                <span>{selectedNode.name}</span>
+                <Badge variant={selectedNode.status === 'online' ? 'success' : 'destructive'} className="text-[10px]">
+                  <StatusDot status={selectedNode.status} />
+                  {statusLabel(selectedNode.status)}
+                </Badge>
+                {selectedNode.needs_update && (
+                  <Badge variant="warning" className="text-[10px]">
+                    v{selectedNode.agent_version || '—'} → v{selectedNode.target_version}
+                  </Badge>
+                )}
               </CardTitle>
               <CardDescription className="font-mono mt-1">
-                {selectedNode.system_info.platform || selectedNode.system_info.os} · Kernel {selectedNode.system_info.kernel || '—'} · Agent v{selectedNode.agent_version || '—'}
+                {selectedNode.public_ip ? `${t('nodes.publicIP')} ${selectedNode.public_ip}` : t('nodes.noPublicIP')} · {selectedNode.system_info.platform || selectedNode.system_info.os} · Kernel {selectedNode.system_info.kernel || '—'} · Agent v{selectedNode.agent_version || '—'}
+                {selectedNode.live_metrics && (
+                  <> · Load {selectedNode.live_metrics.load1?.toFixed(2) ?? '0.00'} / {selectedNode.live_metrics.load5?.toFixed(2) ?? '0.00'}</>
+                )}
               </CardDescription>
             </div>
-            {selectedNode.live_metrics && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono tabular-nums text-muted-foreground">
-                <span>↓ {formatRate(selectedNode.live_metrics.net_rx_bps)} ↑ {formatRate(selectedNode.live_metrics.net_tx_bps)}</span>
-                <span>I/O {formatRate(selectedNode.live_metrics.disk_read_bps + selectedNode.live_metrics.disk_write_bps)}</span>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/migrate">
+                  <ArrowRightLeft className="h-3.5 w-3.5" /> {lang === 'zh' ? '应用迁移' : 'Migrate'}
+                </Link>
+              </Button>
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/monitoring">
+                  <Activity className="h-3.5 w-3.5" /> {lang === 'zh' ? '完整监控' : 'Monitoring'}
+                </Link>
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => openEditNode(selectedNode)}>
+                <Pencil className="h-3.5 w-3.5" /> {lang === 'zh' ? '编辑' : 'Edit'}
+              </Button>
+            </div>
           </CardHeader>
-          <CardContent className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <div>
-              <div className="mb-2 text-xs font-medium text-muted-foreground">{t('nodes.cpuMemChart')}</div>
-              <TelemetryAreaChart
-                data={hostSeries}
-                yDomain={[0, 100]}
-                yUnit="%"
-                series={[
-                  { key: 'cpu_pct', label: lang === 'zh' ? 'CPU 总计' : 'CPU Total', color: '#38bdf8', unit: '%' },
-                  { key: 'mem_pct', label: lang === 'zh' ? '内存' : 'Memory', color: '#a78bfa', unit: '%' },
-                ]}
-              />
-            </div>
-            <div>
-              <div className="mb-2 text-xs font-medium text-muted-foreground">{t('nodes.netChart')}</div>
-              <TelemetryAreaChart
-                data={hostSeries}
-                valueFormatter={(v) => formatRate(v)}
-                series={[
-                  { key: 'net_rx_bps', label: lang === 'zh' ? '入站 Rx' : 'Inbound Rx', color: '#10b981' },
-                  { key: 'net_tx_bps', label: lang === 'zh' ? '出站 Tx' : 'Outbound Tx', color: '#f59e0b' },
-                ]}
-              />
-            </div>
+
+          <CardContent className="space-y-4">
+            <Tabs value={detailTab} onValueChange={setDetailTab}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <TabsList>
+                  <TabsTrigger value="metrics">
+                    <Cpu className="h-3.5 w-3.5" /> {lang === 'zh' ? '实时监控' : 'Metrics'}
+                  </TabsTrigger>
+                  <TabsTrigger value="swarm">
+                    <Network className="h-3.5 w-3.5" /> Docker Swarm
+                  </TabsTrigger>
+                  <TabsTrigger value="services">
+                    <Layers className="h-3.5 w-3.5" /> {lang === 'zh' ? '托管服务' : 'Services'} ({nodeServices.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="containers">
+                    <Box className="h-3.5 w-3.5" /> {lang === 'zh' ? '运行容器' : 'Containers'} ({nodeContainers.length})
+                  </TabsTrigger>
+                </TabsList>
+
+                {detailTab === 'metrics' && (
+                  <div className="inline-flex rounded-lg border border-border bg-secondary/50 p-0.5 font-mono text-[11px]">
+                    {METRIC_RANGES.map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setMetricRange(r)}
+                        className={cn(
+                          'cursor-pointer rounded-md px-2 py-0.5 transition-colors',
+                          metricRange === r ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* TAB 1: METRICS */}
+              <TabsContent value="metrics" className="space-y-4">
+                {selectedNode.live_metrics && (
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-lg border border-border/60 bg-secondary/30 px-3.5 py-2 font-mono text-xs tabular-nums text-muted-foreground">
+                    <span>↓ {formatRate(selectedNode.live_metrics.net_rx_bps)} ↑ {formatRate(selectedNode.live_metrics.net_tx_bps)}</span>
+                    <span>Disk I/O {formatRate(selectedNode.live_metrics.disk_read_bps + selectedNode.live_metrics.disk_write_bps)}</span>
+                    <span>Swap {selectedNode.live_metrics.swap_pct.toFixed(1)}%</span>
+                    <span>Disk {formatBytes(selectedNode.live_metrics.disk_used_bytes)} / {formatBytes(selectedNode.live_metrics.disk_total_bytes)}</span>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                  <div>
+                    <div className="mb-2 text-xs font-medium text-muted-foreground">{t('nodes.cpuMemChart')}</div>
+                    <TelemetryAreaChart
+                      data={hostSeries}
+                      yDomain={[0, 100]}
+                      yUnit="%"
+                      series={[
+                        { key: 'cpu_pct', label: lang === 'zh' ? 'CPU 总计' : 'CPU Total', color: '#38bdf8', unit: '%' },
+                        { key: 'mem_pct', label: lang === 'zh' ? '内存' : 'Memory', color: '#a78bfa', unit: '%' },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-2 text-xs font-medium text-muted-foreground">{t('nodes.netChart')}</div>
+                    <TelemetryAreaChart
+                      data={hostSeries}
+                      valueFormatter={(v) => formatRate(v)}
+                      series={[
+                        { key: 'net_rx_bps', label: lang === 'zh' ? '入站 Rx' : 'Inbound Rx', color: '#10b981' },
+                        { key: 'net_tx_bps', label: lang === 'zh' ? '出站 Tx' : 'Outbound Tx', color: '#f59e0b' },
+                      ]}
+                    />
+                  </div>
+                </div>
+              </TabsContent>
+
+              {/* TAB 2: DOCKER SWARM MANAGEMENT */}
+              <TabsContent value="swarm">
+                <NodeSwarmPanel
+                  node={selectedNode}
+                  allNodes={nodes}
+                  onTriggerAgentUpdate={(nid) => handleStartBatchUpdate([nid], true)}
+                />
+              </TabsContent>
+
+              {/* TAB 3: MANAGED SERVICES ON NODE */}
+              <TabsContent value="services">
+                {loadingDetail && nodeServices.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-muted-foreground">{t('common.loading')}</div>
+                ) : nodeServices.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
+                    {lang === 'zh' ? '当前节点上尚未调度任何托管服务。' : 'No managed services scheduled on this server.'}
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{lang === 'zh' ? '服务名称' : 'Service'}</TableHead>
+                        <TableHead>{lang === 'zh' ? '类型 / 来源' : 'Type / Source'}</TableHead>
+                        <TableHead>{lang === 'zh' ? '状态' : 'Status'}</TableHead>
+                        <TableHead>{lang === 'zh' ? '副本 / 规格' : 'Replicas / Limits'}</TableHead>
+                        <TableHead className="text-right">{t('common.action')}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {nodeServices.map((sv) => (
+                        <TableRow key={sv.id}>
+                          <TableCell>
+                            <Link
+                              to={`/services/${sv.id}`}
+                              className="inline-flex items-center gap-1 font-medium text-sky-400 hover:underline"
+                            >
+                              {sv.name} <ArrowUpRight className="h-3 w-3" />
+                            </Link>
+                          </TableCell>
+                          <TableCell className="font-mono text-[11px] text-muted-foreground">
+                            <Badge variant="outline" className="mr-1.5 text-[10px]">{sv.type}</Badge>
+                            <span className="truncate">{sv.image || sv.git_url || 'Compose'}</span>
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant={sv.status === 'running' ? 'success' : sv.status === 'error' ? 'destructive' : 'secondary'}>
+                              <StatusDot status={sv.status} /> {statusLabel(sv.status)}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="font-mono text-[11px] text-muted-foreground">
+                            {sv.replicas || 1}x · {sv.mem_limit_mb > 0 ? `${sv.mem_limit_mb}MB` : '∞'}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-emerald-500"
+                                disabled={!!svcActionId}
+                                title={t('svc.start')}
+                                onClick={() => handleQuickServiceAction(sv, 'start')}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                disabled={!!svcActionId}
+                                title={t('svc.restart')}
+                                onClick={() => handleQuickServiceAction(sv, 'restart')}
+                              >
+                                <RotateCw className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-amber-500"
+                                disabled={!!svcActionId}
+                                title={t('svc.stop')}
+                                onClick={() => handleQuickServiceAction(sv, 'stop')}
+                              >
+                                <Square className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-sky-400"
+                                disabled={!!svcActionId}
+                                title={t('project.deploy')}
+                                onClick={() => handleQuickServiceAction(sv, 'deploy')}
+                              >
+                                <Rocket className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </TabsContent>
+
+              {/* TAB 4: LIVE CONTAINERS ON NODE */}
+              <TabsContent value="containers">
+                {nodeContainers.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
+                    {t('mon.noContainers')}
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t('mon.colContainer')}</TableHead>
+                        <TableHead>{t('common.status')}</TableHead>
+                        <TableHead>{t('mon.colCpu')}</TableHead>
+                        <TableHead>{t('mon.colMem')}</TableHead>
+                        <TableHead>{t('mon.colNet')}</TableHead>
+                        <TableHead>{t('mon.colPids')}</TableHead>
+                        <TableHead>{t('mon.colRestarts')}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {nodeContainers.map((c) => (
+                        <TableRow key={c.container_id} className="font-mono">
+                          <TableCell>
+                            <div className="font-medium text-foreground">{c.container_name || c.container_id.slice(0, 12)}</div>
+                            {c.image && <div className="max-w-[240px] truncate text-[10px] text-muted-foreground">{c.image}</div>}
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant={c.status === 'running' ? 'success' : 'secondary'} className="text-[10px]">
+                              <StatusDot status={c.status} /> {c.status}
+                            </Badge>
+                          </TableCell>
+                          <TableCell>{c.cpu_pct.toFixed(1)}%</TableCell>
+                          <TableCell>
+                            {formatBytes(c.mem_bytes)}
+                            {c.mem_limit_bytes > 0 && <span className="text-muted-foreground"> ({c.mem_pct.toFixed(0)}%)</span>}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground">
+                            ↓ {formatRate(c.net_rx_bps)} / ↑ {formatRate(c.net_tx_bps)}
+                          </TableCell>
+                          <TableCell>{c.pids}</TableCell>
+                          <TableCell>{c.restart_count}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </TabsContent>
+            </Tabs>
           </CardContent>
         </Card>
       )}
+
+      {/* Edit Node Dialog */}
+      <Dialog open={!!editNode} onOpenChange={(o) => !savingEdit && !o && setEditNode(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{lang === 'zh' ? '编辑节点配置' : 'Edit Server Settings'}</DialogTitle>
+            <DialogDescription>
+              {lang === 'zh'
+                ? '修改节点显示名称、对外公网 IP（用于端口直连跳转）与分类标签。'
+                : 'Update the node name, public IP for direct links, and tags.'}
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSaveEdit} className="space-y-3.5">
+            <div className="space-y-1.5">
+              <Label>{t('nodes.serverName')}</Label>
+              <Input value={editName} onChange={(e) => setEditName(e.target.value)} required />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t('nodes.hostIP')}</Label>
+              <Input className="font-mono" placeholder={editNode?.public_ip || '203.0.113.42'} value={editHostIP} onChange={(e) => setEditHostIP(e.target.value)} />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t('nodes.labels')}</Label>
+              <Input placeholder="edge,production,hk" value={editLabels} onChange={(e) => setEditLabels(e.target.value)} />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={savingEdit} onClick={() => setEditNode(null)}>
+                {t('common.cancel')}
+              </Button>
+              <Button type="submit" disabled={savingEdit}>
+                {savingEdit && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {t('common.save')}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rotate Token / Reconnect Command Dialog */}
+      <Dialog open={!!rotateNode} onOpenChange={(o) => !rotatingToken && !o && setRotateNode(null)}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-amber-400" />
+              {lang === 'zh' ? `重置节点令牌 · ${rotateNode?.name}` : `Rotate Agent Token · ${rotateNode?.name}`}
+            </DialogTitle>
+            <DialogDescription>
+              {lang === 'zh'
+                ? '重置后旧令牌将立即失效并断开当前 Agent 连接，请在目标服务器上执行新命令重新接入（已有服务数据不受影响）。'
+                : 'Rotating invalidates the old token and disconnects the current Agent immediately. Run the new command on the target host to reconnect.'}
+            </DialogDescription>
+          </DialogHeader>
+          {!rotatedCmd ? (
+            <DialogFooter>
+              <Button variant="outline" disabled={rotatingToken} onClick={() => setRotateNode(null)}>
+                {t('common.cancel')}
+              </Button>
+              <Button variant="destructive" disabled={rotatingToken} onClick={handleRotateToken}>
+                {rotatingToken && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {lang === 'zh' ? '确认重置并生成重连命令' : 'Rotate Token'}
+              </Button>
+            </DialogFooter>
+          ) : (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs text-emerald-400">
+                {lang === 'zh'
+                  ? '新令牌已生效！在目标服务器执行以下命令即可替换旧 Agent 容器并重新上线：'
+                  : 'New token generated! Run the command below on the server to replace and reconnect the Agent:'}
+              </div>
+              <div className="relative rounded-lg border border-border bg-black/60 p-3.5 font-mono text-[11px] leading-relaxed text-zinc-200 overflow-x-auto">
+                <pre className="whitespace-pre-wrap break-all pr-20">{rotatedCmd}</pre>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="absolute right-2.5 top-2.5 h-7 px-2"
+                  onClick={() => {
+                    navigator.clipboard.writeText(rotatedCmd)
+                    setCopiedRotated(true)
+                    toast.success(t('nodes.toastCopied'))
+                    setTimeout(() => setCopiedRotated(false), 2000)
+                  }}
+                >
+                  {copiedRotated ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedRotated ? t('common.copied') : t('common.copy')}
+                </Button>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setRotateNode(null)}>
+                  {t('common.done')}
+                </Button>
+              </DialogFooter>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Node Confirmation Dialog */}
+      <Dialog open={!!deleteNodeTarget} onOpenChange={(o) => !deletingNode && !o && setDeleteNodeTarget(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-rose-500">
+              <ShieldAlert className="h-4 w-4" />
+              {lang === 'zh' ? `移除远端节点 · ${deleteNodeTarget?.name}` : `Remove Server · ${deleteNodeTarget?.name}`}
+            </DialogTitle>
+            <DialogDescription>{t('nodes.confirmDelete')}</DialogDescription>
+          </DialogHeader>
+          {(deleteNodeTarget?.service_count ?? 0) > 0 && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400">
+              {lang === 'zh'
+                ? `该节点上仍有 ${deleteNodeTarget?.service_count} 个托管服务，请先将其迁移到其他节点或删除后再移除此服务器。`
+                : `This server still has ${deleteNodeTarget?.service_count} managed service(s). Migrate or remove them before deleting this server.`}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" disabled={deletingNode} onClick={() => setDeleteNodeTarget(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={deletingNode || (deleteNodeTarget?.service_count ?? 0) > 0}
+              onClick={handleConfirmDelete}
+            >
+              {deletingNode && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {t('common.delete')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

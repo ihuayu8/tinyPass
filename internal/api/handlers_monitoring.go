@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tinypass/tinypass/internal/auth"
+	"github.com/tinypass/tinypass/internal/monitor"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -201,6 +203,11 @@ func (s *Server) handleHostMetrics(w http.ResponseWriter, r *http.Request) {
 				points = fb
 			}
 		}
+		if len(points) < 2 && !preferLive {
+			if live := s.monitor.LiveHostSeries(nodeID, from); len(live) > len(points) {
+				points = live
+			}
+		}
 	}
 	if points == nil {
 		points = []store.HostMetric{}
@@ -230,6 +237,18 @@ func (s *Server) handleContainerMetrics(w http.ResponseWriter, r *http.Request) 
 		}
 		containers = append(containers, c)
 	}
+	// Ensure running containers are ranked ahead of stopped/exited historical task containers.
+	sort.SliceStable(containers, func(i, j int) bool {
+		ri := containers[i].Status == "running"
+		rj := containers[j].Status == "running"
+		if ri != rj {
+			return ri
+		}
+		if containers[i].CPUPct != containers[j].CPUPct {
+			return containers[i].CPUPct > containers[j].CPUPct
+		}
+		return containers[i].MemBytes > containers[j].MemBytes
+	})
 
 	var series []store.ContainerMetric
 	if serviceID != "" || containerID != "" {
@@ -237,14 +256,32 @@ func (s *Server) handleContainerMetrics(w http.ResponseWriter, r *http.Request) 
 			series = s.monitor.LiveContainerSeries(serviceID, containerID, from)
 		}
 		if len(series) < 2 {
-			if dbPts, err := s.store.QueryContainerMetrics(r.Context(), serviceID, containerID, gran, from, now); err == nil && len(dbPts) > len(series) {
-				series = dbPts
-			}
-			if len(series) < 2 && gran != "1m" {
-				if fb, err := s.store.QueryContainerMetrics(r.Context(), serviceID, containerID, "1m", from, now); err == nil && len(fb) > len(series) {
-					series = fb
+			if dbPts, err := s.store.QueryContainerMetrics(r.Context(), serviceID, containerID, gran, from, now); err == nil {
+				if serviceID != "" && containerID == "" {
+					dbPts = monitor.AggregateServiceContainerSeries(dbPts)
+				}
+				if len(dbPts) > len(series) {
+					series = dbPts
 				}
 			}
+			if len(series) < 2 && gran != "1m" {
+				if fb, err := s.store.QueryContainerMetrics(r.Context(), serviceID, containerID, "1m", from, now); err == nil {
+					if serviceID != "" && containerID == "" {
+						fb = monitor.AggregateServiceContainerSeries(fb)
+					}
+					if len(fb) > len(series) {
+						series = fb
+					}
+				}
+			}
+			if len(series) < 2 && !preferLive {
+				if live := s.monitor.LiveContainerSeries(serviceID, containerID, from); len(live) > len(series) {
+					series = live
+				}
+			}
+		}
+		if len(series) == 0 && len(containers) > 0 && serviceID != "" && containerID == "" {
+			series = monitor.AggregateServiceContainerSeries(containers)
 		}
 	}
 	if series == nil {
@@ -274,6 +311,11 @@ func (s *Server) handleAppMetrics(w http.ResponseWriter, r *http.Request) {
 		if len(series) < 2 && gran != "1m" {
 			if fb, err := s.store.QueryAppMetrics(r.Context(), serviceID, "1m", from, now); err == nil && len(fb) > len(series) {
 				series = fb
+			}
+		}
+		if len(series) < 2 && !preferLive {
+			if live := s.monitor.LiveAppSeries(serviceID, from); len(live) > len(series) {
+				series = live
 			}
 		}
 	}

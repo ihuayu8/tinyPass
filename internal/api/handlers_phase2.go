@@ -438,7 +438,7 @@ func (s *Server) handleSSHBootstrapNode(w http.ResponseWriter, r *http.Request) 
 
 	s.audit(r, "node.ssh_bootstrap", "node", node.ID, map[string]any{"name": node.Name, "host": req.Host})
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"node":   node,
+		"node":   s.nodeView(*node),
 		"output": res.Output,
 	})
 }

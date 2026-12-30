@@ -10,6 +10,45 @@ import { StatusStackedChart, TelemetryAreaChart } from '@/components/Charts'
 
 const ranges = ['15m', '1h', '6h', '24h', '7d', '30d'] as const
 
+function aggregateServiceContainers(list: ContainerMetric[]): ContainerMetric | undefined {
+  if (!list || list.length === 0) return undefined
+  const running = list.filter((c) => c.status === 'running')
+  const chosen = running.length > 0 ? running : list
+  if (chosen.length === 1) return chosen[0]
+  const base = { ...chosen[0] }
+  let cpu = 0
+  let mem = 0
+  let memLimit = 0
+  let netRx = 0
+  let netTx = 0
+  let blkR = 0
+  let blkW = 0
+  let pids = 0
+  let restarts = 0
+  for (const c of chosen) {
+    cpu += c.cpu_pct || 0
+    mem += c.mem_bytes || 0
+    memLimit += c.mem_limit_bytes || 0
+    netRx += c.net_rx_bps || 0
+    netTx += c.net_tx_bps || 0
+    blkR += c.block_read_bps || 0
+    blkW += c.block_write_bps || 0
+    pids += c.pids || 0
+    restarts += c.restart_count || 0
+  }
+  base.cpu_pct = Number(cpu.toFixed(2))
+  base.mem_bytes = mem
+  base.mem_limit_bytes = memLimit
+  base.mem_pct = memLimit > 0 ? Number(((mem / memLimit) * 100).toFixed(2)) : base.mem_pct
+  base.net_rx_bps = Number(netRx.toFixed(2))
+  base.net_tx_bps = Number(netTx.toFixed(2))
+  base.block_read_bps = Number(blkR.toFixed(2))
+  base.block_write_bps = Number(blkW.toFixed(2))
+  base.pids = pids
+  base.restart_count = restarts
+  return base
+}
+
 interface ServiceMonitoringTabProps {
   serviceId: string
   memLimitMB: number
@@ -30,12 +69,16 @@ export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer 
         api.containerMetrics({ service_id: serviceId, range: r }),
         api.appMetrics({ service_id: serviceId, range: r }),
       ])
-      const series = cm.series ?? []
+      const liveAgg = aggregateServiceContainers(cm.containers ?? [])
+      let series = cm.series ?? []
+      if (series.length === 0 && liveAgg) {
+        series = [liveAgg]
+      }
       setContainerSeries(series)
       setAppSeries(am.series ?? [])
       setSamples(am.samples ?? [])
       if (onLatestContainer) {
-        onLatestContainer(cm.containers?.[0] ?? series[series.length - 1])
+        onLatestContainer(liveAgg ?? series[series.length - 1])
       }
     } catch {}
   }
@@ -48,26 +91,35 @@ export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer 
     load(range)
   }, [serviceId, range])
 
-  // Subscribe to 5s live SSE stream when viewing 15m/1h
+  // Subscribe to 5s live SSE stream when viewing 15m/1h, with fallback polling while warming up
   useEffect(() => {
     if (range !== '15m' && range !== '1h') return
     const es = new EventSource('/api/v1/monitoring/stream')
     es.addEventListener('metrics', (e) => {
       try {
         const snap = JSON.parse((e as MessageEvent).data)
-        const matching: ContainerMetric | undefined = (snap.containers ?? []).find(
+        const matchingList: ContainerMetric[] = (snap.containers ?? []).filter(
           (c: ContainerMetric) => c.service_id === serviceId,
         )
-        if (matching) {
-          onLatestContainer?.(matching)
+        const agg = aggregateServiceContainers(matchingList)
+        if (agg) {
+          onLatestContainer?.(agg)
           setContainerSeries((prev) => {
-            if (prev.length > 0 && prev[prev.length - 1].ts_sec === matching.ts_sec) return prev
-            return [...prev.slice(-179), matching]
+            if (prev.length > 0 && prev[prev.length - 1].ts_sec === agg.ts_sec) {
+              return [...prev.slice(0, -1), agg]
+            }
+            return [...prev.slice(-179), agg]
           })
         }
       } catch {}
     })
-    return () => es.close()
+    const poll = setInterval(() => {
+      load(range)
+    }, 10000)
+    return () => {
+      clearInterval(poll)
+      es.close()
+    }
   }, [serviceId, range])
 
   // Enrich series with memory MB for crystal-clear Y axis

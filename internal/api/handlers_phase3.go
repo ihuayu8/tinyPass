@@ -297,14 +297,15 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req struct {
-		TemplateID  string            `json:"template_id"`
-		ProjectID   string            `json:"project_id"`
-		NodeID      string            `json:"node_id"`
-		ServiceName string            `json:"service_name"`
-		DomainHost  string            `json:"domain_host"`
-		HTTPSEnable bool              `json:"https_enabled"`
-		EnvValues   map[string]string `json:"env_values"`
-		CustomTpl   *templates.Template `json:"custom_template,omitempty"`
+		TemplateID   string              `json:"template_id"`
+		ProjectID    string              `json:"project_id"`
+		NodeID       string              `json:"node_id"`
+		ServiceName  string              `json:"service_name"`
+		DomainHost   string              `json:"domain_host"`
+		SkipDNSCheck bool                `json:"skip_dns_check"`
+		HTTPSEnable  bool                `json:"https_enabled"`
+		EnvValues    map[string]string   `json:"env_values"`
+		CustomTpl    *templates.Template `json:"custom_template,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -344,6 +345,14 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nodeID = nid
+	}
+
+	req.DomainHost = strings.TrimSpace(req.DomainHost)
+	if req.DomainHost != "" {
+		req.DomainHost = s.validateDomainBinding(w, r, nodeID, req.DomainHost, req.SkipDNSCheck)
+		if req.DomainHost == "" {
+			return
+		}
 	}
 
 	svcName := strings.TrimSpace(req.ServiceName)
@@ -388,17 +397,22 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if host := strings.ToLower(strings.TrimSpace(req.DomainHost)); host != "" {
-		_ = s.store.CreateDomain(r.Context(), &store.Domain{
+	if req.DomainHost != "" {
+		err := s.store.CreateDomain(r.Context(), &store.Domain{
 			ServiceID:     svc.ID,
 			NodeID:        nodeID,
 			TargetService: tpl.TargetService,
 			TargetPort:    tpl.DefaultPort,
-			Host:          host,
+			Host:          req.DomainHost,
 			PathPrefix:    "/",
 			HTTPSEnabled:  req.HTTPSEnable,
 			ForceHTTPS:    req.HTTPSEnable,
 		})
+		if err != nil {
+			_ = s.store.DeleteService(r.Context(), svc.ID)
+			writeErr(w, http.StatusConflict, "domain already exists or invalid")
+			return
+		}
 	}
 
 	dep, err := s.queue.Enqueue(r.Context(), svc, "template", u.Email)
@@ -406,7 +420,7 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	s.audit(r, "template.deploy", "service", svc.ID, map[string]any{"template": tpl.ID, "name": svc.Name})
+	s.audit(r, "template.deploy", "service", svc.ID, map[string]any{"template": tpl.ID, "name": svc.Name, "skip_dns_check": req.SkipDNSCheck})
 	writeJSON(w, http.StatusCreated, map[string]any{"service": svc, "deployment": dep})
 }
 

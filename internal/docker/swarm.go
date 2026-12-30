@@ -48,6 +48,12 @@ type SwarmPortConfig struct {
 	PublishMode   string `json:"PublishMode"`   // ingress | host
 }
 
+// SwarmNetworkAttachment defines an overlay network and DNS aliases attached to a Swarm service.
+type SwarmNetworkAttachment struct {
+	Target  string
+	Aliases []string
+}
+
 // SwarmDeploySpec describes the desired Docker Swarm Service state.
 type SwarmDeploySpec struct {
 	Name                string
@@ -60,6 +66,7 @@ type SwarmDeploySpec struct {
 	Ports               []SwarmPortConfig
 	Network             string
 	NetworkAliases      []string
+	ExtraNetworks       []SwarmNetworkAttachment
 	Replicas            int
 	UpdateOrder         string // start-first | stop-first
 	CPULimit            float64
@@ -211,13 +218,29 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 	if len(resources) > 0 {
 		taskTemplate["Resources"] = resources
 	}
+	var networks []map[string]any
+	seenNets := map[string]bool{}
 	if spec.Network != "" {
-		taskTemplate["Networks"] = []map[string]any{
-			{
-				"Target":  spec.Network,
-				"Aliases": spec.NetworkAliases,
-			},
+		seenNets[spec.Network] = true
+		networks = append(networks, map[string]any{
+			"Target":  spec.Network,
+			"Aliases": spec.NetworkAliases,
+		})
+	}
+	for _, extra := range spec.ExtraNetworks {
+		tgt := strings.TrimSpace(extra.Target)
+		if tgt == "" || seenNets[tgt] {
+			continue
 		}
+		seenNets[tgt] = true
+		entry := map[string]any{"Target": tgt}
+		if len(extra.Aliases) > 0 {
+			entry["Aliases"] = extra.Aliases
+		}
+		networks = append(networks, entry)
+	}
+	if len(networks) > 0 {
+		taskTemplate["Networks"] = networks
 	}
 
 	order := spec.UpdateOrder

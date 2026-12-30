@@ -1,0 +1,151 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/tinypass/tinypass/internal/store"
+)
+
+func TestNormalizeDomainHost(t *testing.T) {
+	for _, invalid := range []string{"", ".", ".app.test", "a..test", "a.test..", "http://app.test", "app.test:80", "app.test/docs", "127.0.0.1", strings.Repeat("x", 64) + ".test"} {
+		if got := normalizeDomainHost(invalid); got != "" {
+			t.Errorf("invalid domain %q normalized to %q", invalid, got)
+		}
+	}
+	if got := normalizeDomainHost(" *.Bücher.Example. "); got != "*.xn--bcher-kva.example" {
+		t.Fatalf("unexpected wildcard domain %q", got)
+	}
+	s := Server{lookupIP: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if !strings.HasSuffix(host, ".example.test.") || strings.Contains(host, "*") {
+			t.Fatalf("unexpected wildcard lookup %q", host)
+		}
+		return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+	}}
+	result := s.checkDomainDNS(t.Context(), "*.example.test", "203.0.113.10")
+	if result.Status != "matched" || result.Host != "*.example.test" {
+		t.Fatalf("unexpected wildcard check %+v", result)
+	}
+}
+
+func TestCheckDomainDNS(t *testing.T) {
+	const v4, v6 = "203.0.113.17", "2001:db8::1"
+	answers := []netip.Addr{netip.MustParseAddr(v4), netip.MustParseAddr("::ffff:" + v4), netip.MustParseAddr(v6)}
+	for _, tc := range []struct {
+		expected string
+		addrs    []netip.Addr
+		err      error
+		status   string
+	}{
+		{v4, answers, nil, "matched"},
+		{v6, answers, nil, "matched"},
+		{"203.0.113.2", answers, nil, "mismatch"},
+		{"", answers, nil, "no_public_ip"},
+		{v4, nil, nil, "unresolved"},
+		{v4, nil, &net.DNSError{IsNotFound: true}, "unresolved"},
+		{v4, nil, context.DeadlineExceeded, "lookup_failed"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			s := Server{lookupIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				if _, ok := ctx.Deadline(); !ok || network != "ip" || host != "app.example.test." {
+					t.Fatal("expected a bounded absolute A/AAAA query")
+				}
+				return tc.addrs, tc.err
+			}}
+			got := s.checkDomainDNS(t.Context(), "app.example.test", tc.expected)
+			if got.Status != tc.status || got.ExpectedIP != tc.expected || got.Addresses == nil {
+				t.Fatalf("check = %+v, want status %q for %s", got, tc.status, tc.expected)
+			}
+			if len(tc.addrs) != 0 && !slices.Equal(got.Addresses, []string{v6, v4}) {
+				t.Fatalf("unexpected normalized addresses %v", got.Addresses)
+			}
+		})
+	}
+}
+
+func TestDomainBindingChecksNodePublicIPBeforeWriting(t *testing.T) {
+	s, st, _, nodeID, token := setupNodeVisibilityServer(t, true)
+	ctx := t.Context()
+	const publicIP = "203.0.113.11"
+	info := store.NodeSystemInfo{PublicIP: publicIP}
+	if err := st.UpdateNodeHeartbeat(ctx, nodeID, "online", "172.18.0.2", "v1", info, true); err != nil {
+		t.Fatal(err)
+	}
+	project := &store.Project{Name: "DNS", Slug: "dns"}
+	env, err := st.CreateProject(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &store.Service{ProjectID: project.ID, EnvironmentID: env.ID, NodeID: nodeID, Name: "demo", Image: "nginx"}
+	if err := st.CreateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	resolved := "203.0.113.12"
+	s.lookupIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host != "app.example.test." {
+			t.Fatalf("unexpected DNS lookup %q", host)
+		}
+		return []netip.Addr{netip.MustParseAddr(resolved)}, nil
+	}
+	router := s.Router()
+	request := func(method, path, body string, want int) []byte {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	var nodes []nodeWithMetrics
+	if err := json.Unmarshal(request("GET", "/nodes", "", 200), &nodes); err != nil || len(nodes) != 1 || nodes[0].PublicIP != publicIP {
+		t.Fatalf("unexpected nodes %+v, err %v", nodes, err)
+	}
+	path := "/services/" + svc.ID + "/domains"
+	const body = `{"host":" App.Example.test. ","target_port":8080,"node_id":"other"}`
+	var failed struct {
+		Code  string         `json:"code"`
+		Check domainDNSCheck `json:"dns_check"`
+	}
+	if err := json.Unmarshal(request("POST", path, body, 422), &failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed.Code != "dns_check_failed" || failed.Check.Status != "mismatch" || failed.Check.ExpectedIP != publicIP ||
+		failed.Check.Host != "app.example.test" || !slices.Equal(failed.Check.Addresses, []string{resolved}) {
+		t.Fatalf("unexpected DNS guidance %+v", failed)
+	}
+	template := fmt.Sprintf(`{"project_id":%q,"node_id":%q,"domain_host":"app.example.test","custom_template":{"id":"new","image":"nginx","service_type":"app"}}`, project.ID, nodeID)
+	request("POST", "/templates/deploy", template, 422)
+	if services, err := st.ListServicesByProject(ctx, project.ID); err != nil || len(services) != 1 {
+		t.Fatalf("unexpected services after failed DNS check: %v, %v", services, err)
+	}
+	if domains, err := st.ListDomainsByNode(ctx, nodeID); err != nil || len(domains) != 0 {
+		t.Fatalf("unexpected domains after failed DNS check: %v, %v", domains, err)
+	}
+
+	resolved = publicIP
+	request("POST", path, body, 201)
+	domains, err := st.ListDomainsByService(ctx, svc.ID)
+	if err != nil || len(domains) != 1 || domains[0].Host != "app.example.test" || domains[0].NodeID != nodeID || domains[0].TargetPort != 8080 {
+		t.Fatalf("unexpected binding after retry: %v, %v", domains, err)
+	}
+	recheck := "/domains/" + domains[0].ID + "/dns"
+	request("GET", recheck, "", 200)
+	resolved = "203.0.113.99"
+	request("GET", recheck, "", 422)
+	if updated, err := st.ListDomainsByService(ctx, svc.ID); err != nil || len(updated) != 1 || updated[0].ID != domains[0].ID {
+		t.Fatalf("rechecking must not change bindings: %v, %v", updated, err)
+	}
+	request("POST", path, `{"host":"https://invalid.test/path","skip_dns_check":true}`, 400)
+	request("POST", path, `{"host":"proxied.example.test","skip_dns_check":true}`, 201)
+}

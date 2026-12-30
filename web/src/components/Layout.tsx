@@ -364,7 +364,7 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
                           <Cpu className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                           <span className="truncate">{n.name}</span>
                         </span>
-                        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{n.host_ip}</span>
+                        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{n.public_ip || '—'}</span>
                       </Command.Item>
                     ))}
                   </Command.Group>

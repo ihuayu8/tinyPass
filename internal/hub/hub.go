@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/tinypass/tinypass/internal/crypto"
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/netutil"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -72,6 +74,10 @@ func commandDisplayName(cmd string) string {
 		return "迁移时仅停止原应用"
 	case MsgRemoveAppSource:
 		return "应用迁移清理"
+	case MsgSwarmInspect:
+		return "Swarm 集群查询"
+	case MsgSwarmAction:
+		return "Swarm 节点管理"
 	case MsgUpdateAgent:
 		return "在线自更新"
 	default:
@@ -82,6 +88,7 @@ func commandDisplayName(cmd string) string {
 var (
 	preSelfUpdateSHAs = []string{"f269226", "3f9417f", "0e95a9c", "86f2c70", "3f4226d", "af60f56", "7334855"}
 	preMigrationSHAs  = []string{"f269226", "3f9417f", "0e95a9c", "86f2c70", "3f4226d", "af60f56", "7334855", "d2d935c"}
+	preSwarmMgmtSHAs  = []string{"f269226", "3f9417f", "0e95a9c", "86f2c70", "3f4226d", "af60f56", "7334855", "d2d935c", "4d977f7"}
 )
 
 func versionMatchesLegacyBuild(ver string, shas []string) bool {
@@ -105,6 +112,8 @@ func knownPreCommandVersion(agentVersion, cmd string) bool {
 		return versionMatchesLegacyBuild(agentVersion, preSelfUpdateSHAs)
 	case MsgDiscoverApps, MsgRemoveAppSource:
 		return versionMatchesLegacyBuild(agentVersion, preMigrationSHAs)
+	case MsgSwarmInspect, MsgSwarmAction:
+		return versionMatchesLegacyBuild(agentVersion, preSwarmMgmtSHAs)
 	default:
 		return false
 	}
@@ -113,6 +122,7 @@ func knownPreCommandVersion(agentVersion, cmd string) bool {
 type agentConn struct {
 	nodeID   string
 	nodeName string
+	peerIP   string
 	conn     *websocket.Conn
 	sendMu   sync.Mutex
 
@@ -297,6 +307,45 @@ func (h *Hub) IsNodeOnline(nodeID string) bool {
 	return ok
 }
 
+// DisconnectNode closes any active WebSocket session for a remote node (e.g. after token rotation or deletion).
+func (h *Hub) DisconnectNode(nodeID, reason string) {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return
+	}
+	h.mu.RLock()
+	ac, ok := h.agents[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return
+	}
+	ac.markClosed()
+	_ = ac.conn.Close(websocket.StatusGoingAway, reason)
+}
+
+// PingNode measures round-trip connectivity latency in milliseconds to a local or remote node.
+func (h *Hub) PingNode(ctx context.Context, nodeID string) (int64, error) {
+	if nodeID == "" || nodeID == h.localNodeID {
+		start := time.Now()
+		if err := h.localExec.Client().Ping(ctx); err != nil {
+			return 0, err
+		}
+		return time.Since(start).Milliseconds(), nil
+	}
+	h.mu.RLock()
+	ac, ok := h.agents[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return 0, fmt.Errorf("remote node %s is offline", nodeID)
+	}
+	start := time.Now()
+	if err := ac.conn.Ping(ctx); err != nil {
+		ac.markClosed()
+		_ = ac.conn.CloseNow()
+		return 0, fmt.Errorf("节点无响应，已重置连接: %w", err)
+	}
+	return time.Since(start).Milliseconds(), nil
+}
+
 // HandleAgentWS upgrades a remote Agent's WebSocket connection and runs its read loop.
 func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
@@ -323,6 +372,11 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(16 * 1024 * 1024)
 
 	ac := newAgentConn(node.ID, node.Name, node.AgentVersion, conn, r.Header)
+	peer := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	ac.peerIP = netutil.PublicIP(peer)
 	h.mu.Lock()
 	if prev, exists := h.agents[node.ID]; exists {
 		prev.markClosed()
@@ -402,6 +456,10 @@ func (h *Hub) handleAgentMessage(ac *agentConn, env Envelope) {
 		var p HeartbeatPayload
 		if err := json.Unmarshal(env.Payload, &p); err == nil {
 			ac.updateHeartbeat(p.AgentVersion, p.Capabilities)
+			// Older Agents report a container address. Prefer a public peer over it.
+			if netutil.PublicIP(p.HostIP) == "" {
+				p.HostIP = ac.peerIP
+			}
 			_ = h.store.UpdateNodeHeartbeat(context.Background(), nodeID, "online", p.HostIP, p.AgentVersion, p.SystemInfo, p.DockerAvailable)
 		}
 	case MsgMetricsBatch:
@@ -503,7 +561,7 @@ func (h *Hub) callAgent(ctx context.Context, nodeID, msgType string, payload any
 	var waitCancel context.CancelFunc
 	// Legacy agents without capability advertisement silently drop unknown commands;
 	// cap the wait for fast discovery calls so the UI doesn't spin for a full minute.
-	if !ac.advertisesCapabilities() && (msgType == MsgDiscoverApps || msgType == MsgRemoveAppSource) {
+	if !ac.advertisesCapabilities() && (msgType == MsgDiscoverApps || msgType == MsgStopAppSource || msgType == MsgRemoveAppSource || msgType == MsgSwarmInspect || msgType == MsgSwarmAction) {
 		waitCtx, waitCancel = context.WithTimeout(ctx, 20*time.Second)
 		defer waitCancel()
 	}
@@ -532,7 +590,7 @@ func (h *Hub) callAgent(ctx context.Context, nodeID, msgType string, payload any
 			_ = ac.conn.CloseNow()
 			return CommandResultPayload{}, fmt.Errorf("远程节点 %s 连接无响应，已重置连接，请等待节点重连后重试", ac.displayName())
 		}
-		if !ac.advertisesCapabilities() && (msgType == MsgDiscoverApps || msgType == MsgRemoveAppSource || msgType == MsgUpdateAgent) {
+		if !ac.advertisesCapabilities() && (msgType == MsgDiscoverApps || msgType == MsgStopAppSource || msgType == MsgRemoveAppSource || msgType == MsgUpdateAgent || msgType == MsgSwarmInspect || msgType == MsgSwarmAction) {
 			return CommandResultPayload{}, ac.unsupportedErr(msgType)
 		}
 		return CommandResultPayload{}, fmt.Errorf("远程节点 %s 执行%s超时，请检查该节点 Docker 服务状态后重试", ac.displayName(), commandDisplayName(msgType))
@@ -658,6 +716,11 @@ func (h *Hub) OpenTerminal(ctx context.Context, svc *store.Service, subService, 
 // UpdateNodeAgent asks a remote Agent to pull the target image and recreate its
 // own container with the same configuration (remote nodes only).
 func (h *Hub) UpdateNodeAgent(ctx context.Context, nodeID, image string) ([]string, error) {
+	return h.UpdateNodeAgentWithLogs(ctx, nodeID, image, nil)
+}
+
+// UpdateNodeAgentWithLogs triggers remote Agent self-update while streaming live pull logs via logFn.
+func (h *Hub) UpdateNodeAgentWithLogs(ctx context.Context, nodeID, image string, logFn func(string)) ([]string, error) {
 	if nodeID == h.localNodeID || nodeID == "" {
 		return nil, errors.New("the local control-plane node is upgraded together with the panel")
 	}
@@ -673,9 +736,24 @@ func (h *Hub) UpdateNodeAgent(ctx context.Context, nodeID, image string) ([]stri
 	if strings.TrimSpace(image) == "" {
 		return nil, errors.New("agent image is not configured")
 	}
-	res, err := h.callAgent(ctx, nodeID, MsgUpdateAgent, UpdateAgentPayload{Image: strings.TrimSpace(image)})
+	jobID := ""
+	if logFn != nil {
+		jobID = "agent-upd-" + store.NewID()
+		h.mu.Lock()
+		h.logSink[jobID] = logFn
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.logSink, jobID)
+			h.mu.Unlock()
+		}()
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgUpdateAgent, UpdateAgentPayload{
+		Image: strings.TrimSpace(image),
+		JobID: jobID,
+	})
 	if err != nil {
-		return nil, err
+		return res.Lines, err
 	}
 	return res.Lines, nil
 }
@@ -725,6 +803,36 @@ func (h *Hub) StopNodeAppSource(ctx context.Context, nodeID string, app *docker.
 		SwarmServiceID: app.SwarmServiceID,
 		SwarmName:      app.SwarmName,
 	})
+	return err
+}
+
+// InspectNodeSwarm returns Docker Swarm cluster status and member nodes for a local or remote server.
+func (h *Hub) InspectNodeSwarm(ctx context.Context, nodeID string) (*docker.SwarmClusterInfo, error) {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return h.localExec.Client().InspectSwarmCluster(ctx)
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgSwarmInspect, map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var info docker.SwarmClusterInfo
+	if len(res.Data) > 0 {
+		if err := json.Unmarshal(res.Data, &info); err != nil {
+			return nil, err
+		}
+	}
+	if info.SwarmNodes == nil {
+		info.SwarmNodes = []docker.SwarmNodeInfo{}
+	}
+	return &info, nil
+}
+
+// ExecuteNodeSwarmAction runs a Swarm cluster or member-node operation on a local or remote server.
+func (h *Hub) ExecuteNodeSwarmAction(ctx context.Context, nodeID string, req docker.SwarmActionRequest) error {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return h.localExec.ExecuteSwarmAction(ctx, req)
+	}
+	_, err := h.callAgent(ctx, nodeID, MsgSwarmAction, req)
 	return err
 }
 

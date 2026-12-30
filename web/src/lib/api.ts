@@ -146,9 +146,12 @@ export interface NodeItem {
   name: string
   mode: 'local' | 'remote'
   host_ip: string
+  public_ip?: string
   labels: string[]
   status: 'online' | 'offline' | 'degraded'
   agent_version: string
+  target_version?: string
+  needs_update?: boolean
   system_info: NodeSystemInfo
   docker_available: boolean
   last_seen_at: number
@@ -156,6 +159,78 @@ export interface NodeItem {
   live_metrics?: HostMetric
   container_count: number
   running_containers: number
+  service_count?: number
+  running_services?: number
+}
+
+export interface SwarmNodeInfo {
+  id: string
+  version: number
+  hostname: string
+  role: 'manager' | 'worker' | string
+  availability: 'active' | 'pause' | 'drain' | string
+  labels: Record<string, string>
+  state: 'ready' | 'down' | 'unknown' | 'disconnected' | string
+  addr: string
+  leader: boolean
+  reachability?: string
+  manager_addr?: string
+  engine_version?: string
+  os?: string
+  arch?: string
+  cpu_cores: number
+  mem_bytes: number
+  is_self: boolean
+}
+
+export interface SwarmClusterInfo {
+  local_node_state: 'active' | 'inactive' | 'pending' | 'error' | 'locked' | string
+  control_available: boolean
+  node_id?: string
+  node_addr?: string
+  cluster_id?: string
+  error?: string
+  managers: number
+  nodes_count: number
+  remote_managers?: string[]
+  advertise_addr?: string
+  worker_token?: string
+  manager_token?: string
+  join_worker_cmd?: string
+  join_manager_cmd?: string
+  swarm_nodes: SwarmNodeInfo[]
+}
+
+export interface AgentNodeUpdateState {
+  node_id: string
+  node_name: string
+  status: 'queued' | 'checking' | 'pulling' | 'restarting' | 'verifying' | 'up_to_date' | 'succeeded' | 'skipped' | 'failed'
+  progress_pct: number
+  current_version: string
+  new_version?: string
+  target_version: string
+  message: string
+  error?: string
+  logs?: string[]
+  started_at?: number
+  finished_at?: number
+}
+
+export interface AgentUpdateJob {
+  id: string
+  status: 'running' | 'completed' | 'failed'
+  target_version: string
+  image: string
+  progress_pct: number
+  total: number
+  up_to_date: number
+  updating: number
+  succeeded: number
+  failed: number
+  skipped: number
+  started_at: number
+  finished_at?: number
+  nodes: AgentNodeUpdateState[]
 }
 
 export interface Project {
@@ -548,6 +623,22 @@ export interface MigrateImportResult {
   error?: string
   service?: Service
   deployment?: Deployment
+  services?: Service[]
+  deployments?: Deployment[]
+}
+
+export interface DomainDNSCheck {
+  host: string
+  expected_ip: string
+  addresses: string[]
+  status: 'unresolved' | 'mismatch' | 'lookup_failed' | 'no_public_ip'
+}
+
+interface ApiErrorMeta {
+  code?: string
+  agentVersion?: string
+  canSelfUpdate?: boolean
+  dnsCheck?: DomainDNSCheck
 }
 
 export class ApiError extends Error {
@@ -555,16 +646,14 @@ export class ApiError extends Error {
   code?: string
   agentVersion?: string
   canSelfUpdate?: boolean
-  constructor(
-    status: number,
-    message: string,
-    meta?: { code?: string; agentVersion?: string; canSelfUpdate?: boolean },
-  ) {
+  dnsCheck?: DomainDNSCheck
+  constructor(status: number, message: string, meta?: ApiErrorMeta) {
     super(message)
     this.status = status
     this.code = meta?.code
     this.agentVersion = meta?.agentVersion
     this.canSelfUpdate = meta?.canSelfUpdate
+    this.dnsCheck = meta?.dnsCheck
   }
 }
 
@@ -579,7 +668,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     let msg = res.statusText
-    let meta: { code?: string; agentVersion?: string; canSelfUpdate?: boolean } | undefined
+    let meta: ApiErrorMeta | undefined
     try {
       const data = await res.json()
       if (data?.error) msg = data.error
@@ -588,6 +677,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
           code: data.code,
           agentVersion: data.agent_version,
           canSelfUpdate: data.can_self_update,
+          dnsCheck: data.dns_check,
         }
       }
     } catch {
@@ -684,6 +774,17 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteNode: (id: string) => request<{ status: string }>(`/api/v1/nodes/${id}`, { method: 'DELETE' }),
+  updateNode: (id: string, body: { name: string; host_ip: string; labels: string[] }) =>
+    request<NodeItem>(`/api/v1/nodes/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  rotateNodeToken: (id: string) =>
+    request<{ node_id: string; agent_token: string; install_command: string; reinstall_command: string }>(
+      `/api/v1/nodes/${id}/token/rotate`,
+      { method: 'POST' },
+    ),
+  pingNode: (id: string) =>
+    request<{ node_id: string; online: boolean; latency_ms: number }>(`/api/v1/nodes/${id}/ping`, { method: 'POST' }),
+  syncNodeRoutes: (id: string) =>
+    request<{ status: string; node_id: string }>(`/api/v1/nodes/${id}/sync-routes`, { method: 'POST' }),
   pruneNode: (id: string) =>
     request<{ containers_deleted: number; images_deleted: number; space_reclaimed: number }>(`/api/v1/nodes/${id}/prune`, {
       method: 'POST',
@@ -692,6 +793,54 @@ export const api = {
     request<{ status: string; image: string; lines: string[] }>(`/api/v1/nodes/${id}/update-agent`, {
       method: 'POST',
     }),
+  startBatchAgentUpdate: (body?: { node_ids?: string[]; force?: boolean }) =>
+    request<AgentUpdateJob>('/api/v1/nodes/update-agents', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  getAgentUpdateStatus: (jobId?: string) =>
+    request<{ target_version: string; agent_image: string; job: AgentUpdateJob | null }>(
+      jobId ? `/api/v1/nodes/update-agents/${jobId}` : '/api/v1/nodes/update-agents/status',
+    ),
+  inspectNodeSwarm: (nodeId: string) => request<SwarmClusterInfo>(`/api/v1/nodes/${nodeId}/swarm`),
+  swarmInit: (nodeId: string, body?: { advertise_addr?: string; listen_addr?: string }) =>
+    request<{ status: string; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/init`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  swarmJoin: (
+    nodeId: string,
+    body: {
+      manager_node_id?: string
+      role?: 'worker' | 'manager'
+      remote_addr?: string
+      join_token?: string
+      advertise_addr?: string
+    },
+  ) =>
+    request<{ status: string; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/join`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  swarmLeave: (nodeId: string, force = false) =>
+    request<{ status: string }>(`/api/v1/nodes/${nodeId}/swarm/leave`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  swarmUpdateNode: (
+    nodeId: string,
+    swarmNodeId: string,
+    body: { role?: string; availability?: string; labels?: Record<string, string>; update_labels?: boolean },
+  ) =>
+    request<{ status: string; swarm?: SwarmClusterInfo }>(`/api/v1/nodes/${nodeId}/swarm/nodes/${swarmNodeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  swarmRemoveNode: (nodeId: string, swarmNodeId: string, force = false) =>
+    request<{ status: string; swarm?: SwarmClusterInfo }>(
+      `/api/v1/nodes/${nodeId}/swarm/nodes/${swarmNodeId}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
   scanMigrateApps: (nodeId: string) =>
     request<{ node_id: string; apps: DiscoveredApp[] }>(`/api/v1/nodes/${nodeId}/migrate/scan`),
   importMigrateApps: (nodeId: string, body: { project_id: string; remove_original?: boolean; items: { key: string; name?: string }[] }) =>
@@ -753,8 +902,9 @@ export const api = {
   serviceAction: (id: string, action: 'start' | 'stop' | 'restart') =>
     request<{ status: string }>(`/api/v1/services/${id}/actions/${action}`, { method: 'POST' }),
   listServiceDeployments: (id: string) => request<Deployment[]>(`/api/v1/services/${id}/deployments`),
-  createDomain: (serviceId: string, body: Partial<Domain>) =>
+  createDomain: (serviceId: string, body: Partial<Domain> & { skip_dns_check?: boolean }) =>
     request<Domain>(`/api/v1/services/${serviceId}/domains`, { method: 'POST', body: JSON.stringify(body) }),
+  checkDomainDNS: (id: string) => request<{ status: 'matched'; host: string }>(`/api/v1/domains/${id}/dns`),
   deleteDomain: (id: string) => request<{ status: string }>(`/api/v1/domains/${id}`, { method: 'DELETE' }),
 
   // Monitoring

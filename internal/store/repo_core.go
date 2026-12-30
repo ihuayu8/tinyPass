@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/tinypass/tinypass/internal/netutil"
 )
 
 var ErrNotFound = errors.New("record not found")
@@ -346,14 +348,11 @@ func (s *Store) ListNodes(ctx context.Context) ([]Node, error) {
 
 func (s *Store) UpdateNodeHeartbeat(ctx context.Context, id, status, hostIP, version string, info NodeSystemInfo, dockerAvail bool) error {
 	now := time.Now().Unix()
-	infoBytes, _ := json.Marshal(info)
-	if hostIP != "" {
-		_, err := s.exec(ctx,
-			`UPDATE nodes SET status = ?, host_ip = ?, agent_version = ?, system_info_json = ?, docker_available = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
-			status, hostIP, version, string(infoBytes), dockerAvail, now, now, id,
-		)
-		return err
+	// Keep the configured host_ip independent of the address observed at runtime.
+	if info.PublicIP = netutil.PublicIP(info.PublicIP); info.PublicIP == "" {
+		info.PublicIP = netutil.PublicIP(hostIP)
 	}
+	infoBytes, _ := json.Marshal(info)
 	_, err := s.exec(ctx,
 		`UPDATE nodes SET status = ?, agent_version = ?, system_info_json = ?, docker_available = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
 		status, version, string(infoBytes), dockerAvail, now, now, id,
@@ -363,6 +362,26 @@ func (s *Store) UpdateNodeHeartbeat(ctx context.Context, id, status, hostIP, ver
 
 func (s *Store) UpdateNodeStatus(ctx context.Context, id, status string) error {
 	_, err := s.exec(ctx, `UPDATE nodes SET status = ?, updated_at = ? WHERE id = ?`, status, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) UpdateNode(ctx context.Context, id, name, hostIP string, labels []string) error {
+	if labels == nil {
+		labels = []string{}
+	}
+	labelsBytes, _ := json.Marshal(labels)
+	_, err := s.exec(ctx,
+		`UPDATE nodes SET name = ?, host_ip = ?, labels_json = ?, updated_at = ? WHERE id = ?`,
+		name, hostIP, string(labelsBytes), time.Now().Unix(), id,
+	)
+	return err
+}
+
+func (s *Store) UpdateNodeTokenHash(ctx context.Context, id, tokenHash string) error {
+	_, err := s.exec(ctx,
+		`UPDATE nodes SET token_hash = ?, updated_at = ? WHERE id = ? AND mode != 'local'`,
+		tokenHash, time.Now().Unix(), id,
+	)
 	return err
 }
 

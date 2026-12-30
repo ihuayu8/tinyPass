@@ -541,6 +541,7 @@ func (e *Engine) toolListNodes(ctx context.Context, _ *store.User, _ map[string]
 			"name":             n.Name,
 			"mode":             n.Mode,
 			"host_ip":          n.HostIP,
+			"public_ip":        n.PublicIP(),
 			"status":           status,
 			"docker_available": n.DockerAvailable,
 			"agent_version":    n.AgentVersion,

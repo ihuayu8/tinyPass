@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,6 +66,18 @@ type Service struct {
 
 	subMu       sync.RWMutex
 	subscribers map[chan LiveSnapshot]struct{}
+
+	svcIndexMu      sync.RWMutex
+	svcIndexUpdated time.Time
+	svcIndex        []serviceMatchEntry
+}
+
+type serviceMatchEntry struct {
+	serviceID   string
+	nodeID      string
+	containerID string
+	swarmName   string
+	composeProj string
 }
 
 func NewService(st *store.Store, localNodeID string, collector *NodeCollector, proxySrc ProxyTelemetrySource, version string, logger *slog.Logger) *Service {
@@ -281,7 +294,7 @@ func (s *Service) evictNodeTelemetry(nodeID string) {
 }
 
 func (s *Service) collectLocal(ctx context.Context) {
-	cCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	// Keep local node metadata fresh
@@ -312,8 +325,96 @@ func (s *Service) collectLocal(ctx context.Context) {
 	})
 }
 
+// resolveContainerServiceID recovers the owning tinyPass service ID for containers
+// whose Docker labels did not include tinypass.service_id (e.g. legacy/existing Compose stacks
+// or workloads reported by older remote Agents).
+func (s *Service) resolveContainerServiceID(nodeID, containerID, containerName string) string {
+	if s.store == nil {
+		return ""
+	}
+	entries := s.cachedServiceIndex()
+	if len(entries) == 0 {
+		return ""
+	}
+	cleanName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
+
+	match := func(sameNodeOnly bool) string {
+		for _, e := range entries {
+			if sameNodeOnly && e.nodeID != nodeID {
+				continue
+			}
+			if containerID != "" && e.containerID != "" && containerID == e.containerID {
+				return e.serviceID
+			}
+			if cleanName == "" {
+				continue
+			}
+			if e.swarmName != "" && (cleanName == e.swarmName || strings.HasPrefix(cleanName, e.swarmName+".")) {
+				return e.serviceID
+			}
+			if e.composeProj != "" && (strings.HasPrefix(cleanName, e.composeProj+"-") || strings.HasPrefix(cleanName, e.composeProj+"_")) {
+				return e.serviceID
+			}
+		}
+		return ""
+	}
+	if id := match(true); id != "" {
+		return id
+	}
+	return match(false)
+}
+
+func (s *Service) cachedServiceIndex() []serviceMatchEntry {
+	now := time.Now()
+	s.svcIndexMu.RLock()
+	if !s.svcIndexUpdated.IsZero() && now.Sub(s.svcIndexUpdated) < 8*time.Second {
+		entries := s.svcIndex
+		s.svcIndexMu.RUnlock()
+		return entries
+	}
+	s.svcIndexMu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	svcs, err := s.store.ListAllServices(ctx, "")
+	if err != nil {
+		s.svcIndexMu.RLock()
+		entries := s.svcIndex
+		s.svcIndexMu.RUnlock()
+		return entries
+	}
+	next := make([]serviceMatchEntry, 0, len(svcs))
+	for i := range svcs {
+		sv := &svcs[i]
+		next = append(next, serviceMatchEntry{
+			serviceID:   sv.ID,
+			nodeID:      sv.NodeID,
+			containerID: sv.ContainerID,
+			swarmName:   docker.ContainerNameForService(sv),
+			composeProj: docker.ComposeProjectName(sv),
+		})
+	}
+	s.svcIndexMu.Lock()
+	s.svcIndex = next
+	s.svcIndexUpdated = now
+	s.svcIndexMu.Unlock()
+	return next
+}
+
 // IngestNodeBatch stores telemetry from either the local node or any remote Agent.
 func (s *Service) IngestNodeBatch(nodeID string, batch hub.MetricsBatchPayload) {
+	// Resolve missing ServiceIDs before taking the metrics lock so DB lookups never block readers.
+	if len(batch.Containers) > 0 {
+		resolved := make([]store.ContainerMetric, len(batch.Containers))
+		copy(resolved, batch.Containers)
+		for i := range resolved {
+			if resolved[i].ServiceID == "" {
+				resolved[i].ServiceID = s.resolveContainerServiceID(nodeID, resolved[i].ContainerID, resolved[i].ContainerName)
+			}
+		}
+		batch.Containers = resolved
+	}
+
 	s.mu.Lock()
 	if batch.Host != nil {
 		h := *batch.Host
@@ -415,6 +516,8 @@ func (s *Service) LiveHostSeries(nodeID string, sinceSec int64) []store.HostMetr
 }
 
 // LiveContainerSeries returns recent 5s container points for a service or container ID.
+// When querying by serviceID, concurrent replica containers at the same timestamp are aggregated
+// and stopped/exited historical task containers are excluded whenever running containers exist.
 func (s *Service) LiveContainerSeries(serviceID, containerID string, sinceSec int64) []store.ContainerMetric {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -434,7 +537,73 @@ func (s *Service) LiveContainerSeries(serviceID, containerID string, sinceSec in
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp < out[j].Timestamp })
+	return AggregateServiceContainerSeries(out)
+}
+
+// AggregateServiceContainerSeries merges per-container samples of a single service by timestamp,
+// preferring running containers over exited/shutdown task containers at each bucket.
+func AggregateServiceContainerSeries(points []store.ContainerMetric) []store.ContainerMetric {
+	if len(points) == 0 {
+		return nil
+	}
+	byTS := make(map[int64][]store.ContainerMetric, len(points))
+	timestamps := make([]int64, 0, len(points))
+	for _, p := range points {
+		if _, ok := byTS[p.Timestamp]; !ok {
+			timestamps = append(timestamps, p.Timestamp)
+		}
+		byTS[p.Timestamp] = append(byTS[p.Timestamp], p)
+	}
+	sort.Slice(timestamps, func(i, j int) bool { return timestamps[i] < timestamps[j] })
+
+	out := make([]store.ContainerMetric, 0, len(timestamps))
+	for _, ts := range timestamps {
+		group := byTS[ts]
+		var running []store.ContainerMetric
+		for _, g := range group {
+			if g.Status == "running" {
+				running = append(running, g)
+			}
+		}
+		chosen := running
+		if len(chosen) == 0 {
+			chosen = group
+		}
+		if len(chosen) == 1 {
+			out = append(out, chosen[0])
+			continue
+		}
+		agg := chosen[0]
+		agg.CPUPct = 0
+		agg.MemBytes = 0
+		agg.MemLimitBytes = 0
+		agg.NetRxBps = 0
+		agg.NetTxBps = 0
+		agg.BlockReadBps = 0
+		agg.BlockWriteBps = 0
+		agg.PIDs = 0
+		agg.RestartCount = 0
+		for _, c := range chosen {
+			agg.CPUPct += c.CPUPct
+			agg.MemBytes += c.MemBytes
+			agg.MemLimitBytes += c.MemLimitBytes
+			agg.NetRxBps += c.NetRxBps
+			agg.NetTxBps += c.NetTxBps
+			agg.BlockReadBps += c.BlockReadBps
+			agg.BlockWriteBps += c.BlockWriteBps
+			agg.PIDs += c.PIDs
+			agg.RestartCount += c.RestartCount
+		}
+		agg.CPUPct = round2(agg.CPUPct)
+		agg.NetRxBps = round2(agg.NetRxBps)
+		agg.NetTxBps = round2(agg.NetTxBps)
+		agg.BlockReadBps = round2(agg.BlockReadBps)
+		agg.BlockWriteBps = round2(agg.BlockWriteBps)
+		if agg.MemLimitBytes > 0 {
+			agg.MemPct = round2(float64(agg.MemBytes) / float64(agg.MemLimitBytes) * 100.0)
+		}
+		out = append(out, agg)
+	}
 	return out
 }
 
@@ -600,7 +769,10 @@ func (s *Service) evaluateAlerts(ctx context.Context) {
 					if n.Status != "online" {
 						triggered = true
 						observed = 1
-						msg = fmt.Sprintf("Node %s (%s) is offline", n.Name, n.HostIP)
+						msg = fmt.Sprintf("Node %s is offline", n.Name)
+						if ip := n.PublicIP(); ip != "" {
+							msg = fmt.Sprintf("Node %s (%s) is offline", n.Name, ip)
+						}
 						break
 					}
 				}

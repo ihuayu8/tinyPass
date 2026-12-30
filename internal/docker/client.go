@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -243,8 +244,15 @@ type ContainerFullInspect struct {
 		OpenStdin    bool                `json:"OpenStdin"`
 	} `json:"Config"`
 	HostConfig struct {
-		AutoRemove   bool     `json:"AutoRemove"`
-		Binds        []string `json:"Binds"`
+		AutoRemove      bool     `json:"AutoRemove"`
+		PublishAllPorts bool     `json:"PublishAllPorts"`
+		Binds           []string `json:"Binds"`
+		Mounts          []struct {
+			Type     string `json:"Type"`
+			Source   string `json:"Source"`
+			Target   string `json:"Target"`
+			ReadOnly bool   `json:"ReadOnly"`
+		} `json:"Mounts"`
 		PortBindings map[string][]struct {
 			HostIP   string `json:"HostIp"`
 			HostPort string `json:"HostPort"`
@@ -271,6 +279,10 @@ type ContainerFullInspect struct {
 		RW          bool   `json:"RW"`
 	} `json:"Mounts"`
 	NetworkSettings struct {
+		Ports map[string][]struct {
+			HostIP   string `json:"HostIp"`
+			HostPort string `json:"HostPort"`
+		} `json:"Ports"`
 		Networks map[string]struct {
 			Aliases []string `json:"Aliases"`
 		} `json:"Networks"`
@@ -476,11 +488,12 @@ func (c *Client) RemoveContainer(ctx context.Context, idOrName string, force boo
 	return c.doJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(idOrName)+q, nil, nil)
 }
 
-// RawStats matches Docker's /containers/{id}/stats?stream=false payload.
+// RawStats matches Docker's /containers/{id}/stats?stream=false&one-shot=true payload.
 type RawStats struct {
 	CPUStats struct {
 		CPUUsage struct {
-			TotalUsage uint64 `json:"total_usage"`
+			TotalUsage  uint64   `json:"total_usage"`
+			PercpuUsage []uint64 `json:"percpu_usage"`
 		} `json:"cpu_usage"`
 		SystemCPUUsage uint64 `json:"system_cpu_usage"`
 		OnlineCPUs     uint64 `json:"online_cpus"`
@@ -513,36 +526,55 @@ type RawStats struct {
 
 // ContainerStatsSnapshot contains normalized single-sample container metrics.
 type ContainerStatsSnapshot struct {
-	CPUPct        float64
-	MemBytes      uint64
-	MemLimitBytes uint64
-	MemPct        float64
-	NetRxBytes    uint64
-	NetTxBytes    uint64
-	BlockRead     uint64
-	BlockWrite    uint64
-	PIDs          uint64
+	CPUPct         float64
+	TotalCPUUsage  uint64
+	SystemCPUUsage uint64
+	OnlineCPUs     uint64
+	MemBytes       uint64
+	MemLimitBytes  uint64
+	MemPct         float64
+	NetRxBytes     uint64
+	NetTxBytes     uint64
+	BlockRead      uint64
+	BlockWrite     uint64
+	PIDs           uint64
 }
 
 func (c *Client) ContainerStats(ctx context.Context, idOrName string) (*ContainerStatsSnapshot, error) {
 	var raw RawStats
-	if err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/stats?stream=false", nil, &raw); err != nil {
+	// Use one-shot=true so Docker returns immediately (~3ms) instead of blocking ~1s per container.
+	// NodeCollector computes exact CPU% from TotalCPUUsage/SystemCPUUsage deltas across 5s ticks,
+	// while still honoring PreCPUStats when present.
+	if err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/stats?stream=false&one-shot=true", nil, &raw); err != nil {
 		return nil, err
 	}
-	snap := &ContainerStatsSnapshot{
-		MemLimitBytes: raw.MemoryStats.Limit,
-		PIDs:          raw.PidsStats.Current,
+	onlineCPUs := raw.CPUStats.OnlineCPUs
+	if onlineCPUs == 0 {
+		onlineCPUs = uint64(len(raw.CPUStats.CPUUsage.PercpuUsage))
 	}
-
-	// CPU % calculation following Docker CLI algorithm
-	cpuDelta := float64(raw.CPUStats.CPUUsage.TotalUsage) - float64(raw.PreCPUStats.CPUUsage.TotalUsage)
-	sysDelta := float64(raw.CPUStats.SystemCPUUsage) - float64(raw.PreCPUStats.SystemCPUUsage)
-	onlineCPUs := float64(raw.CPUStats.OnlineCPUs)
+	if onlineCPUs == 0 {
+		onlineCPUs = uint64(runtime.NumCPU())
+	}
 	if onlineCPUs == 0 {
 		onlineCPUs = 1
 	}
-	if sysDelta > 0 && cpuDelta > 0 {
-		snap.CPUPct = (cpuDelta / sysDelta) * onlineCPUs * 100.0
+
+	snap := &ContainerStatsSnapshot{
+		TotalCPUUsage:  raw.CPUStats.CPUUsage.TotalUsage,
+		SystemCPUUsage: raw.CPUStats.SystemCPUUsage,
+		OnlineCPUs:     onlineCPUs,
+		MemLimitBytes:  raw.MemoryStats.Limit,
+		PIDs:           raw.PidsStats.Current,
+	}
+
+	// CPU % calculation when PreCPUStats is populated by the daemon
+	if raw.PreCPUStats.SystemCPUUsage > 0 && raw.CPUStats.SystemCPUUsage > raw.PreCPUStats.SystemCPUUsage &&
+		raw.CPUStats.CPUUsage.TotalUsage >= raw.PreCPUStats.CPUUsage.TotalUsage {
+		cpuDelta := float64(raw.CPUStats.CPUUsage.TotalUsage - raw.PreCPUStats.CPUUsage.TotalUsage)
+		sysDelta := float64(raw.CPUStats.SystemCPUUsage - raw.PreCPUStats.SystemCPUUsage)
+		if sysDelta > 0 && cpuDelta > 0 {
+			snap.CPUPct = (cpuDelta / sysDelta) * float64(onlineCPUs) * 100.0
+		}
 	}
 
 	// Working set memory (subtract inactive_file / cache)

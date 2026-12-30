@@ -105,7 +105,7 @@ export function TelemetryAreaChart({
               stroke={s.color}
               strokeWidth={1.75}
               fill={`url(#grad-${s.key})`}
-              dot={false}
+              dot={data.length <= 1 ? { r: 3, strokeWidth: 1.5 } : false}
               isAnimationActive={false}
             />
           ))}

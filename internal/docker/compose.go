@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -170,11 +172,16 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	}
 
 	// Build Swarm Mounts (Named Volumes + Host Bind Mounts + File Mounts)
+	_, inDockerErr := os.Stat("/.dockerenv")
+	runningInContainer := inDockerErr == nil
+	absDataDir, _ := filepath.Abs(e.dataDir)
+
 	var mounts []SwarmServiceMount
+	mountTargetSeen := map[string]bool{}
 	for _, v := range svc.Volumes {
 		src := strings.TrimSpace(v.Source)
 		tgt := strings.TrimSpace(v.Target)
-		if src == "" || tgt == "" {
+		if src == "" || tgt == "" || mountTargetSeen[tgt] {
 			continue
 		}
 		mType := v.Type
@@ -184,8 +191,16 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 			if absSrc, err := filepath.Abs(src); err == nil {
 				src = absSrc
 			}
-			_ = os.MkdirAll(src, 0o755)
+			// Only auto-create missing host directories when running directly on the host
+			// or inside the shared dataDir mount; avoid creating dummy paths inside the container
+			// rootfs or clobbering existing host file bind mounts.
+			if !runningInContainer || (absDataDir != "" && strings.HasPrefix(src, absDataDir)) {
+				if _, err := os.Stat(src); os.IsNotExist(err) {
+					_ = os.MkdirAll(src, 0o755)
+				}
+			}
 		}
+		mountTargetSeen[tgt] = true
 		mounts = append(mounts, SwarmServiceMount{
 			Type:     mType,
 			Source:   src,
@@ -219,8 +234,10 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		}
 	}
 
-	// Build Swarm EndpointSpec Published Ports
+	// Build Swarm EndpointSpec Published Ports (deduplicated so Swarm never rejects duplicate published ports)
 	var ports []SwarmPortConfig
+	portSeen := map[string]bool{}
+	hostPortSeen := map[string]bool{}
 	for _, p := range svc.Ports {
 		if p.ContainerPort <= 0 {
 			continue
@@ -233,6 +250,18 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		if pubMode != "host" {
 			pubMode = "ingress"
 		}
+		pairKey := fmt.Sprintf("%d:%d/%s", p.HostPort, p.ContainerPort, proto)
+		if portSeen[pairKey] {
+			continue
+		}
+		if p.HostPort > 0 {
+			hpKey := fmt.Sprintf("%d/%s", p.HostPort, proto)
+			if hostPortSeen[hpKey] {
+				continue
+			}
+			hostPortSeen[hpKey] = true
+		}
+		portSeen[pairKey] = true
 		ports = append(ports, SwarmPortConfig{
 			Protocol:      proto,
 			TargetPort:    p.ContainerPort,
@@ -241,16 +270,41 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		})
 	}
 
-	labels := map[string]string{
-		"tinypass.managed":       "true",
-		"tinypass.service_id":    svc.ID,
-		"tinypass.project_id":    svc.ProjectID,
-		"tinypass.service":       svc.Name,
-		"tinypass.deployment_id": deploymentID,
-	}
+	labels := map[string]string{}
 	for k, v := range svc.CustomLabels {
 		if strings.TrimSpace(k) != "" {
 			labels[strings.TrimSpace(k)] = v
+		}
+	}
+	// Always stamp authoritative tinyPass management labels last so user labels cannot override them.
+	labels["tinypass.managed"] = "true"
+	labels["tinypass.service_id"] = svc.ID
+	labels["tinypass.project_id"] = svc.ProjectID
+	labels["tinypass.service"] = svc.Name
+	labels["tinypass.deployment_id"] = deploymentID
+
+	var extraNetworks []SwarmNetworkAttachment
+	if stackNetName := strings.TrimSpace(svc.CustomLabels["tinypass.stack_network"]); stackNetName != "" && stackNetName != overlayNet {
+		if stackOverlay, sErr := e.client.EnsureOverlayNetwork(ctx, stackNetName); sErr == nil && stackOverlay != "" {
+			var aliases []string
+			aliasSeen := map[string]bool{}
+			addAlias := func(a string) {
+				a = strings.TrimSpace(a)
+				if a == "" || aliasSeen[a] {
+					return
+				}
+				aliasSeen[a] = true
+				aliases = append(aliases, a)
+			}
+			addAlias(svc.CustomLabels["tinypass.stack_alias"])
+			addAlias(sanitizeName(svc.Name))
+			addAlias(swarmSvcName)
+			extraNetworks = append(extraNetworks, SwarmNetworkAttachment{
+				Target:  stackOverlay,
+				Aliases: aliases,
+			})
+		} else if sErr != nil {
+			logFn("[warn] stack overlay network " + stackNetName + ": " + sErr.Error())
 		}
 	}
 
@@ -266,10 +320,7 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		order = "start-first"
 	}
 
-	var cmdSlice []string
-	if strings.TrimSpace(svc.Command) != "" {
-		cmdSlice = []string{"/bin/sh", "-c", strings.TrimSpace(svc.Command)}
-	}
+	cmdSlice := parseSwarmCommand(svc.Command)
 
 	spec := SwarmDeploySpec{
 		Name:                swarmSvcName,
@@ -282,6 +333,7 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		Ports:               ports,
 		Network:             overlayNet,
 		NetworkAliases:      []string{sanitizeName(svc.Name), swarmSvcName},
+		ExtraNetworks:       extraNetworks,
 		Replicas:            replicas,
 		UpdateOrder:         order,
 		CPULimit:            svc.CPULimit,
@@ -477,12 +529,107 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, logFn 
 	}
 
 	proj := composeProjectName(svc)
+	args := []string{"compose", "-p", proj, "-f", composeFile}
+	if overrideYAML, ok := buildComposeLabelsOverrideYAML(svc); ok {
+		overrideFile := filepath.Join(stackDir, "docker-compose.tinypass.yml")
+		if err := os.WriteFile(overrideFile, overrideYAML, 0o644); err == nil {
+			args = append(args, "-f", overrideFile)
+		}
+	}
+	args = append(args, "up", "-d", "--remove-orphans", "--build")
+
 	logFn(fmt.Sprintf("==> Deploying Compose stack %s ...", proj))
-	if err := runStreamedCommand(ctx, stackDir, nil, logFn, "docker", "compose", "-p", proj, "-f", composeFile, "up", "-d", "--remove-orphans", "--build"); err != nil {
+	if err := runStreamedCommand(ctx, stackDir, nil, logFn, "docker", args...); err != nil {
 		return "", "", "", fmt.Errorf("docker compose up failed: %w", err)
 	}
 	logFn("==> Compose stack is up")
 	return proj, "compose:" + proj, "", nil
+}
+
+// buildComposeLabelsOverrideYAML builds a small docker-compose override file that stamps
+// tinyPass management labels onto every Compose service so container monitoring and discovery
+// recognize them automatically.
+func buildComposeLabelsOverrideYAML(svc *store.Service) ([]byte, bool) {
+	var parsed struct {
+		Services map[string]any `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(svc.ComposeYAML), &parsed); err != nil || len(parsed.Services) == 0 {
+		return nil, false
+	}
+	override := map[string]any{
+		"services": map[string]any{},
+	}
+	svcsMap := override["services"].(map[string]any)
+	for name := range parsed.Services {
+		svcsMap[name] = map[string]any{
+			"labels": map[string]string{
+				"tinypass.managed":    "true",
+				"tinypass.service_id": svc.ID,
+				"tinypass.project_id": svc.ProjectID,
+				"tinypass.service":    svc.Name,
+			},
+		}
+	}
+	raw, err := yaml.Marshal(override)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// parseSwarmCommand converts svc.Command into ContainerSpec.Command argv.
+// Direct "exec '...' '...'" commands generated during migration are unwrapped into raw argv
+// so distroless/scratch images without /bin/sh also run cleanly in Docker Swarm.
+func parseSwarmCommand(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "exec "); ok {
+		if argv, ok := parseSingleQuotedArgv(strings.TrimSpace(rest)); ok && len(argv) > 0 {
+			return argv
+		}
+	}
+	return []string{"/bin/sh", "-c", trimmed}
+}
+
+func parseSingleQuotedArgv(s string) ([]string, bool) {
+	var args []string
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if s[i] != '\'' {
+			return nil, false
+		}
+		var b strings.Builder
+		for i < n && s[i] == '\'' {
+			i++ // opening quote
+			for i < n && s[i] != '\'' {
+				b.WriteByte(s[i])
+				i++
+			}
+			if i >= n {
+				return nil, false
+			}
+			i++ // closing quote
+			// Support '\'' escaped single-quote sequences produced by shellJoin
+			if i+1 < n && s[i] == '\\' && s[i+1] == '\'' {
+				b.WriteByte('\'')
+				i += 2
+			}
+		}
+		if i < n && s[i] != ' ' && s[i] != '\t' {
+			return nil, false
+		}
+		args = append(args, b.String())
+	}
+	return args, len(args) > 0
 }
 
 // ServiceAction executes start / stop / restart / scale / remove on Swarm Services or Compose stacks.

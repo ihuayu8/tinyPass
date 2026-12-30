@@ -22,11 +22,13 @@ type migrateImportItem struct {
 }
 
 type migrateImportResult struct {
-	Key        string            `json:"key"`
-	OK         bool              `json:"ok"`
-	Error      string            `json:"error,omitempty"`
-	Service    *store.Service    `json:"service,omitempty"`
-	Deployment *store.Deployment `json:"deployment,omitempty"`
+	Key         string              `json:"key"`
+	OK          bool                `json:"ok"`
+	Error       string              `json:"error,omitempty"`
+	Service     *store.Service      `json:"service,omitempty"`
+	Deployment  *store.Deployment   `json:"deployment,omitempty"`
+	Services    []*store.Service    `json:"services,omitempty"`
+	Deployments []*store.Deployment `json:"deployments,omitempty"`
 }
 
 // scanMigrateableApps returns host workloads that are not managed by tinyPass.
@@ -181,10 +183,25 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 		if baseName == "" {
 			baseName = app.Name
 		}
-		svcName := uniqueName(baseName)
-		svc := docker.ServiceFromDiscoveredApp(&app, req.ProjectID, env.ID, nodeID, svcName)
-		if err := s.store.CreateService(opCtx, svc); err != nil {
-			res.Error = "创建服务配置失败: " + err.Error()
+		svcs := docker.ServicesFromDiscoveredApp(&app, req.ProjectID, env.ID, nodeID, baseName)
+		for _, sv := range svcs {
+			sv.Name = uniqueName(sv.Name)
+		}
+
+		created := make([]*store.Service, 0, len(svcs))
+		var createErr error
+		for _, sv := range svcs {
+			if err := s.store.CreateService(opCtx, sv); err != nil {
+				createErr = err
+				break
+			}
+			created = append(created, sv)
+		}
+		if createErr != nil {
+			for _, sv := range created {
+				_ = s.store.DeleteService(opCtx, sv.ID)
+			}
+			res.Error = "创建服务配置失败: " + createErr.Error()
 			results = append(results, res)
 			continue
 		}
@@ -193,7 +210,9 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 		stopErr := s.hub.StopNodeAppSource(stopCtx, nodeID, &app, req.RemoveOriginal)
 		cancel()
 		if stopErr != nil {
-			_ = s.store.DeleteService(opCtx, svc.ID)
+			for _, sv := range created {
+				_ = s.store.DeleteService(opCtx, sv.ID)
+			}
 			var unsupported *hub.AgentUnsupportedCommandError
 			if len(results) == 0 && errors.As(stopErr, &unsupported) {
 				writeMigrateErr(w, stopErr)
@@ -207,21 +226,38 @@ func (s *Server) handleImportMigrateApps(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 
-		dep, enqueueErr := s.queue.Enqueue(opCtx, svc, "migrate", u.Email)
-		if enqueueErr != nil {
-			_ = s.store.UpdateServiceRuntime(opCtx, svc.ID, "error", "", "")
-			res.Service = svc
-			res.Error = "原应用已停止，但创建部署任务失败: " + enqueueErr.Error()
-			if req.RemoveOriginal {
-				res.Error = "原应用已移除，但创建部署任务失败: " + enqueueErr.Error()
+		deps := make([]*store.Deployment, 0, len(created))
+		var enqueueErrs []string
+		for _, sv := range created {
+			dep, enqueueErr := s.queue.Enqueue(opCtx, sv, "migrate", u.Email)
+			if enqueueErr != nil {
+				_ = s.store.UpdateServiceRuntime(opCtx, sv.ID, "error", "", "")
+				enqueueErrs = append(enqueueErrs, sv.Name+": "+enqueueErr.Error())
+				continue
 			}
+			deps = append(deps, dep)
+		}
+
+		res.Services = created
+		res.Deployments = deps
+		if len(created) > 0 {
+			res.Service = created[0]
+		}
+		if len(deps) > 0 {
+			res.Deployment = deps[0]
+		}
+
+		if len(enqueueErrs) > 0 {
+			prefix := "原应用已停止，部分/全部创建部署任务失败: "
+			if req.RemoveOriginal {
+				prefix = "原应用已移除，部分/全部创建部署任务失败: "
+			}
+			res.Error = prefix + strings.Join(enqueueErrs, "; ")
 			results = append(results, res)
 			continue
 		}
 
 		res.OK = true
-		res.Service = svc
-		res.Deployment = dep
 		succeededKeys = append(succeededKeys, item.Key)
 		results = append(results, res)
 	}

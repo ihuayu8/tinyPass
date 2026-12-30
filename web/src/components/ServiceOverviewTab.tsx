@@ -340,6 +340,8 @@ export function ServiceOverviewTab({
                   <DomainLink
                     key={d.id}
                     domain={d}
+                    publicIP={portHost}
+                    ports={svc.ports}
                     className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-secondary/40 px-3 py-2 transition-colors hover:border-sky-400/50"
                   >
                     <span className="flex min-w-0 items-center gap-2 text-sky-400">

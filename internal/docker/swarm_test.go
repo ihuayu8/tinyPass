@@ -22,8 +22,11 @@ func TestBuildSwarmServicePayload(t *testing.T) {
 		Ports: []SwarmPortConfig{
 			{Protocol: "tcp", TargetPort: 80, PublishedPort: 8088, PublishMode: "ingress"},
 		},
-		Network:             "tinypass-net",
-		NetworkAliases:      []string{"web", "tp-web-12345678"},
+		Network:        "tinypass-net",
+		NetworkAliases: []string{"web", "tp-web-12345678"},
+		ExtraNetworks: []SwarmNetworkAttachment{
+			{Target: "tp-stack-shop", Aliases: []string{"web", "shop-web"}},
+		},
 		Replicas:            3,
 		UpdateOrder:         "start-first",
 		CPULimit:            1.5,
@@ -70,6 +73,10 @@ func TestBuildSwarmServicePayload(t *testing.T) {
 	cs := tt["ContainerSpec"].(map[string]any)
 	if cs["Dir"] != "/usr/share/nginx/html" {
 		t.Fatalf("unexpected workdir: %v", cs["Dir"])
+	}
+	nets := tt["Networks"].([]map[string]any)
+	if len(nets) != 2 || nets[0]["Target"] != "tinypass-net" || nets[1]["Target"] != "tp-stack-shop" {
+		t.Fatalf("expected main + extra stack overlay networks, got %+v", nets)
 	}
 	mounts := cs["Mounts"].([]SwarmServiceMount)
 	if len(mounts) != 2 || mounts[1].ReadOnly != true {

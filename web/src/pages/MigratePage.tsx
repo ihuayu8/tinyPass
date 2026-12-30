@@ -270,34 +270,47 @@ export function MigratePage() {
 
   const displayKind = (kind: string) => t(`migrate.kind.${kind}` as TranslationKey)
 
-  const renderResultRow = (r: MigrateImportResult) => (
-    <div
-      key={r.key}
-      className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-background/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
-    >
-      <div className="flex min-w-0 items-start gap-2">
-        {r.ok ? (
-          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-        ) : (
-          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
-        )}
-        <div className="min-w-0">
-          <div className="truncate text-xs font-medium">{resultNames[r.key] || r.key}</div>
-          <div className={cn('text-[11px]', r.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
-            {r.ok ? t('migrate.resultQueued') : r.error || t('migrate.resultFailed')}
+  const renderResultRow = (r: MigrateImportResult) => {
+    const createdServices = r.services && r.services.length > 0 ? r.services : r.service ? [r.service] : []
+    return (
+      <div
+        key={r.key}
+        className="flex flex-col gap-2 rounded-lg border border-border/70 bg-background/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
+      >
+        <div className="flex min-w-0 items-start gap-2">
+          {r.ok ? (
+            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          ) : (
+            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+          )}
+          <div className="min-w-0">
+            <div className="truncate text-xs font-medium">{resultNames[r.key] || r.key}</div>
+            <div className={cn('text-[11px]', r.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+              {r.ok
+                ? createdServices.length > 1
+                  ? lang === 'zh'
+                    ? `已转换为 ${createdServices.length} 个 Docker Service 并提交部署`
+                    : `Converted into ${createdServices.length} Docker Services & queued`
+                  : t('migrate.resultQueued')
+                : r.error || t('migrate.resultFailed')}
+            </div>
           </div>
         </div>
+        {r.ok && createdServices.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {createdServices.map((sv) => (
+              <Button key={sv.id} asChild variant="outline" size="sm" className="w-full sm:w-auto">
+                <Link to={`/services/${sv.id}`}>
+                  {createdServices.length > 1 ? sv.name : t('migrate.viewService')}
+                  <ArrowRight className="h-3 w-3" />
+                </Link>
+              </Button>
+            ))}
+          </div>
+        )}
       </div>
-      {r.ok && r.service && (
-        <Button asChild variant="outline" size="sm" className="w-full sm:w-auto">
-          <Link to={`/services/${r.service.id}`}>
-            {t('migrate.viewService')}
-            <ArrowRight className="h-3 w-3" />
-          </Link>
-        </Button>
-      )}
-    </div>
-  )
+    )
+  }
 
   const okResultCount = (results ?? []).filter((r) => r.ok).length
   const failedResultCount = (results ?? []).length - okResultCount

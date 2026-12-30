@@ -38,9 +38,11 @@ type Server struct {
 	proxyEngine *proxy.Engine
 	mcpEngine   *mcp.Engine
 	mcpHTTP     *mcp.HTTPServer
-	aiSvc       *ai.Service
-	webFS       fs.FS
-	logger      *slog.Logger
+	aiSvc        *ai.Service
+	agentUpdates *agentUpdateTracker
+	webFS        fs.FS
+	logger       *slog.Logger
+	lookupIP     domainLookup
 }
 
 func NewServer(
@@ -69,9 +71,11 @@ func NewServer(
 		proxyEngine: proxyEng,
 		mcpEngine:   mcpEng,
 		mcpHTTP:     mcp.NewHTTPServer(mcpEng),
-		aiSvc:       ai.NewService(st, mcpEng),
-		webFS:       webFS,
-		logger:      logger,
+		aiSvc:        ai.NewService(st, mcpEng),
+		agentUpdates: newAgentUpdateTracker(),
+		webFS:        webFS,
+		logger:       logger,
+		lookupIP:     net.DefaultResolver.LookupNetIP,
 	}
 }
 
@@ -156,10 +160,25 @@ func (s *Server) Router() http.Handler {
 			r.Get("/nodes", s.handleListNodes)
 			r.Post("/nodes", s.handleCreateNode)
 			r.Post("/nodes/ssh-bootstrap", s.handleSSHBootstrapNode)
+			r.Post("/nodes/update-agents", s.handleStartBatchAgentUpdate)
+			r.Get("/nodes/update-agents/status", s.handleGetAgentUpdateStatus)
+			r.Get("/nodes/update-agents/{jobId}", s.handleGetAgentUpdateStatus)
 			r.Get("/nodes/{id}", s.handleGetNode)
+			r.Patch("/nodes/{id}", s.handleUpdateNode)
 			r.Delete("/nodes/{id}", s.handleDeleteNode)
+			r.Post("/nodes/{id}/token/rotate", s.handleRotateNodeToken)
+			r.Post("/nodes/{id}/ping", s.handlePingNode)
+			r.Post("/nodes/{id}/sync-routes", s.handleSyncNodeRoutes)
 			r.Post("/nodes/{id}/prune", s.handlePruneNode)
 			r.Post("/nodes/{id}/update-agent", s.handleUpdateNodeAgent)
+
+			// Docker Swarm cluster & node management
+			r.Get("/nodes/{id}/swarm", s.handleInspectNodeSwarm)
+			r.Post("/nodes/{id}/swarm/init", s.handleSwarmInit)
+			r.Post("/nodes/{id}/swarm/join", s.handleSwarmJoin)
+			r.Post("/nodes/{id}/swarm/leave", s.handleSwarmLeave)
+			r.Patch("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmUpdateNode)
+			r.Delete("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmRemoveNode)
 
 			// Host application migration (import docker run / compose / swarm workloads)
 			r.Get("/nodes/{id}/migrate/scan", s.handleDiscoverMigrateApps)
@@ -194,6 +213,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/services/{id}/terminal", s.handleServiceTerminalWS)
 			r.Get("/services/{id}/domains", s.handleListServiceDomains)
 			r.Post("/services/{id}/domains", s.handleCreateDomain)
+			r.Get("/domains/{id}/dns", s.handleCheckDomainDNS)
 			r.Delete("/domains/{id}", s.handleDeleteDomain)
 
 			r.Get("/deployments", s.handleListRecentDeployments)

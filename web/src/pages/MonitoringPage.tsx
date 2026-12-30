@@ -95,12 +95,21 @@ export function MonitoringPage() {
             ? snap.containers.filter((c: ContainerMetric) => c.node_id === selectedNode)
             : snap.containers
           setContainers(filtered)
+          if (selectedContainerId) {
+            const match = filtered.find((c: ContainerMetric) => c.container_id === selectedContainerId)
+            if (match) {
+              setContainerSeries((prev) => {
+                if (prev.length > 0 && prev[prev.length - 1].ts_sec === match.ts_sec) return prev
+                return [...prev.slice(-179), match]
+              })
+            }
+          }
         }
         if (snap.samples) setSamples(snap.samples)
       } catch {}
     })
     return () => es.close()
-  }, [selectedNode])
+  }, [selectedNode, selectedContainerId])
 
   const latestHost = hostSeries[hostSeries.length - 1]
   const activeNodeObj = nodes.find((n) => n.id === selectedNode)
@@ -246,7 +255,7 @@ export function MonitoringPage() {
                   <span>{formatRate(latestHost?.disk_read_bps)} · {formatRate(latestHost?.disk_write_bps)}</span>
                 </div>
                 <div className="text-[10px] text-muted-foreground pt-1">
-                  {activeNodeObj?.system_info.platform || 'Linux'} · {activeNodeObj?.host_ip}
+                  {activeNodeObj?.system_info.platform || 'Linux'} · {activeNodeObj?.public_ip || '—'}
                 </div>
               </CardContent>
             </Card>

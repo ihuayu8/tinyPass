@@ -180,7 +180,7 @@ export function ServiceDetailPage() {
   }
 
   const node = nodes.find((n) => n.id === svc.node_id)
-  const portHost = node?.mode === 'remote' ? node.host_ip.trim() : window.location.hostname
+  const portHost = node?.public_ip ?? ''
   const filteredLogs = logSearch
     ? runtimeLogs.filter((l) => l.toLowerCase().includes(logSearch.toLowerCase()))
     : runtimeLogs
@@ -201,6 +201,7 @@ export function ServiceDetailPage() {
             </Badge>
             <Badge variant="secondary" className="font-mono text-[10px]">
               <Server className="h-3 w-3" /> {svc.node_name || svc.node_id}
+              {portHost && <span className="font-mono">{portHost}</span>}
             </Badge>
             <Badge variant={svc.status === 'running' ? 'success' : svc.status === 'error' ? 'destructive' : 'secondary'}>
               {statusLabel(svc.status)}
@@ -217,6 +218,8 @@ export function ServiceDetailPage() {
                 <DomainLink
                   key={d.id}
                   domain={d}
+                  publicIP={portHost}
+                  ports={svc.ports}
                   className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/60 px-2 py-0.5 text-[11px] font-mono text-sky-400 hover:border-sky-400/50 transition-colors"
                 >
                   {d.https_enabled ? <Lock className="h-3 w-3 text-emerald-400" /> : <Globe className="h-3 w-3" />}
