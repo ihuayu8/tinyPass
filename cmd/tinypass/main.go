@@ -91,6 +91,9 @@ func main() {
 		proxySrc = proxyEngine
 	}
 	monSvc := monitor.NewService(st, localNode.ID, collector, proxySrc, version, logger)
+	monSvc.SetServiceHealedHook(func(hCtx context.Context, nodeID string) {
+		_ = nodeHub.SyncNodeRoutes(hCtx, nodeID)
+	})
 	nodeHub.SetMetricsIngester(monSvc)
 	monSvc.Start(ctx)
 

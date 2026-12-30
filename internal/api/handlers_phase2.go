@@ -41,6 +41,20 @@ func (s *Server) handleListServiceTasks(w http.ResponseWriter, r *http.Request) 
 	if tasks == nil {
 		tasks = []docker.SwarmTask{}
 	}
+	if sv.Status == "error" && sv.Type != "compose" {
+		for _, t := range tasks {
+			if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
+				if uerr := s.store.UpdateServiceRuntime(r.Context(), sv.ID, "running", sv.ContainerID, ""); uerr == nil {
+					go func(nodeID string) {
+						sCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+						defer cancel()
+						_ = s.hub.SyncNodeRoutes(sCtx, nodeID)
+					}(sv.NodeID)
+				}
+				break
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"swarm_service_name": docker.ContainerNameForService(sv),
 		"replicas":           sv.Replicas,
@@ -234,6 +248,8 @@ func (s *Server) handleCreateRegistry(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	req.ServerURL = strings.TrimSpace(req.ServerURL)
+	req.Username = strings.TrimSpace(req.Username)
+	req.Password = strings.Trim(req.Password, "\r\n")
 	if req.Name == "" || req.ServerURL == "" {
 		writeErr(w, http.StatusBadRequest, "name and server_url are required")
 		return

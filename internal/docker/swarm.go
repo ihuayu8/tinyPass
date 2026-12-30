@@ -3,7 +3,6 @@ package docker
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -315,9 +314,8 @@ func (c *Client) doSwarmJSON(ctx context.Context, method, path string, body any,
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if auth != nil && (auth.Username != "" || auth.Password != "") {
-		rawAuth, _ := json.Marshal(auth)
-		req.Header.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString(rawAuth))
+	if encoded := EncodeRegistryAuthHeader(auth, ""); encoded != "" {
+		req.Header.Set("X-Registry-Auth", encoded)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -334,8 +332,22 @@ func (c *Client) doSwarmJSON(ctx context.Context, method, path string, body any,
 	return nil
 }
 
+func swarmSpecImage(spec map[string]any) string {
+	tt, ok := spec["TaskTemplate"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	cs, ok := tt["ContainerSpec"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	img, _ := cs["Image"].(string)
+	return strings.TrimSpace(img)
+}
+
 // CreateOrUpdateSwarmService idempotently deploys or performs a native Swarm rolling update.
 func (c *Client) CreateOrUpdateSwarmService(ctx context.Context, spec SwarmDeploySpec, auth *RegistryAuth) (string, bool, error) {
+	normAuth := auth.Normalized(spec.Image)
 	existing, err := c.InspectSwarmService(ctx, spec.Name)
 	if err == nil && existing != nil {
 		// Increment ForceUpdate to trigger a rolling update even on same tag (e.g. :latest)
@@ -348,7 +360,11 @@ func (c *Client) CreateOrUpdateSwarmService(ctx context.Context, spec SwarmDeplo
 		spec.ForceUpdate = prevForce + 1
 		payload := buildSwarmServicePayload(spec)
 		path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
-		if err := c.doSwarmJSON(ctx, http.MethodPost, path, payload, auth, nil); err != nil {
+		if normAuth == nil {
+			// Preserve previously distributed registry credentials on worker nodes when no new auth is supplied.
+			path += "&registryAuthFrom=previous-spec"
+		}
+		if err := c.doSwarmJSON(ctx, http.MethodPost, path, payload, normAuth, nil); err != nil {
 			return existing.ID, true, err
 		}
 		return existing.ID, true, nil
@@ -358,14 +374,20 @@ func (c *Client) CreateOrUpdateSwarmService(ctx context.Context, spec SwarmDeplo
 	var created struct {
 		ID string `json:"ID"`
 	}
-	if err := c.doSwarmJSON(ctx, http.MethodPost, "/services/create", payload, auth, &created); err != nil {
+	if err := c.doSwarmJSON(ctx, http.MethodPost, "/services/create", payload, normAuth, &created); err != nil {
 		return "", false, err
 	}
 	return created.ID, false, nil
 }
 
-// ScaleSwarmService changes the replica count of an existing Swarm service.
+// ScaleSwarmService changes the replica count of an existing Swarm service while preserving registry auth.
 func (c *Client) ScaleSwarmService(ctx context.Context, idOrName string, replicas int) error {
+	return c.ScaleSwarmServiceWithAuth(ctx, idOrName, replicas, nil)
+}
+
+// ScaleSwarmServiceWithAuth changes the replica count of an existing Swarm service,
+// refreshing distributed registry credentials when auth is provided or preserving previous credentials otherwise.
+func (c *Client) ScaleSwarmServiceWithAuth(ctx context.Context, idOrName string, replicas int, auth *RegistryAuth) error {
 	existing, err := c.InspectSwarmService(ctx, idOrName)
 	if err != nil {
 		return err
@@ -378,12 +400,22 @@ func (c *Client) ScaleSwarmService(ctx context.Context, idOrName string, replica
 			"Replicas": uint64(replicas),
 		},
 	}
+	normAuth := auth.Normalized(swarmSpecImage(existing.Spec))
 	path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
-	return c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, nil, nil)
+	if normAuth == nil {
+		path += "&registryAuthFrom=previous-spec"
+	}
+	return c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, normAuth, nil)
 }
 
-// ForceRestartSwarmService increments ForceUpdate on a Swarm service to perform a rolling restart.
+// ForceRestartSwarmService increments ForceUpdate on a Swarm service to perform a rolling restart while preserving registry auth.
 func (c *Client) ForceRestartSwarmService(ctx context.Context, idOrName string) error {
+	return c.ForceRestartSwarmServiceWithAuth(ctx, idOrName, nil)
+}
+
+// ForceRestartSwarmServiceWithAuth performs a rolling restart, refreshing distributed registry credentials
+// when auth is provided or preserving previous credentials otherwise.
+func (c *Client) ForceRestartSwarmServiceWithAuth(ctx context.Context, idOrName string, auth *RegistryAuth) error {
 	existing, err := c.InspectSwarmService(ctx, idOrName)
 	if err != nil {
 		return err
@@ -398,8 +430,12 @@ func (c *Client) ForceRestartSwarmService(ctx context.Context, idOrName string) 
 	}
 	tt["ForceUpdate"] = prev + 1
 	existing.Spec["TaskTemplate"] = tt
+	normAuth := auth.Normalized(swarmSpecImage(existing.Spec))
 	path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
-	return c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, nil, nil)
+	if normAuth == nil {
+		path += "&registryAuthFrom=previous-spec"
+	}
+	return c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, normAuth, nil)
 }
 
 func (c *Client) RemoveSwarmService(ctx context.Context, idOrName string) error {

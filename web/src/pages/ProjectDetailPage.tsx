@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ArrowLeft, Box, Database, GitBranch, Globe, Layers, Plus, Rocket, Server, Trash2, UserPlus, Users } from 'lucide-react'
-import { api, type NodeItem, type Project, type ProjectMember, type Service, type User } from '@/lib/api'
+import { api, type NodeItem, type Project, type ProjectMember, type Registry, type Service, type User } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, StatusDot, Textarea } from '@/components/ui/primitives'
 import { NodeSelect, pickLowestLoadNode } from '@/components/NodeSelect'
@@ -38,6 +38,7 @@ export function ProjectDetailPage() {
   const [services, setServices] = useState<Service[]>([])
   const [members, setMembers] = useState<ProjectMember[]>([])
   const [nodes, setNodes] = useState<NodeItem[]>([])
+  const [registries, setRegistries] = useState<Registry[]>([])
   const [allUsers, setAllUsers] = useState<User[]>([])
 
   const [createOpen, setCreateOpen] = useState(false)
@@ -46,6 +47,7 @@ export function ProjectDetailPage() {
   const [sourceType, setSourceType] = useState<'image' | 'git' | 'raw_compose'>('image')
   const [nodeId, setNodeId] = useState('')
   const [image, setImage] = useState('nginx:alpine')
+  const [registryId, setRegistryId] = useState('auto')
   const [gitUrl, setGitUrl] = useState('')
   const [gitBranch, setGitBranch] = useState('main')
   const [dockerfilePath, setDockerfilePath] = useState('Dockerfile')
@@ -68,11 +70,16 @@ export function ProjectDetailPage() {
 
   const load = async () => {
     try {
-      const [res, nodeList] = await Promise.all([api.getProject(id), api.listNodes()])
+      const [res, nodeList, regList] = await Promise.all([
+        api.getProject(id),
+        api.listNodes(),
+        api.listRegistries().catch(() => [] as Registry[]),
+      ])
       setProject(res.project)
       setServices(res.services ?? [])
       setMembers(res.members ?? [])
       setNodes(nodeList)
+      setRegistries(regList)
       if (!nodeId && nodeList.length > 0) {
         const preferred = pickLowestLoadNode(nodeList)
         if (preferred) setNodeId(preferred.id)
@@ -104,6 +111,7 @@ export function ProjectDetailPage() {
         type: svcType,
         source_type: svcType === 'compose' ? 'raw_compose' : sourceType,
         node_id: nodeId,
+        registry_id: svcType === 'app' && sourceType === 'image' && registryId !== 'auto' ? registryId : '',
         image: sourceType === 'image' ? image : '',
         git_url: sourceType === 'git' ? gitUrl : '',
         git_branch: gitBranch,
@@ -115,6 +123,7 @@ export function ProjectDetailPage() {
       toast.success(lang === 'zh' ? `服务「${created.name}」已创建` : `Service "${created.name}" created`)
       setCreateOpen(false)
       setSvcName('')
+      setRegistryId('auto')
       await load()
     } catch (err: any) {
       toast.error(err?.message || 'Failed')
@@ -327,9 +336,25 @@ export function ProjectDetailPage() {
               </div>
 
               {svcType === 'app' && sourceType === 'image' && (
-                <div className="space-y-1.5">
-                  <Label>{t('project.imageRef')}</Label>
-                  <Input className="font-mono" placeholder="nginx:alpine" value={image} onChange={(e) => setImage(e.target.value)} required />
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label>{t('project.imageRef')}</Label>
+                    <Input className="font-mono" placeholder="nginx:alpine 或 docker.cnb.cool/org/app:latest" value={image} onChange={(e) => setImage(e.target.value)} required />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{lang === 'zh' ? '私有镜像仓库凭证' : 'Private Registry Auth'}</Label>
+                    <Select value={registryId} onValueChange={setRegistryId}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto">
+                          {lang === 'zh' ? '自动按镜像域名匹配（公开镜像无需鉴权）' : 'Auto-match by image host'}
+                        </SelectItem>
+                        {registries.map((r) => (
+                          <SelectItem key={r.id} value={r.id}>{r.name} ({r.server_url})</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               )}
 

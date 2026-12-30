@@ -17,14 +17,24 @@ export function DomainDNSHelp({ check, busy, deploy, onClose, onRetry, onSkip }:
   const { lang, t } = useI18n()
   if (!check) return null
   const zh = lang === 'zh'
-  const record = check.expected_ip.includes(':') ? 'AAAA' : 'A'
+  const expectedIPs =
+    check.expected_ips && check.expected_ips.length > 0
+      ? check.expected_ips
+      : check.expected_ip
+        ? [check.expected_ip]
+        : []
+  const isClusterMulti = expectedIPs.length > 1
+  const recordFor = (ip: string) => (ip.includes(':') ? 'AAAA' : 'A')
+  const primaryRecord = expectedIPs.length > 0 ? recordFor(expectedIPs[0]) : 'A'
   const retryLabel = !onSkip ? (zh ? '重新检测' : 'Retry')
     : deploy ? (zh ? '重新检测并部署' : 'Retry and deploy') : (zh ? '重新检测并绑定' : 'Retry and bind')
   const message = {
     unresolved: zh ? '暂未查到该域名的 A 或 AAAA 记录。' : 'No A or AAAA records were found for this domain.',
-    mismatch: zh ? '当前解析结果中没有节点公网 IP。' : 'The domain does not resolve to the node’s public IP.',
+    mismatch: isClusterMulti
+      ? (zh ? '当前解析结果中没有集群内任意节点的公网 IP。' : 'The domain does not resolve to any cluster node’s public IP.')
+      : (zh ? '当前解析结果中没有节点公网 IP。' : 'The domain does not resolve to the node’s public IP.'),
     lookup_failed: zh ? '控制端查询 DNS 失败，请稍后重试。' : 'The control plane could not query DNS. Please try again later.',
-    no_public_ip: zh ? '未获取到节点公网 IP，暂时无法核对解析结果。' : 'The node’s public IP is unavailable, so the records could not be verified.',
+    no_public_ip: zh ? '未获取到集群节点公网 IP，暂时无法核对解析结果。' : 'No cluster node public IP is available, so the records could not be verified.',
   }
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
@@ -43,15 +53,26 @@ export function DomainDNSHelp({ check, busy, deploy, onClose, onRetry, onSkip }:
           <dd className="break-all font-mono">
             {check.addresses.join(', ') || (check.status === 'lookup_failed' ? (zh ? '查询失败' : 'Lookup failed') : (zh ? '无记录' : 'No records'))}
           </dd>
-          <dt className="text-muted-foreground">{zh ? '目标记录' : 'Expected record'}</dt>
+          <dt className="text-muted-foreground">{isClusterMulti ? (zh ? '可选目标记录' : 'Expected records') : (zh ? '目标记录' : 'Expected record')}</dt>
           <dd className="break-all font-mono text-emerald-500">
-            {check.expected_ip ? `${record}  ${check.expected_ip}` : t('nodes.noPublicIP')}
+            {expectedIPs.length > 0 ? (
+              <div className="space-y-0.5">
+                {expectedIPs.map((ip) => (
+                  <div key={ip}>{`${recordFor(ip)}  ${ip}`}</div>
+                ))}
+              </div>
+            ) : (
+              t('nodes.noPublicIP')
+            )}
           </dd>
         </dl>
         <div className="space-y-2 text-xs leading-relaxed">
-          <p>{check.expected_ip
-            ? (zh ? `请在 DNS 服务商处为该域名添加或修改 ${record} 记录，填入节点公网 IP。保存后等待解析生效，再重新检测。`
-              : `Set the domain’s ${record} record to the node’s public IP at your DNS provider. Wait for the change to propagate, then retry.`)
+          <p>{expectedIPs.length > 0
+            ? isClusterMulti
+              ? (zh ? '请在 DNS 服务商处为该域名添加或修改 A / AAAA 记录，指向集群中任意一台节点的公网 IP 即可。保存后等待解析生效，再重新检测。'
+                : 'Point the domain’s A / AAAA record to any node’s public IP in the cluster at your DNS provider. Wait for propagation, then retry.')
+              : (zh ? `请在 DNS 服务商处为该域名添加或修改 ${primaryRecord} 记录，填入节点公网 IP。保存后等待解析生效，再重新检测。`
+                : `Set the domain’s ${primaryRecord} record to the node’s public IP at your DNS provider. Wait for the change to propagate, then retry.`)
             : (zh ? '请确认节点在线。在「服务器集群」中编辑节点，填写公网 IP 后重试。也可在节点上设置 TINYPASS_PUBLIC_IP 并重启对应服务。'
               : 'Check that the node is online. Edit its public IP in Servers and retry, or set TINYPASS_PUBLIC_IP on the node and restart its service.')}</p>
           <p className="text-muted-foreground">{zh

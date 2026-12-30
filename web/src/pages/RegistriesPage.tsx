@@ -75,8 +75,8 @@ export function RegistriesPage() {
           </h1>
           <p className="text-xs text-muted-foreground mt-1">
             {lang === 'zh'
-              ? '安全管理 Docker Hub、GHCR、Harbor、阿里云 ACR 等私有镜像凭证，密码均经 AES-256-GCM 加密存储。'
-              : 'Manage encrypted credentials for Docker Hub, GHCR, Harbor, and private OCI registries.'}
+              ? '安全管理 CNB (docker.cnb.cool)、Docker Hub、GHCR、Harbor、阿里云 ACR 等私有镜像凭证；部署与扩缩容时将按镜像域名自动匹配并通过 Swarm 下发至集群所有节点。'
+              : 'Manage encrypted credentials for CNB (docker.cnb.cool), Docker Hub, GHCR, Harbor, and private OCI registries; matched automatically by image host across all Swarm nodes.'}
           </p>
         </div>
 
@@ -91,8 +91,8 @@ export function RegistriesPage() {
               <DialogTitle>{lang === 'zh' ? '添加私有镜像仓库' : 'Add Container Registry'}</DialogTitle>
               <DialogDescription>
                 {lang === 'zh'
-                  ? '在服务配置中关联后，本地与远端 Agent 拉取私有镜像时将自动注入鉴权头。'
-                  : 'Attach to any service to authenticate image pulls across local and remote nodes.'}
+                  ? '保存后将按镜像域名自动匹配（也可在服务配置中显式指定），并通过 Docker Swarm 加密下发至所有集群节点。CNB 制品库地址填写 docker.cnb.cool，用户名通常为 cnb，密码填写访问令牌。'
+                  : 'Credentials auto-match by image host and are distributed via Docker Swarm to all cluster nodes. For CNB, use docker.cnb.cool with username "cnb" and your access token.'}
               </DialogDescription>
             </DialogHeader>
             <form onSubmit={handleCreate} className="space-y-3.5">
@@ -102,7 +102,7 @@ export function RegistriesPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>{lang === 'zh' ? '仓库地址 (Server URL)' : 'Registry Server URL'}</Label>
-                <Input className="font-mono" placeholder="ghcr.io / registry.cn-hangzhou.aliyuncs.com" value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} required />
+                <Input className="font-mono" placeholder="docker.cnb.cool / ghcr.io / registry.cn-hangzhou.aliyuncs.com" value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} required />
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">

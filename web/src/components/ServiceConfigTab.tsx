@@ -385,12 +385,19 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                       <Select value={registryId} onValueChange={setRegistryId}>
                         <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="none">{lang === 'zh' ? '公开镜像（无需鉴权）' : 'Public (No Auth)'}</SelectItem>
+                          <SelectItem value="none">
+                            {lang === 'zh' ? '自动按镜像域名匹配（无匹配则匿名拉取）' : 'Auto-match by image host (public if unmatched)'}
+                          </SelectItem>
                           {registries.map((r) => (
                             <SelectItem key={r.id} value={r.id}>{r.name} ({r.server_url})</SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
+                      <p className="text-[11px] text-muted-foreground">
+                        {lang === 'zh'
+                          ? '默认根据镜像域名（如 docker.cnb.cool、ghcr.io）自动匹配「镜像仓库」凭证并下发至 Swarm 全集群节点。'
+                          : 'Matches configured registry credentials by image host automatically and distributes them to Swarm cluster nodes.'}
+                      </p>
                     </div>
                   </div>
                 )}

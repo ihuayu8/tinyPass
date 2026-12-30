@@ -111,10 +111,11 @@ type SyncRoutesPayload struct {
 }
 
 type DeployServicePayload struct {
-	DeploymentID     string               `json:"deployment_id"`
-	Service          store.Service        `json:"service"`
-	RegistryAuth     *docker.RegistryAuth `json:"registry_auth,omitempty"`
-	OverrideImageTag string               `json:"override_image_tag,omitempty"`
+	DeploymentID      string                `json:"deployment_id"`
+	Service           store.Service         `json:"service"`
+	RegistryAuth      *docker.RegistryAuth  `json:"registry_auth,omitempty"`
+	ComposeRegistries []docker.RegistryAuth `json:"compose_registries,omitempty"`
+	OverrideImageTag  string                `json:"override_image_tag,omitempty"`
 }
 
 type DeployLogPayload struct {
@@ -123,8 +124,9 @@ type DeployLogPayload struct {
 }
 
 type ServiceActionPayload struct {
-	Service store.Service `json:"service"`
-	Action  string        `json:"action"`
+	Service      store.Service        `json:"service"`
+	Action       string               `json:"action"`
+	RegistryAuth *docker.RegistryAuth `json:"registry_auth,omitempty"`
 }
 
 type FetchLogsPayload struct {

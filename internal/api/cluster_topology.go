@@ -43,8 +43,8 @@ func newClusterTopologyState() *clusterTopologyState {
 	}
 }
 
-// StartBackgroundTasks starts periodic Swarm cluster topology inspection and
-// automatic Swarm member node Agent deployment across multi-node clusters.
+// StartBackgroundTasks starts periodic Swarm cluster topology inspection,
+// automatic Swarm member node Agent deployment, and stale service status reconciliation.
 func (s *Server) StartBackgroundTasks(ctx context.Context) {
 	go func() {
 		select {
@@ -53,18 +53,69 @@ func (s *Server) StartBackgroundTasks(ctx context.Context) {
 		case <-time.After(3 * time.Second):
 		}
 		s.refreshAllSwarmClusters(ctx)
+		s.reconcileErrorServices(ctx)
 
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
+		clusterTicker := time.NewTicker(30 * time.Second)
+		svcTicker := time.NewTicker(15 * time.Second)
+		defer clusterTicker.Stop()
+		defer svcTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-clusterTicker.C:
 				s.refreshAllSwarmClusters(ctx)
+			case <-svcTicker.C:
+				s.reconcileErrorServices(ctx)
 			}
 		}
 	}()
+}
+
+// reconcileErrorServices inspects live Docker Swarm tasks for services currently marked "error"
+// and automatically heals them back to "running" (plus route sync) once a replica is running.
+// This covers multi-node Swarm workers even before a Swarm member telemetry agent connects.
+func (s *Server) reconcileErrorServices(ctx context.Context) {
+	svcs, err := s.store.ListAllServices(ctx, "")
+	if err != nil || len(svcs) == 0 {
+		return
+	}
+	healedNodes := make(map[string]bool)
+	for i := range svcs {
+		sv := &svcs[i]
+		if sv.Status != "error" || sv.Type == "compose" {
+			continue
+		}
+		if !s.hub.IsNodeOnline(sv.NodeID) {
+			continue
+		}
+		tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		tasks, terr := s.hub.ListServiceTasks(tCtx, sv)
+		cancel()
+		if terr != nil || len(tasks) == 0 {
+			continue
+		}
+		hasRunning := false
+		for _, t := range tasks {
+			if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
+				hasRunning = true
+				break
+			}
+		}
+		if !hasRunning {
+			continue
+		}
+		if err := s.store.UpdateServiceRuntime(ctx, sv.ID, "running", sv.ContainerID, ""); err == nil {
+			healedNodes[sv.NodeID] = true
+			s.logger.Info("reconciled error service back to running from live swarm task",
+				"service_id", sv.ID, "service", sv.Name, "node_id", sv.NodeID)
+		}
+	}
+	for nodeID := range healedNodes {
+		rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.hub.SyncNodeRoutes(rCtx, nodeID)
+		cancel()
+	}
 }
 
 func (s *Server) observePanelURL(r *http.Request) {
@@ -324,6 +375,17 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 	}
 	sort.Strings(excludeList)
 
+	var agentRegAuth *docker.RegistryAuth
+	if regs, rerr := s.store.ListRegistriesWithSecrets(ctx); rerr == nil && len(regs) > 0 {
+		if matched := docker.MatchRegistryForImage(agentImage, regs); matched != nil {
+			agentRegAuth = (&docker.RegistryAuth{
+				Username:      matched.Username,
+				Password:      matched.Password,
+				ServerAddress: matched.ServerURL,
+			}).Normalized(agentImage)
+		}
+	}
+
 	changed, err := s.hub.EnsureSwarmNodeAgent(ctx, clusterNodeID, docker.SwarmNodeAgentSpec{
 		ServiceName:    docker.DefaultSwarmNodeAgentServiceName,
 		Image:          agentImage,
@@ -331,6 +393,7 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 		Token:          token,
 		ClusterNodeID:  clusterNodeID,
 		ExcludeNodeIDs: excludeList,
+		RegistryAuth:   agentRegAuth,
 	}, false)
 	if err != nil {
 		s.setSwarmAgentError(clusterNodeID, err.Error())

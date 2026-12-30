@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -481,9 +480,8 @@ func (c *Client) PullImageWithAuth(ctx context.Context, imageRef string, auth *R
 	if err != nil {
 		return err
 	}
-	if auth != nil && (auth.Username != "" || auth.Password != "") {
-		rawAuth, _ := json.Marshal(auth)
-		req.Header.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString(rawAuth))
+	if encoded := EncodeRegistryAuthHeader(auth, imageRef); encoded != "" {
+		req.Header.Set("X-Registry-Auth", encoded)
 	}
 	resp, err := c.streamClient().Do(req)
 	if err != nil {

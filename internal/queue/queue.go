@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -180,21 +181,60 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 	_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "building", "", "", "", 0)
 	logFn(fmt.Sprintf("Starting deployment %s for service %q on node %s", j.deploymentID, svc.Name, svc.NodeID))
 
-	// Resolve private registry credentials if configured
+	// Resolve private registry credentials (explicit registry_id first, then automatic match by image host)
 	var regAuth *docker.RegistryAuth
-	if svc.RegistryID != "" {
-		if reg, err := m.store.GetRegistryByID(depCtx, svc.RegistryID); err == nil {
-			regAuth = &docker.RegistryAuth{
-				Username:      reg.Username,
-				Password:      reg.Password,
-				ServerAddress: reg.ServerURL,
+	var composeRegs []docker.RegistryAuth
+	effectiveImage := strings.TrimSpace(j.overrideImageTag)
+	if effectiveImage == "" {
+		effectiveImage = strings.TrimSpace(svc.Image)
+	}
+
+	if svc.Type == "compose" {
+		if regs, rerr := m.store.ListRegistriesWithSecrets(depCtx); rerr == nil && len(regs) > 0 {
+			composeRegs = make([]docker.RegistryAuth, 0, len(regs))
+			for _, reg := range regs {
+				if norm := (&docker.RegistryAuth{
+					Username:      reg.Username,
+					Password:      reg.Password,
+					ServerAddress: reg.ServerURL,
+				}).Normalized(""); norm != nil {
+					composeRegs = append(composeRegs, *norm)
+				}
+			}
+		}
+	} else if svc.SourceType != "git" || j.overrideImageTag != "" {
+		if svc.RegistryID != "" {
+			if reg, rerr := m.store.GetRegistryByID(depCtx, svc.RegistryID); rerr == nil && reg != nil {
+				regAuth = (&docker.RegistryAuth{
+					Username:      reg.Username,
+					Password:      reg.Password,
+					ServerAddress: reg.ServerURL,
+				}).Normalized(effectiveImage)
+				if regAuth != nil {
+					logFn(fmt.Sprintf("==> Using configured registry credential %q (%s, user: %s)", reg.Name, regAuth.ServerAddress, regAuth.Username))
+				}
+			}
+		}
+		if regAuth == nil && effectiveImage != "" {
+			if regs, rerr := m.store.ListRegistriesWithSecrets(depCtx); rerr == nil && len(regs) > 0 {
+				if matched := docker.MatchRegistryForImage(effectiveImage, regs); matched != nil {
+					regAuth = (&docker.RegistryAuth{
+						Username:      matched.Username,
+						Password:      matched.Password,
+						ServerAddress: matched.ServerURL,
+					}).Normalized(effectiveImage)
+					if regAuth != nil {
+						logFn(fmt.Sprintf("==> Auto-matched registry credential %q (%s, user: %s) for image %s", matched.Name, regAuth.ServerAddress, regAuth.Username, effectiveImage))
+					}
+				}
 			}
 		}
 	}
 
 	opts := docker.DeployOptions{
-		RegistryAuth:     regAuth,
-		OverrideImageTag: j.overrideImageTag,
+		RegistryAuth:      regAuth,
+		ComposeRegistries: composeRegs,
+		OverrideImageTag:  j.overrideImageTag,
 		OnContainerReady: func(newCID string) error {
 			// Persist new container ID and atomically flip Go reverse proxy routes BEFORE stopping old container
 			_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, "running", newCID, j.deploymentID)
@@ -206,13 +246,35 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 	if err != nil {
 		logFn("ERROR: " + err.Error())
 		_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "failed", imageTag, commitSHA, err.Error(), time.Now().Unix())
-		// Preserve running status if zero-downtime kept previous container alive
+
+		effectiveCID := cid
+		if effectiveCID == "" {
+			effectiveCID = svc.ContainerID
+		}
 		nextStatus := "error"
 		if svc.ContainerID != "" && svc.ZeroDowntime {
 			nextStatus = "running"
 		}
-		_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, nextStatus, svc.ContainerID, j.deploymentID)
-		m.logger.Error("deployment failed", "deployment", j.deploymentID, "service", svc.Name, "err", err)
+		// Double-check live Swarm tasks: a replica may already be running even if readiness probing timed out.
+		if svc.Type != "compose" && effectiveCID != "" {
+			chkCtx, chkCancel := context.WithTimeout(context.Background(), 6*time.Second)
+			if tasks, terr := m.hub.ListServiceTasks(chkCtx, svc); terr == nil {
+				for _, t := range tasks {
+					if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
+						nextStatus = "running"
+						logFn(fmt.Sprintf("==> Detected running Swarm replica task (%.12s); keeping service status as running", t.ContainerID))
+						break
+					}
+				}
+			}
+			chkCancel()
+		}
+
+		_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, nextStatus, effectiveCID, j.deploymentID)
+		if nextStatus == "running" {
+			_ = m.hub.SyncNodeRoutes(depCtx, svc.NodeID)
+		}
+		m.logger.Error("deployment failed", "deployment", j.deploymentID, "service", svc.Name, "effective_status", nextStatus, "err", err)
 		return
 	}
 

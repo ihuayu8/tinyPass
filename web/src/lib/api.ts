@@ -886,6 +886,8 @@ export interface MigrateImportResult {
 export interface DomainDNSCheck {
   host: string
   expected_ip: string
+  expected_ips?: string[]
+  matched_ip?: string
   addresses: string[]
   status: 'unresolved' | 'mismatch' | 'lookup_failed' | 'no_public_ip'
 }
@@ -1182,7 +1184,8 @@ export const api = {
   listServiceDeployments: (id: string) => request<Deployment[]>(`/api/v1/services/${id}/deployments`),
   createDomain: (serviceId: string, body: Partial<Domain> & { skip_dns_check?: boolean }) =>
     request<Domain>(`/api/v1/services/${serviceId}/domains`, { method: 'POST', body: JSON.stringify(body) }),
-  checkDomainDNS: (id: string) => request<{ status: 'matched'; host: string }>(`/api/v1/domains/${id}/dns`),
+  checkDomainDNS: (id: string) =>
+    request<{ status: 'matched'; host: string; matched_ip?: string; expected_ips?: string[] }>(`/api/v1/domains/${id}/dns`),
   deleteDomain: (id: string) => request<{ status: string }>(`/api/v1/domains/${id}`, { method: 'DELETE' }),
 
   // Monitoring

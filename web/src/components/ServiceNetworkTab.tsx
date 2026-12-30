@@ -113,9 +113,13 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
     if (checkingId || binding) return
     setCheckingId(domainId)
     try {
-      const { host } = await api.checkDomainDNS(domainId)
+      const { host, matched_ip } = await api.checkDomainDNS(domainId)
       setDNSHelp(null)
-      toast.success(lang === 'zh' ? `${host} 已解析到节点公网 IP` : `${host} resolves to the node's public IP`)
+      toast.success(
+        lang === 'zh'
+          ? `${host} 已解析到集群节点公网 IP${matched_ip ? ` (${matched_ip})` : ''}`
+          : `${host} resolves to cluster node public IP${matched_ip ? ` (${matched_ip})` : ''}`,
+      )
     } catch (err: any) {
       if (err instanceof ApiError && err.dnsCheck) {
         setDNSHelp({ check: err.dnsCheck, domainId })

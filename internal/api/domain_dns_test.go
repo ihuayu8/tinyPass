@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinypass/tinypass/internal/docker"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -148,4 +149,116 @@ func TestDomainBindingChecksNodePublicIPBeforeWriting(t *testing.T) {
 	}
 	request("POST", path, `{"host":"https://invalid.test/path","skip_dns_check":true}`, 400)
 	request("POST", path, `{"host":"proxied.example.test","skip_dns_check":true}`, 201)
+}
+
+func TestDomainBindingAcceptsAnyClusterOrSwarmNodePublicIP(t *testing.T) {
+	s, st, _, managerID, token := setupNodeVisibilityServer(t, true)
+	ctx := t.Context()
+
+	const (
+		managerIP      = "3.106.114.51"
+		peerClusterIP  = "13.239.97.149"
+		swarmWorkerIP  = "54.252.88.10"
+		unrelatedIP    = "198.51.100.77"
+	)
+
+	if err := st.UpdateNodeHeartbeat(ctx, managerID, "online", "", "v1", store.NodeSystemInfo{PublicIP: managerIP}, true); err != nil {
+		t.Fatal(err)
+	}
+	// Register a second cluster node with its own public IP.
+	peer := &store.Node{
+		Name:            "worker-2",
+		Mode:            "remote",
+		HostIP:          peerClusterIP,
+		Status:          "online",
+		DockerAvailable: true,
+		SystemInfo:      store.NodeSystemInfo{PublicIP: peerClusterIP},
+	}
+	if err := st.CreateNode(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	// Also cache a Swarm member node carrying another public IP.
+	s.cacheSwarmClusterInfo(managerID, &docker.SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "mgr-1",
+		NodesCount:       2,
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "mgr-1", Hostname: "mgr-1", Role: "manager", State: "ready", Addr: "172.31.1.10", IsSelf: true},
+			{ID: "wrk-3", Hostname: "wrk-3", Role: "worker", State: "ready", Addr: swarmWorkerIP},
+		},
+	})
+
+	project := &store.Project{Name: "ClusterDNS", Slug: "cluster-dns"}
+	env, err := st.CreateProject(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &store.Service{ProjectID: project.ID, EnvironmentID: env.ID, NodeID: managerID, Name: "web", Image: "nginx"}
+	if err := st.CreateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := peerClusterIP
+	s.lookupIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr(resolved)}, nil
+	}
+
+	router := s.Router()
+	doReq := func(method, path, body string, want int) []byte {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+
+	// 1. Domain pointing to another registered cluster node IP (13.239.97.149) must succeed!
+	raw := doReq("POST", "/services/"+svc.ID+"/domains", `{"host":"supercoding.me","target_port":80}`, 201)
+	var created store.Domain
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Recheck DNS pointing to peer node IP returns matched + matched_ip.
+	raw = doReq("GET", "/domains/"+created.ID+"/dns", "", 200)
+	var okResp struct {
+		Status      string   `json:"status"`
+		MatchedIP   string   `json:"matched_ip"`
+		ExpectedIPs []string `json:"expected_ips"`
+	}
+	if err := json.Unmarshal(raw, &okResp); err != nil {
+		t.Fatal(err)
+	}
+	if okResp.Status != "matched" || okResp.MatchedIP != peerClusterIP {
+		t.Fatalf("expected matched_ip=%s, got %+v", peerClusterIP, okResp)
+	}
+
+	// 3. Domain pointing to a Swarm member worker public IP must also succeed!
+	resolved = swarmWorkerIP
+	doReq("GET", "/domains/"+created.ID+"/dns", "", 200)
+
+	// 4. Domain pointing to an unrelated external IP fails with 422 and lists all cluster IPs.
+	resolved = unrelatedIP
+	raw = doReq("GET", "/domains/"+created.ID+"/dns", "", 422)
+	var failResp struct {
+		Code  string         `json:"code"`
+		Check domainDNSCheck `json:"dns_check"`
+	}
+	if err := json.Unmarshal(raw, &failResp); err != nil {
+		t.Fatal(err)
+	}
+	if failResp.Code != "dns_check_failed" || failResp.Check.Status != "mismatch" {
+		t.Fatalf("unexpected mismatch response: %+v", failResp)
+	}
+	for _, wantIP := range []string{managerIP, peerClusterIP, swarmWorkerIP} {
+		if !slices.Contains(failResp.Check.ExpectedIPs, wantIP) {
+			t.Fatalf("expected %s in expected_ips=%v", wantIP, failResp.Check.ExpectedIPs)
+		}
+	}
 }

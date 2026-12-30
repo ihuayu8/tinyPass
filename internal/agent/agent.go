@@ -317,15 +317,16 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			return
 		}
 		opts := docker.DeployOptions{
-			RegistryAuth:     p.RegistryAuth,
-			OverrideImageTag: p.OverrideImageTag,
+			RegistryAuth:      p.RegistryAuth,
+			ComposeRegistries: p.ComposeRegistries,
+			OverrideImageTag:  p.OverrideImageTag,
 		}
 		cid, tag, sha, err := r.exec.Deploy(ctx, &p.Service, p.DeploymentID, opts, func(line string) {
 			raw, _ := json.Marshal(hub.DeployLogPayload{DeploymentID: p.DeploymentID, Line: line})
 			_ = send(hub.Envelope{Type: hub.MsgDeployLog, Payload: raw})
 		})
 		if err != nil {
-			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error(), ContainerID: cid, ImageTag: tag, CommitSHA: sha})
 			return
 		}
 		reply(hub.CommandResultPayload{OK: true, ContainerID: cid, ImageTag: tag, CommitSHA: sha})
@@ -336,7 +337,7 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}
-		if err := r.exec.ServiceAction(ctx, &p.Service, p.Action); err != nil {
+		if err := r.exec.ServiceActionWithAuth(ctx, &p.Service, p.Action, p.RegistryAuth); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}

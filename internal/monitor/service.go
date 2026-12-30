@@ -72,6 +72,8 @@ type Service struct {
 	svcIndexMu      sync.RWMutex
 	svcIndexUpdated time.Time
 	svcIndex        []serviceMatchEntry
+
+	onServiceHealed func(ctx context.Context, nodeID string)
 }
 
 type serviceMatchEntry struct {
@@ -101,6 +103,74 @@ func NewService(st *store.Store, localNodeID string, collector *NodeCollector, p
 	}
 }
 
+// SetServiceHealedHook registers an optional callback invoked when live container telemetry
+// reconciles a stale service status (e.g. "error") back to "running".
+func (s *Service) SetServiceHealedHook(fn func(ctx context.Context, nodeID string)) {
+	s.mu.Lock()
+	s.onServiceHealed = fn
+	s.mu.Unlock()
+}
+
+// ReconcileServiceStatuses heals services whose DB status is stale (e.g. "error" after a
+// deployment readiness timeout) when live container telemetry confirms at least one container
+// for that service is actively running on any cluster node.
+func (s *Service) ReconcileServiceStatuses(ctx context.Context) int {
+	if s.store == nil {
+		return 0
+	}
+	s.mu.RLock()
+	runningBySvc := make(map[string]bool)
+	for _, list := range s.latestCont {
+		for _, c := range list {
+			if c.ServiceID != "" && strings.EqualFold(strings.TrimSpace(c.Status), "running") {
+				runningBySvc[c.ServiceID] = true
+			}
+		}
+	}
+	healedHook := s.onServiceHealed
+	s.mu.RUnlock()
+
+	if len(runningBySvc) == 0 {
+		return 0
+	}
+	svcs, err := s.store.ListAllServices(ctx, "")
+	if err != nil {
+		return 0
+	}
+	now := time.Now().Unix()
+	healedNodes := make(map[string]bool)
+	healedCount := 0
+	for _, sv := range svcs {
+		if !runningBySvc[sv.ID] {
+			continue
+		}
+		// Never override active deployments or already-running services.
+		if sv.Status == "running" || sv.Status == "deploying" {
+			continue
+		}
+		// Respect a brief grace window after explicit manual stop while containers drain.
+		if sv.Status == "stopped" && sv.UpdatedAt > 0 && now-sv.UpdatedAt < 20 {
+			continue
+		}
+		if err := s.store.UpdateServiceRuntime(ctx, sv.ID, "running", sv.ContainerID, ""); err == nil {
+			healedCount++
+			healedNodes[sv.NodeID] = true
+			if s.logger != nil {
+				s.logger.Info("reconciled service status to running from live container telemetry",
+					"service_id", sv.ID, "service", sv.Name, "previous_status", sv.Status, "node_id", sv.NodeID)
+			}
+		}
+	}
+	if healedHook != nil {
+		for nodeID := range healedNodes {
+			hCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			healedHook(hCtx, nodeID)
+			cancel()
+		}
+	}
+	return healedCount
+}
+
 // ControlPlane returns the control-plane self-performance collector.
 func (s *Service) ControlPlane() *ControlPlaneCollector {
 	return s.controlPlane
@@ -118,6 +188,7 @@ func (s *Service) Start(ctx context.Context) {
 	s.collectLocal(ctx)
 
 	sampleTicker := time.NewTicker(5 * time.Second)
+	reconcileTicker := time.NewTicker(10 * time.Second)
 	persistTicker := time.NewTicker(60 * time.Second)
 	rollup5mTicker := time.NewTicker(5 * time.Minute)
 	rollup1hTicker := time.NewTicker(1 * time.Hour)
@@ -142,6 +213,7 @@ func (s *Service) Start(ctx context.Context) {
 
 	go func() {
 		defer sampleTicker.Stop()
+		defer reconcileTicker.Stop()
 		defer persistTicker.Stop()
 		defer rollup5mTicker.Stop()
 		defer rollup1hTicker.Stop()
@@ -154,6 +226,10 @@ func (s *Service) Start(ctx context.Context) {
 				return
 			case <-sampleTicker.C:
 				s.collectLocal(ctx)
+			case <-reconcileTicker.C:
+				rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				s.ReconcileServiceStatuses(rCtx)
+				cancel()
 			case <-persistTicker.C:
 				s.persistRollup(ctx)
 				s.evaluateAlerts(ctx)

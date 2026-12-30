@@ -445,12 +445,13 @@ func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionReques
 // SwarmNodeAgentSpec configures the automatic Swarm global-mode telemetry/migration agent
 // deployed across non-manager/unmanaged member nodes in a multi-node Docker Swarm cluster.
 type SwarmNodeAgentSpec struct {
-	ServiceName    string   `json:"service_name,omitempty"`
-	Image          string   `json:"image"`
-	ServerURL      string   `json:"server_url"`
-	Token          string   `json:"token"`
-	ClusterNodeID  string   `json:"cluster_node_id"`
-	ExcludeNodeIDs []string `json:"exclude_node_ids,omitempty"`
+	ServiceName    string        `json:"service_name,omitempty"`
+	Image          string        `json:"image"`
+	ServerURL      string        `json:"server_url"`
+	Token          string        `json:"token"`
+	ClusterNodeID  string        `json:"cluster_node_id"`
+	ExcludeNodeIDs []string      `json:"exclude_node_ids,omitempty"`
+	RegistryAuth   *RegistryAuth `json:"registry_auth,omitempty"`
 }
 
 const DefaultSwarmNodeAgentServiceName = "tinypass-node-agent"
@@ -565,13 +566,17 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 		}
 	}
 
+	normAuth := spec.RegistryAuth.Normalized(spec.Image)
 	apply := func(useHostNet bool) error {
 		payload := buildPayload(useHostNet)
 		if inspectErr == nil && existing != nil {
 			path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
-			return c.doSwarmJSON(ctx, http.MethodPost, path, payload, nil, nil)
+			if normAuth == nil {
+				path += "&registryAuthFrom=previous-spec"
+			}
+			return c.doSwarmJSON(ctx, http.MethodPost, path, payload, normAuth, nil)
 		}
-		return c.doSwarmJSON(ctx, http.MethodPost, "/services/create", payload, nil, nil)
+		return c.doSwarmJSON(ctx, http.MethodPost, "/services/create", payload, normAuth, nil)
 	}
 
 	if err := apply(true); err != nil {

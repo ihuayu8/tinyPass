@@ -862,6 +862,36 @@ func (h *Hub) callAgent(ctx context.Context, nodeID, msgType string, payload any
 	}
 }
 
+func (h *Hub) resolveRegistryAuthForService(ctx context.Context, svc *store.Service) *docker.RegistryAuth {
+	if h.store == nil || svc == nil || svc.Type == "compose" {
+		return nil
+	}
+	if svc.RegistryID != "" {
+		if reg, err := h.store.GetRegistryByID(ctx, svc.RegistryID); err == nil && reg != nil {
+			return (&docker.RegistryAuth{
+				Username:      reg.Username,
+				Password:      reg.Password,
+				ServerAddress: reg.ServerURL,
+			}).Normalized(svc.Image)
+		}
+	}
+	if strings.TrimSpace(svc.Image) == "" || svc.SourceType == "git" {
+		return nil
+	}
+	regs, err := h.store.ListRegistriesWithSecrets(ctx)
+	if err != nil || len(regs) == 0 {
+		return nil
+	}
+	if matched := docker.MatchRegistryForImage(svc.Image, regs); matched != nil {
+		return (&docker.RegistryAuth{
+			Username:      matched.Username,
+			Password:      matched.Password,
+			ServerAddress: matched.ServerURL,
+		}).Normalized(svc.Image)
+	}
+	return nil
+}
+
 // DeployService runs deployment (including zero-downtime / rollback / private registry) on local or remote node.
 func (h *Hub) DeployService(ctx context.Context, svc *store.Service, deploymentID string, opts docker.DeployOptions, logFn func(string)) (string, string, string, error) {
 	if svc.NodeID == h.localNodeID || svc.NodeID == "" {
@@ -877,25 +907,31 @@ func (h *Hub) DeployService(ctx context.Context, svc *store.Service, deploymentI
 	}()
 
 	res, err := h.callAgent(ctx, svc.NodeID, MsgDeployService, DeployServicePayload{
-		DeploymentID:     deploymentID,
-		Service:          *svc,
-		RegistryAuth:     opts.RegistryAuth,
-		OverrideImageTag: opts.OverrideImageTag,
+		DeploymentID:      deploymentID,
+		Service:           *svc,
+		RegistryAuth:      opts.RegistryAuth,
+		ComposeRegistries: opts.ComposeRegistries,
+		OverrideImageTag:  opts.OverrideImageTag,
 	})
 	if err != nil {
-		return "", "", "", err
+		return res.ContainerID, res.ImageTag, res.CommitSHA, err
 	}
 	return res.ContainerID, res.ImageTag, res.CommitSHA, nil
 }
 
 // ServiceAction runs start/stop/restart/scale/remove on local or remote node.
 func (h *Hub) ServiceAction(ctx context.Context, svc *store.Service, action string) error {
+	var regAuth *docker.RegistryAuth
+	if action == "start" || action == "restart" || action == "scale" {
+		regAuth = h.resolveRegistryAuthForService(ctx, svc)
+	}
 	if svc.NodeID == h.localNodeID || svc.NodeID == "" {
-		return h.localExec.ServiceAction(ctx, svc, action)
+		return h.localExec.ServiceActionWithAuth(ctx, svc, action, regAuth)
 	}
 	_, err := h.callAgent(ctx, svc.NodeID, MsgServiceAction, ServiceActionPayload{
-		Service: *svc,
-		Action:  action,
+		Service:      *svc,
+		Action:       action,
+		RegistryAuth: regAuth,
 	})
 	return err
 }

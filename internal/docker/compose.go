@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -49,10 +50,18 @@ func ParseEnvLines(raw string) []string {
 
 // DeployOptions customizes a deployment (private registry auth, rollback image override, ready callback).
 type DeployOptions struct {
-	RegistryAuth     *RegistryAuth
-	OverrideImageTag string
-	OnContainerReady func(newContainerID string) error
+	RegistryAuth      *RegistryAuth
+	ComposeRegistries []RegistryAuth
+	OverrideImageTag  string
+	OnContainerReady  func(newContainerID string) error
 }
+
+var (
+	swarmTaskReadyTimeout      = 120 * time.Second
+	swarmTaskRunningProbeGrace = 20 * time.Second
+	swarmTaskPollInterval      = 1500 * time.Millisecond
+	swarmTaskAuthFailMinWait   = 15 * time.Second
+)
 
 // Executor orchestrates Docker Swarm services (for App & Database workloads) and Docker Compose stacks.
 type Executor struct {
@@ -102,7 +111,7 @@ func (e *Executor) Deploy(ctx context.Context, svc *store.Service, deploymentID 
 	}
 	if svc.Type == "compose" {
 		_ = e.client.EnsureNetwork(ctx, e.networkName)
-		return e.deployCompose(ctx, svc, logFn)
+		return e.deployCompose(ctx, svc, opts, logFn)
 	}
 	return e.deploySwarmService(ctx, svc, deploymentID, opts, logFn)
 }
@@ -120,8 +129,10 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	imageTag := strings.TrimSpace(svc.Image)
 	commitSHA := ""
 
+	var regAuth *RegistryAuth
 	if opts.OverrideImageTag != "" {
 		imageTag = opts.OverrideImageTag
+		regAuth = opts.RegistryAuth.Normalized(imageTag)
 		logFn(fmt.Sprintf("==> Swarm rollback: re-deploying historical image %s ...", imageTag))
 	} else {
 		switch svc.SourceType {
@@ -143,16 +154,20 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 			if imageTag == "" {
 				return "", "", "", fmt.Errorf("image is required for image deployments")
 			}
-			if opts.RegistryAuth != nil && opts.RegistryAuth.Username != "" {
-				logFn(fmt.Sprintf("==> Pulling private image %s (registry: %s) ...", imageTag, opts.RegistryAuth.ServerAddress))
+			regAuth = opts.RegistryAuth.Normalized(imageTag)
+			if regAuth != nil {
+				logFn(fmt.Sprintf("==> Pulling private image %s (registry: %s, user: %s) ...", imageTag, regAuth.ServerAddress, regAuth.Username))
 			} else {
 				logFn(fmt.Sprintf("==> Pulling image %s ...", imageTag))
 			}
-			if err := e.client.PullImageWithAuth(ctx, imageTag, opts.RegistryAuth, logFn); err != nil {
+			if err := e.client.PullImageWithAuth(ctx, imageTag, regAuth, logFn); err != nil {
 				// Locally built images (common for migrated docker run / compose workloads) are not
 				// available in any registry. Fall back to the local image if the daemon already has it.
 				if e.client.ImageExists(ctx, imageTag) {
-					logFn(fmt.Sprintf("==> Image pull failed, using local image %s", imageTag))
+					logFn(fmt.Sprintf("[warn] Image pull failed (%v), using local image %s", err, imageTag))
+					if isRegistryAuthError(err.Error()) {
+						logFn("[warn] Registry authentication failed; Swarm worker nodes without this local image may fail to pull it")
+					}
 				} else {
 					return "", "", "", err
 				}
@@ -343,8 +358,12 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		RestartCondition:    svc.RestartPolicy,
 	}
 
-	logFn(fmt.Sprintf("==> Deploying Docker Swarm Service %s (replicas: %d, order: %s, network: %s) ...", swarmSvcName, replicas, order, overlayNet))
-	swarmID, updated, err := e.client.CreateOrUpdateSwarmService(ctx, spec, opts.RegistryAuth)
+	authNote := ""
+	if regAuth != nil {
+		authNote = fmt.Sprintf(", registry_auth: %s", regAuth.ServerAddress)
+	}
+	logFn(fmt.Sprintf("==> Deploying Docker Swarm Service %s (replicas: %d, order: %s, network: %s%s) ...", swarmSvcName, replicas, order, overlayNet, authNote))
+	swarmID, updated, err := e.client.CreateOrUpdateSwarmService(ctx, spec, regAuth)
 	if err != nil {
 		return "", imageTag, commitSHA, err
 	}
@@ -369,14 +388,115 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	return swarmID, imageTag, commitSHA, nil
 }
 
+func isRegistryAuthError(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "unauthorized") ||
+		strings.Contains(m, "authentication required") ||
+		strings.Contains(m, "pull access denied") ||
+		strings.Contains(m, "no basic auth credentials") ||
+		strings.Contains(m, "invalid username/password") ||
+		strings.Contains(m, "denied: requested access")
+}
+
+func isFatalImagePullError(msg string) bool {
+	if isRegistryAuthError(msg) {
+		return true
+	}
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "no such image") ||
+		strings.Contains(m, "manifest unknown") ||
+		strings.Contains(m, "manifest for ")
+}
+
+func findPublishedTCPPort(svc *store.Service, targetPort int) int {
+	if svc == nil || targetPort <= 0 {
+		return 0
+	}
+	for _, p := range svc.Ports {
+		if p.ContainerPort == targetPort && p.HostPort > 0 && strings.ToLower(strings.TrimSpace(p.Protocol)) != "udp" {
+			return p.HostPort
+		}
+	}
+	return 0
+}
+
+func buildProbeTargets(ip string, probePort, publishedPort int) []string {
+	var targets []string
+	if ip != "" && probePort > 0 {
+		targets = append(targets, net.JoinHostPort(ip, fmt.Sprintf("%d", probePort)))
+	}
+	if publishedPort > 0 {
+		targets = append(targets, net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", publishedPort)))
+	}
+	return targets
+}
+
+func (e *Executor) resolveSwarmTaskIP(ctx context.Context, t SwarmTask, overlayNet string) string {
+	if t.ContainerID != "" {
+		if ip, err := e.client.ResolveRoutableContainerIP(ctx, t.ContainerID, overlayNet); err == nil && ip != "" {
+			return ip
+		}
+	}
+	if len(t.NetworkIPs) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	preferred := make([]string, 0, 3)
+	for _, name := range []string{overlayNet, e.networkName, e.networkName + "-overlay"} {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		preferred = append(preferred, name)
+	}
+	for _, netName := range preferred {
+		if ip := strings.TrimSpace(t.NetworkIPs[netName]); ip != "" {
+			if e.client.EnsureSelfConnectedToNetwork(ctx, netName) == nil {
+				return ip
+			}
+		}
+	}
+	remaining := make([]string, 0, len(t.NetworkIPs))
+	for netName := range t.NetworkIPs {
+		if seen[netName] || isNonAttachableDockerNetwork(netName) {
+			continue
+		}
+		remaining = append(remaining, netName)
+	}
+	sort.Strings(remaining)
+	for _, netName := range remaining {
+		if ip := strings.TrimSpace(t.NetworkIPs[netName]); ip != "" {
+			if e.client.EnsureSelfConnectedToNetwork(ctx, netName) == nil {
+				return ip
+			}
+		}
+	}
+	return ""
+}
+
 func (e *Executor) waitForSwarmTaskReady(ctx context.Context, svc *store.Service, swarmSvcName, overlayNet, deploymentID string, logFn func(string)) (string, error) {
-	deadline := time.Now().Add(45 * time.Second)
+	timeout := swarmTaskReadyTimeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
 	httpClient := &http.Client{Timeout: 3 * time.Second}
 	probePort := svc.HealthcheckPort
 	if probePort <= 0 && len(svc.Domains) > 0 {
 		probePort = svc.Domains[0].TargetPort
 	}
 	probePath := strings.TrimSpace(svc.HealthcheckPath)
+	publishedPort := findPublishedTCPPort(svc, probePort)
+
+	taskLogState := map[string]string{}
+	rejectedPullTasks := map[string]bool{}
+	var firstPullErrAt time.Time
+	var lastPullErr string
+	var runningSince time.Time
+	var lastRunningCID string
+	var lastObservedState string
+	var lastObservedErr string
 
 	logFn("==> Waiting for Docker Swarm replica task to start ...")
 	for time.Now().Before(deadline) {
@@ -385,21 +505,54 @@ func (e *Executor) waitForSwarmTaskReady(ctx context.Context, svc *store.Service
 		}
 		tasks, err := e.client.ListSwarmServiceTasks(ctx, swarmSvcName)
 		if err == nil {
-			var latestErr string
+			hasRunningTask := false
 			for _, t := range tasks {
 				if deploymentID != "" && t.DeploymentID != "" && t.DeploymentID != deploymentID {
 					continue
 				}
+				stateSig := t.State + "|" + t.Message + "|" + t.Err
+				if taskLogState[t.ID] != stateSig {
+					taskLogState[t.ID] = stateSig
+					if t.Err != "" {
+						logFn(fmt.Sprintf("[swarm task] slot=%d state=%s err=%s", t.Slot, t.State, t.Err))
+					} else if t.State != "" && t.State != "new" && t.State != "pending" {
+						msg := t.Message
+						if msg != "" && !strings.EqualFold(msg, t.State) {
+							logFn(fmt.Sprintf("[swarm task] slot=%d state=%s (%s)", t.Slot, t.State, msg))
+						} else {
+							logFn(fmt.Sprintf("[swarm task] slot=%d state=%s", t.Slot, t.State))
+						}
+					}
+				}
+				if t.State != "" {
+					lastObservedState = t.State
+				}
+				if t.Err != "" {
+					lastObservedErr = t.Err
+					if (t.State == "rejected" || t.State == "failed") && isFatalImagePullError(t.Err) {
+						rejectedPullTasks[t.ID] = true
+						lastPullErr = t.Err
+						if firstPullErrAt.IsZero() {
+							firstPullErrAt = time.Now()
+						}
+					}
+				}
+
 				if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
+					hasRunningTask = true
+					lastRunningCID = t.ContainerID
+					if runningSince.IsZero() {
+						runningSince = time.Now()
+					}
 					// If HTTP healthcheck configured, verify readiness
 					if probePath != "" && probePort > 0 {
-						ip, ipErr := e.client.ResolveRoutableContainerIP(ctx, t.ContainerID, overlayNet)
-						if ipErr == nil && ip != "" {
-							p := probePath
-							if !strings.HasPrefix(p, "/") {
-								p = "/" + p
-							}
-							req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d%s", ip, probePort, p), nil)
+						ip := e.resolveSwarmTaskIP(ctx, t, overlayNet)
+						p := probePath
+						if !strings.HasPrefix(p, "/") {
+							p = "/" + p
+						}
+						for _, target := range buildProbeTargets(ip, probePort, publishedPort) {
+							req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s%s", target, p), nil)
 							if resp, rerr := httpClient.Do(req); rerr == nil {
 								_ = resp.Body.Close()
 								if resp.StatusCode < 500 {
@@ -409,27 +562,51 @@ func (e *Executor) waitForSwarmTaskReady(ctx context.Context, svc *store.Service
 							}
 						}
 					} else if probePort > 0 && svc.Type == "app" {
-						if ip, ipErr := e.client.ResolveRoutableContainerIP(ctx, t.ContainerID, overlayNet); ipErr == nil && ip != "" {
-							if conn, derr := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, probePort), 2*time.Second); derr == nil {
+						ip := e.resolveSwarmTaskIP(ctx, t, overlayNet)
+						for _, target := range buildProbeTargets(ip, probePort, publishedPort) {
+							if conn, derr := net.DialTimeout("tcp", target, 2*time.Second); derr == nil {
 								_ = conn.Close()
 								return t.ContainerID, nil
 							}
+						}
+						if swarmTaskRunningProbeGrace > 0 && time.Since(runningSince) >= swarmTaskRunningProbeGrace {
+							logFn(fmt.Sprintf("[warn] Swarm task %.12s is running, but TCP probe on port %d did not respond within %s (continuing as running)", t.ContainerID, probePort, swarmTaskRunningProbeGrace.Round(time.Second)))
+							return t.ContainerID, nil
 						}
 					} else {
 						return t.ContainerID, nil
 					}
 				}
-				if t.Err != "" {
-					latestErr = t.Err
-				}
 			}
-			if latestErr != "" {
-				logFn("[swarm task] " + latestErr)
+
+			// Fail fast with actionable guidance when Swarm workers repeatedly reject the task due to image pull auth/not-found errors.
+			if !hasRunningTask && len(rejectedPullTasks) > 0 &&
+				(len(rejectedPullTasks) >= 2 || (!firstPullErrAt.IsZero() && time.Since(firstPullErrAt) >= swarmTaskAuthFailMinWait)) {
+				return "", fmt.Errorf("swarm task image pull failed: %s (请检查「镜像仓库」中对应域名的凭证配置，确认集群节点有权限拉取该镜像)", lastPullErr)
 			}
 		}
-		time.Sleep(1500 * time.Millisecond)
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(swarmTaskPollInterval):
+		}
 	}
-	return "", fmt.Errorf("swarm service task did not become ready within 45s")
+
+	// If a replica container is already running at deadline and no explicit HTTP healthcheck failed,
+	// do not mark a healthy running service as error solely due to an unroutable/unmatched TCP probe port.
+	if lastRunningCID != "" && probePath == "" {
+		logFn(fmt.Sprintf("[warn] Swarm task %.12s is running at timeout; marking service ready", lastRunningCID))
+		return lastRunningCID, nil
+	}
+
+	detail := ""
+	if lastObservedErr != "" {
+		detail = fmt.Sprintf(" (last state: %s, err: %s)", lastObservedState, lastObservedErr)
+	} else if lastObservedState != "" {
+		detail = fmt.Sprintf(" (last state: %s)", lastObservedState)
+	}
+	return "", fmt.Errorf("swarm service task did not become ready within %s%s", timeout.Round(time.Second), detail)
 }
 
 // ListServiceTasks returns Swarm replica tasks for an App/Database service.
@@ -511,7 +688,7 @@ func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTa
 	return commitSHA, nil
 }
 
-func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, logFn func(string)) (string, string, string, error) {
+func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts DeployOptions, logFn func(string)) (string, string, string, error) {
 	if strings.TrimSpace(svc.ComposeYAML) == "" {
 		return "", "", "", fmt.Errorf("compose_yaml is required for compose services")
 	}
@@ -528,6 +705,22 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, logFn 
 		return "", "", "", err
 	}
 
+	var extraEnv []string
+	allAuths := make([]RegistryAuth, 0, len(opts.ComposeRegistries)+1)
+	allAuths = append(allAuths, opts.ComposeRegistries...)
+	if opts.RegistryAuth.HasCredentials() {
+		allAuths = append(allAuths, *opts.RegistryAuth)
+	}
+	if cfgJSON, err := BuildDockerConfigJSON(allAuths); err == nil && len(cfgJSON) > 0 {
+		if cfgDir, err := os.MkdirTemp("", "tinypass-docker-cfg-*"); err == nil {
+			defer os.RemoveAll(cfgDir)
+			if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgJSON, 0o600); err == nil {
+				extraEnv = append(extraEnv, "DOCKER_CONFIG="+cfgDir)
+				logFn(fmt.Sprintf("==> Loaded %d private registry credential(s) for Compose pull", len(allAuths)))
+			}
+		}
+	}
+
 	proj := composeProjectName(svc)
 	args := []string{"compose", "-p", proj, "-f", composeFile}
 	if overrideYAML, ok := buildComposeLabelsOverrideYAML(svc); ok {
@@ -539,7 +732,7 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, logFn 
 	args = append(args, "up", "-d", "--remove-orphans", "--build")
 
 	logFn(fmt.Sprintf("==> Deploying Compose stack %s ...", proj))
-	if err := runStreamedCommand(ctx, stackDir, nil, logFn, "docker", args...); err != nil {
+	if err := runStreamedCommand(ctx, stackDir, extraEnv, logFn, "docker", args...); err != nil {
 		return "", "", "", fmt.Errorf("docker compose up failed: %w", err)
 	}
 	logFn("==> Compose stack is up")
@@ -634,6 +827,12 @@ func parseSingleQuotedArgv(s string) ([]string, bool) {
 
 // ServiceAction executes start / stop / restart / scale / remove on Swarm Services or Compose stacks.
 func (e *Executor) ServiceAction(ctx context.Context, svc *store.Service, action string) error {
+	return e.ServiceActionWithAuth(ctx, svc, action, nil)
+}
+
+// ServiceActionWithAuth executes start / stop / restart / scale / remove, optionally refreshing
+// Swarm distributed registry credentials on start / restart / scale.
+func (e *Executor) ServiceActionWithAuth(ctx context.Context, svc *store.Service, action string, auth *RegistryAuth) error {
 	if svc.Type == "compose" {
 		stackDir := filepath.Join(e.dataDir, "stacks", svc.ID)
 		composeFile := filepath.Join(stackDir, "docker-compose.yml")
@@ -662,13 +861,13 @@ func (e *Executor) ServiceAction(ctx context.Context, svc *store.Service, action
 		if reps <= 0 {
 			reps = 1
 		}
-		return e.client.ScaleSwarmService(ctx, swarmName, reps)
+		return e.client.ScaleSwarmServiceWithAuth(ctx, swarmName, reps, auth)
 	case "stop":
 		return e.client.ScaleSwarmService(ctx, swarmName, 0)
 	case "restart":
-		return e.client.ForceRestartSwarmService(ctx, swarmName)
+		return e.client.ForceRestartSwarmServiceWithAuth(ctx, swarmName, auth)
 	case "scale":
-		return e.client.ScaleSwarmService(ctx, swarmName, svc.Replicas)
+		return e.client.ScaleSwarmServiceWithAuth(ctx, swarmName, svc.Replicas, auth)
 	case "remove":
 		err := e.client.RemoveSwarmService(ctx, swarmName)
 		// Also clean up any legacy standalone container if present
