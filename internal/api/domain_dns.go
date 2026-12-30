@@ -260,6 +260,19 @@ func (s *Server) handleCheckDomainDNS(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if host, check := s.validateDomainBindingDetailed(w, r, svc.NodeID, domain.Host, false); host != "" {
+		if domain.HTTPSEnabled && domain.TLSStatus != "active" {
+			if s.proxyEngine != nil && s.hub != nil && domain.NodeID == s.hub.LocalNodeID() {
+				s.proxyEngine.RetryPendingCertificates()
+			}
+			if s.monitor != nil {
+				go func() {
+					time.Sleep(6 * time.Second)
+					cCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					s.monitor.RefreshDomainCertificates(cCtx)
+				}()
+			}
+		}
 		resp := map[string]any{"status": "matched", "host": host}
 		if check != nil {
 			if check.MatchedIP != "" {

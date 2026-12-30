@@ -1322,6 +1322,16 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
+	if req.Domain.HTTPSEnabled && s.monitor != nil {
+		go func() {
+			for _, delay := range []time.Duration{5 * time.Second, 15 * time.Second} {
+				time.Sleep(delay)
+				cCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				s.monitor.RefreshDomainCertificates(cCtx)
+				cancel()
+			}
+		}()
+	}
 	s.audit(r, "domain.create", "domain", req.ID, map[string]any{"host": req.Host, "service_id": sv.ID, "skip_dns_check": req.SkipDNSCheck})
 	writeJSON(w, http.StatusCreated, req.Domain)
 }

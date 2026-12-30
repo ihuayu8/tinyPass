@@ -43,6 +43,7 @@ type Config struct {
 	NodeName      string
 	SwarmMember   bool
 	ClusterNodeID string
+	EdgeUpstreams []string
 }
 
 // Load parses environment variables and ensures persistent directories & secret key exist.
@@ -92,6 +93,7 @@ func Load() (*Config, error) {
 		NodeName:      getEnv("TINYPASS_NODE_NAME", hostname),
 		SwarmMember:   getEnvBool("TINYPASS_SWARM_MEMBER", false),
 		ClusterNodeID: strings.TrimSpace(os.Getenv("TINYPASS_CLUSTER_NODE_ID")),
+		EdgeUpstreams: parseCSVEnv("TINYPASS_EDGE_UPSTREAMS"),
 	}
 
 	if cfg.BuildWorkers < 1 {
@@ -172,4 +174,19 @@ func getEnvInt(k string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func parseCSVEnv(k string) []string {
+	raw := strings.TrimSpace(os.Getenv(k))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

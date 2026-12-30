@@ -1,9 +1,7 @@
 package docker
 
 import (
-	"bufio"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +20,8 @@ type SwarmTask struct {
 	ID           string            `json:"id"`
 	Slot         int               `json:"slot"`
 	NodeID       string            `json:"node_id"`
+	NodeName     string            `json:"node_name,omitempty"`
+	StartedAt    string            `json:"started_at,omitempty"`
 	ContainerID  string            `json:"container_id"`
 	Image        string            `json:"image"`
 	DeploymentID string            `json:"deployment_id,omitempty"`
@@ -109,31 +108,192 @@ func (c *Client) EnsureSwarm(ctx context.Context) error {
 	return nil
 }
 
-// EnsureOverlayNetwork guarantees an attachable Swarm overlay network exists, connects
+// DockerNetworkSummary represents a network entry returned by GET /networks.
+type DockerNetworkSummary struct {
+	ID         string         `json:"Id"`
+	Name       string         `json:"Name"`
+	Driver     string         `json:"Driver"`
+	Scope      string         `json:"Scope"`
+	Attachable bool           `json:"Attachable"`
+	Containers map[string]any `json:"Containers"`
+}
+
+// ListNetworks lists all Docker networks known to the daemon.
+func (c *Client) ListNetworks(ctx context.Context) ([]DockerNetworkSummary, error) {
+	var list []DockerNetworkSummary
+	if err := c.doJSON(ctx, http.MethodGet, "/networks", nil, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func isSwarmAttachableOverlay(n DockerNetworkSummary) bool {
+	if !strings.EqualFold(strings.TrimSpace(n.Driver), "overlay") || !n.Attachable {
+		return false
+	}
+	scope := strings.ToLower(strings.TrimSpace(n.Scope))
+	return scope == "" || scope == "swarm"
+}
+
+// ListManagedOverlayNetworks returns all existing Swarm-scoped attachable overlay networks
+// matching baseName or baseName+"-overlay", ordered deterministically with baseName first.
+func (c *Client) ListManagedOverlayNetworks(ctx context.Context, baseName string) []DockerNetworkSummary {
+	baseName = strings.TrimSpace(baseName)
+	if baseName == "" {
+		baseName = "tinypass-net"
+	}
+	fallbackName := baseName + "-overlay"
+	all, err := c.ListNetworks(ctx)
+	if err != nil {
+		return nil
+	}
+	var primary, secondary []DockerNetworkSummary
+	for _, n := range all {
+		if !isSwarmAttachableOverlay(n) {
+			continue
+		}
+		if n.Name == baseName {
+			primary = append(primary, n)
+		} else if n.Name == fallbackName {
+			secondary = append(secondary, n)
+		}
+	}
+	return append(primary, secondary...)
+}
+
+// ResolveSwarmNetworkTarget returns the unambiguous Target identifier for TaskTemplate.Networks.
+// When a local bridge/non-overlay network shares the exact same name as the Swarm overlay network,
+// returning the Swarm overlay's Network ID guarantees Docker Swarm attaches to the overlay network.
+func (c *Client) ResolveSwarmNetworkTarget(ctx context.Context, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	all, err := c.ListNetworks(ctx)
+	if err != nil {
+		return name
+	}
+	var overlayID string
+	nameMatches := 0
+	for _, n := range all {
+		if n.Name != name {
+			continue
+		}
+		nameMatches++
+		if isSwarmAttachableOverlay(n) && overlayID == "" {
+			overlayID = strings.TrimSpace(n.ID)
+		}
+	}
+	if overlayID != "" && nameMatches > 1 {
+		return overlayID
+	}
+	return name
+}
+
+func (c *Client) inspectNetworkContainerCount(ctx context.Context, idOrName string) int {
+	var detail struct {
+		Containers map[string]any `json:"Containers"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(idOrName), nil, &detail); err != nil {
+		return -1
+	}
+	return len(detail.Containers)
+}
+
+// EnsureOverlayNetwork guarantees a canonical attachable Swarm overlay network exists, connects
 // the local tinyPass container to it (when running in Docker), and returns its name.
+// It avoids split-brain between "<name>" and "<name>-overlay" by reusing an existing Swarm overlay
+// and cleaning up empty conflicting local bridge networks.
 func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string) (string, error) {
+	preferredName = strings.TrimSpace(preferredName)
 	if preferredName == "" {
 		preferredName = "tinypass-net"
 	}
-	var existing struct {
-		ID         string         `json:"Id"`
-		Driver     string         `json:"Driver"`
-		Attachable bool           `json:"Attachable"`
-		Containers map[string]any `json:"Containers"`
-	}
-	if err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err == nil {
-		if existing.Driver == "overlay" && existing.Attachable {
-			_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
-			return preferredName, nil
+	fallbackName := preferredName + "-overlay"
+
+	if all, listErr := c.ListNetworks(ctx); listErr == nil {
+		var preferredOverlay *DockerNetworkSummary
+		var fallbackOverlay *DockerNetworkSummary
+		var conflicts []DockerNetworkSummary
+
+		for i := range all {
+			n := all[i]
+			switch n.Name {
+			case preferredName:
+				if isSwarmAttachableOverlay(n) {
+					if preferredOverlay == nil {
+						cp := n
+						preferredOverlay = &cp
+					}
+				} else {
+					conflicts = append(conflicts, n)
+				}
+			case fallbackName:
+				if isSwarmAttachableOverlay(n) && fallbackOverlay == nil {
+					cp := n
+					fallbackOverlay = &cp
+				}
+			}
 		}
-		// Migrate legacy bridge or non-attachable overlay network if empty; otherwise create a dedicated attachable overlay
-		if len(existing.Containers) == 0 {
-			_ = c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(preferredName), nil, nil)
-		} else {
-			preferredName = preferredName + "-overlay"
-			if err2 := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err2 == nil && existing.Driver == "overlay" && existing.Attachable {
+
+		// 1. Canonical Swarm overlay already exists under preferredName.
+		if preferredOverlay != nil {
+			for _, bad := range conflicts {
+				if bad.ID != "" && c.inspectNetworkContainerCount(ctx, bad.ID) == 0 {
+					_ = c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(bad.ID), nil, nil)
+				}
+			}
+			target := preferredOverlay.Name
+			if len(conflicts) > 0 && preferredOverlay.ID != "" {
+				target = preferredOverlay.ID
+			}
+			_ = c.EnsureSelfConnectedToNetwork(ctx, target)
+			return preferredOverlay.Name, nil
+		}
+
+		// 2. Fallback Swarm overlay already exists: keep reusing it so all services stay on ONE overlay
+		//    instead of creating a second isolated overlay network under preferredName.
+		if fallbackOverlay != nil {
+			_ = c.EnsureSelfConnectedToNetwork(ctx, fallbackOverlay.Name)
+			return fallbackOverlay.Name, nil
+		}
+
+		// 3. Neither overlay exists yet: remove empty conflicting bridge/non-attachable networks if possible,
+		//    otherwise fall back to preferredName+"-overlay".
+		useFallback := false
+		for _, bad := range conflicts {
+			ref := bad.ID
+			if ref == "" {
+				ref = bad.Name
+			}
+			cnt := c.inspectNetworkContainerCount(ctx, ref)
+			if cnt == 0 {
+				if derr := c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(ref), nil, nil); derr != nil {
+					useFallback = true
+				}
+			} else {
+				useFallback = true
+			}
+		}
+		if useFallback {
+			preferredName = fallbackName
+		}
+	} else {
+		// Fallback for minimal mock/legacy daemons that do not expose GET /networks
+		var existing DockerNetworkSummary
+		if err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err == nil {
+			if isSwarmAttachableOverlay(existing) {
 				_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
 				return preferredName, nil
+			}
+			if len(existing.Containers) == 0 {
+				_ = c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(preferredName), nil, nil)
+			} else {
+				preferredName = fallbackName
+				if err2 := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err2 == nil && isSwarmAttachableOverlay(existing) {
+					_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
+					return preferredName, nil
+				}
 			}
 		}
 	}
@@ -152,7 +312,7 @@ func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string)
 			return "", fmt.Errorf("create overlay network %s: %w", preferredName, err)
 		}
 	}
-	_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
+	_ = c.EnsureSelfConnectedToNetwork(ctx, c.ResolveSwarmNetworkTarget(ctx, preferredName))
 	return preferredName, nil
 }
 
@@ -229,14 +389,31 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 	if len(resources) > 0 {
 		taskTemplate["Resources"] = resources
 	}
+	dedupAliases := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		seen := make(map[string]bool, len(in))
+		for _, a := range in {
+			a = strings.TrimSpace(a)
+			if a == "" || seen[a] {
+				continue
+			}
+			seen[a] = true
+			out = append(out, a)
+		}
+		return out
+	}
+
 	var networks []map[string]any
 	seenNets := map[string]bool{}
 	if spec.Network != "" {
 		seenNets[spec.Network] = true
-		networks = append(networks, map[string]any{
-			"Target":  spec.Network,
-			"Aliases": spec.NetworkAliases,
-		})
+		entry := map[string]any{
+			"Target": spec.Network,
+		}
+		if aliases := dedupAliases(spec.NetworkAliases); len(aliases) > 0 {
+			entry["Aliases"] = aliases
+		}
+		networks = append(networks, entry)
 	}
 	for _, extra := range spec.ExtraNetworks {
 		tgt := strings.TrimSpace(extra.Target)
@@ -245,8 +422,8 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 		}
 		seenNets[tgt] = true
 		entry := map[string]any{"Target": tgt}
-		if len(extra.Aliases) > 0 {
-			entry["Aliases"] = extra.Aliases
+		if aliases := dedupAliases(extra.Aliases); len(aliases) > 0 {
+			entry["Aliases"] = aliases
 		}
 		networks = append(networks, entry)
 	}
@@ -459,6 +636,7 @@ func (c *Client) ListSwarmServiceTasks(ctx context.Context, serviceNameOrID stri
 			} `json:"ContainerSpec"`
 		} `json:"Spec"`
 		Status struct {
+			Timestamp       string `json:"Timestamp"`
 			State           string `json:"State"`
 			Message         string `json:"Message"`
 			Err             string `json:"Err"`
@@ -502,10 +680,17 @@ func (c *Client) ListSwarmServiceTasks(ctx context.Context, serviceNameOrID stri
 			}
 			netIPs[name] = addr
 		}
+		// Status.Timestamp describes the current state. Only running tasks
+		// can use it as a start time when container telemetry is unavailable.
+		var startedAt string
+		if t.Status.State == "running" {
+			startedAt = t.Status.Timestamp
+		}
 		out = append(out, SwarmTask{
 			ID:           t.ID,
 			Slot:         t.Slot,
 			NodeID:       t.NodeID,
+			StartedAt:    startedAt,
 			ContainerID:  t.Status.ContainerStatus.ContainerID,
 			Image:        t.Spec.ContainerSpec.Image,
 			DeploymentID: t.Spec.ContainerSpec.Labels["tinypass.deployment_id"],
@@ -518,51 +703,6 @@ func (c *Client) ListSwarmServiceTasks(ctx context.Context, serviceNameOrID stri
 		})
 	}
 	return out, nil
-}
-
-// StreamSwarmServiceLogs streams aggregated stdout/stderr logs across all tasks of a Swarm service.
-func (c *Client) StreamSwarmServiceLogs(ctx context.Context, idOrName string, tail int, follow bool, onLine func(string)) error {
-	if tail <= 0 {
-		tail = 200
-	}
-	path := fmt.Sprintf("http://docker/%s/services/%s/logs?stdout=true&stderr=true&timestamps=true&tail=%s&follow=%t",
-		apiVersion, url.PathEscape(idOrName), strconv.Itoa(tail), follow)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.streamClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("swarm service logs (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-
-	br := bufio.NewReaderSize(resp.Body, 32*1024)
-	header := make([]byte, 8)
-	for {
-		if _, err := io.ReadFull(br, header); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil
-			}
-			return err
-		}
-		size := binary.BigEndian.Uint32(header[4:8])
-		if size == 0 {
-			continue
-		}
-		payload := make([]byte, size)
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return err
-		}
-		for _, line := range strings.Split(strings.TrimRight(string(payload), "\r\n"), "\n") {
-			onLine(line)
-		}
-	}
 }
 
 // ResolveRoutableContainerIP chooses a routable container IP depending on whether tinyPass

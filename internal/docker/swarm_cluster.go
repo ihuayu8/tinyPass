@@ -451,6 +451,9 @@ type SwarmNodeAgentSpec struct {
 	Token          string        `json:"token"`
 	ClusterNodeID  string        `json:"cluster_node_id"`
 	ExcludeNodeIDs []string      `json:"exclude_node_ids,omitempty"`
+	EdgeUpstreams  []string      `json:"edge_upstreams,omitempty"`
+	EdgeHTTPPort   int           `json:"edge_http_port,omitempty"`
+	EdgeHTTPSPort  int           `json:"edge_https_port,omitempty"`
 	RegistryAuth   *RegistryAuth `json:"registry_auth,omitempty"`
 }
 
@@ -467,6 +470,9 @@ func swarmAgentConfigHash(spec SwarmNodeAgentSpec, constraints []string) string 
 	_, _ = h.Write([]byte(strings.TrimSpace(spec.ClusterNodeID)))
 	_, _ = h.Write([]byte("|"))
 	_, _ = h.Write([]byte(strings.Join(constraints, ",")))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.Join(spec.EdgeUpstreams, ",")))
+	_, _ = h.Write([]byte(fmt.Sprintf("|%d:%d", spec.EdgeHTTPPort, spec.EdgeHTTPSPort)))
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -522,6 +528,15 @@ func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNode
 			"TINYPASS_CLUSTER_NODE_ID=" + spec.ClusterNodeID,
 			"TINYPASS_SERVER_URL=" + spec.ServerURL,
 			"TINYPASS_NODE_TOKEN=" + spec.Token,
+		}
+		if len(spec.EdgeUpstreams) > 0 {
+			env = append(env, "TINYPASS_EDGE_UPSTREAMS="+strings.Join(spec.EdgeUpstreams, ","))
+		}
+		if spec.EdgeHTTPPort > 0 {
+			env = append(env, fmt.Sprintf("TINYPASS_HTTP_ADDR=:%d", spec.EdgeHTTPPort))
+		}
+		if spec.EdgeHTTPSPort > 0 {
+			env = append(env, fmt.Sprintf("TINYPASS_HTTPS_ADDR=:%d", spec.EdgeHTTPSPort))
 		}
 		taskTemplate := map[string]any{
 			"ContainerSpec": map[string]any{

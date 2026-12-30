@@ -237,6 +237,7 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 
 			if insp, err := nc.docker.InspectContainer(cCtx, c.ID); err == nil {
 				base.RestartCount = insp.RestartCount
+				base.StartedAt = insp.State.StartedAt
 				if insp.State.Health != nil {
 					base.Health = insp.State.Health.Status
 				}

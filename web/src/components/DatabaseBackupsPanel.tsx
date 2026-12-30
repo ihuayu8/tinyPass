@@ -19,8 +19,13 @@ import {
   TableRow,
 } from '@/components/ui/overlays'
 
+function sanitizeDNSAlias(name: string): string {
+  const out = name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '')
+  return out || 'svc'
+}
+
 function buildConnectionURI(svc: Service, masked: boolean): string {
-  const host = svc.name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+  const host = sanitizeDNSAlias(svc.name)
   const pw = masked ? '••••••••' : svc.db_password || ''
   switch (svc.db_engine) {
     case 'postgres':

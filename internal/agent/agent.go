@@ -22,12 +22,13 @@ import (
 
 // Runner executes tinyPass in remote worker node mode (TINYPASS_MODE=agent).
 type Runner struct {
-	cfg       *config.Config
-	version   string
-	exec      *docker.Executor
-	collector *monitor.NodeCollector
-	proxy     *proxy.Engine
-	logger    *slog.Logger
+	cfg           *config.Config
+	version       string
+	exec          *docker.Executor
+	collector     *monitor.NodeCollector
+	proxy         *proxy.Engine
+	edgeForwarder *proxy.EdgeForwarder
+	logger        *slog.Logger
 
 	ptyMu sync.Mutex
 	ptys  map[string]*docker.PTYSession
@@ -43,12 +44,24 @@ func NewRunner(cfg *config.Config, version string, exec *docker.Executor, p *pro
 		logger:    logger,
 		ptys:      make(map[string]*docker.PTYSession),
 	}
+	if cfg != nil && cfg.SwarmMember {
+		r.edgeForwarder = proxy.NewEdgeForwarder(cfg.HTTPAddr, cfg.HTTPSAddr, cfg.EdgeUpstreams, logger)
+	}
 	if p != nil && exec != nil {
 		p.SetUpstreamResolver(func(rCtx context.Context, spec hub.ProxyRouteSpec) (string, error) {
 			if spec.Service == nil {
+				if spec.PeerNodeURL != "" {
+					return spec.PeerNodeURL, nil
+				}
 				return "", fmt.Errorf("missing service metadata")
 			}
-			return exec.ResolveServiceUpstream(rCtx, spec.Service, spec.TargetService, spec.TargetPort)
+			if up, err := exec.ResolveServiceUpstream(rCtx, spec.Service, spec.TargetService, spec.TargetPort); err == nil && up != "" {
+				return up, nil
+			}
+			if spec.PeerNodeURL != "" {
+				return spec.PeerNodeURL, nil
+			}
+			return "", fmt.Errorf("no routable upstream found for service %s", spec.Service.Name)
 		})
 	}
 	return r
@@ -76,6 +89,9 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.logger.Error("agent reverse proxy stopped", "err", err)
 			}
 		}()
+	}
+	if r.cfg.SwarmMember && r.edgeForwarder != nil {
+		go r.edgeForwarder.Start(ctx)
 	}
 
 	wsURL := buildAgentWSURL(r.cfg.ServerURL)
@@ -236,6 +252,7 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		r.ptyMu.Unlock()
 	}()
 
+	var logStreams sync.Map // request ID -> context.CancelFunc
 	for {
 		_, data, err := conn.Read(connCtx)
 		if err != nil {
@@ -245,7 +262,24 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		go r.handleCommand(connCtx, env, send)
+		// Register before spawning a reader so a fast tab close cannot race
+		// with stream startup. Dropping the connection cancels every reader.
+		switch env.Type {
+		case hub.MsgFollowLogs:
+			streamCtx, stop := context.WithCancel(connCtx)
+			logStreams.Store(env.RequestID, stop)
+			go func() {
+				defer logStreams.Delete(env.RequestID)
+				defer stop()
+				r.followLogs(streamCtx, env, send)
+			}()
+		case hub.MsgStopLogs:
+			if cancel, ok := logStreams.LoadAndDelete(env.RequestID); ok {
+				cancel.(context.CancelFunc)()
+			}
+		default:
+			go r.handleCommand(connCtx, env, send)
+		}
 	}
 }
 
@@ -253,6 +287,9 @@ func (r *Runner) sendHeartbeat(ctx context.Context, send func(hub.Envelope) erro
 	hbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	info, ip, dockerAvail := r.collector.CollectSystemInfo(hbCtx)
+	if r.edgeForwarder != nil {
+		r.edgeForwarder.SetSelfIPs(ip, info.PublicIP, info.PrivateIP)
+	}
 	raw, _ := json.Marshal(hub.HeartbeatPayload{
 		AgentVersion:    r.version,
 		HostIP:          ip,
@@ -296,6 +333,13 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 	case hub.MsgPing:
 		reply(hub.CommandResultPayload{OK: true})
 
+	case hub.MsgSyncEdgeIngress:
+		var p hub.EdgeIngressPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil || r.edgeForwarder == nil {
+			return
+		}
+		r.edgeForwarder.SetUpstreamsWithPorts(p.Upstreams, p.HTTPPort, p.HTTPSPort)
+
 	case hub.MsgSyncRoutes:
 		var p hub.SyncRoutesPayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil || r.proxy == nil {
@@ -305,6 +349,8 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			if p.Routes[i].UpstreamURL == "" && p.Routes[i].Service != nil {
 				if up, err := r.exec.ResolveServiceUpstream(ctx, p.Routes[i].Service, p.Routes[i].TargetService, p.Routes[i].TargetPort); err == nil {
 					p.Routes[i].UpstreamURL = up
+				} else if p.Routes[i].PeerNodeURL != "" {
+					p.Routes[i].UpstreamURL = p.Routes[i].PeerNodeURL
 				}
 			}
 		}

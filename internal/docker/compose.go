@@ -82,6 +82,11 @@ func (e *Executor) Client() *Client {
 	return e.client
 }
 
+// SanitizeServiceDNSName normalizes a service name into a valid internal Docker DNS alias.
+func SanitizeServiceDNSName(name string) string {
+	return sanitizeName(name)
+}
+
 // ContainerNameForService returns the deterministic Docker Swarm Service name for an App/Database service.
 func ContainerNameForService(svc *store.Service) string {
 	shortID := svc.ID
@@ -89,6 +94,30 @@ func ContainerNameForService(svc *store.Service) string {
 		shortID = strings.ToLower(shortID[len(shortID)-8:])
 	}
 	return fmt.Sprintf("tp-%s-%s", sanitizeName(svc.Name), shortID)
+}
+
+// InternalDNSAliasesForService returns the deduplicated list of internal DNS hostnames
+// registered for a tinyPass service on the shared Swarm overlay network.
+func InternalDNSAliasesForService(svc *store.Service) []string {
+	if svc == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(sanitizeName(svc.Name))
+	add(ContainerNameForService(svc))
+	if svc.CustomLabels != nil {
+		add(svc.CustomLabels["tinypass.stack_alias"])
+	}
+	return out
 }
 
 // ComposeProjectName returns the deterministic Docker Compose project name for a service.
@@ -110,7 +139,6 @@ func (e *Executor) Deploy(ctx context.Context, svc *store.Service, deploymentID 
 		return "", "", "", fmt.Errorf("docker engine unreachable: %w", err)
 	}
 	if svc.Type == "compose" {
-		_ = e.client.EnsureNetwork(ctx, e.networkName)
 		return e.deployCompose(ctx, svc, opts, logFn)
 	}
 	return e.deploySwarmService(ctx, svc, deploymentID, opts, logFn)
@@ -298,26 +326,48 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	labels["tinypass.service"] = svc.Name
 	labels["tinypass.deployment_id"] = deploymentID
 
+	primaryAliases := InternalDNSAliasesForService(svc)
+	primaryNetTarget := e.client.ResolveSwarmNetworkTarget(ctx, overlayNet)
+
 	var extraNetworks []SwarmNetworkAttachment
+	attachedNetNames := []string{overlayNet}
+	seenExtraTarget := map[string]bool{
+		overlayNet:       true,
+		primaryNetTarget: true,
+	}
+
+	// If both "<network>" and "<network>-overlay" exist from an earlier bridge->overlay migration,
+	// attach to all existing managed Swarm overlay networks so every service can resolve peers by DNS
+	// without requiring unrelated existing services (like databases) to be restarted.
+	for _, mn := range e.client.ListManagedOverlayNetworks(ctx, e.networkName) {
+		if mn.Name == overlayNet {
+			continue
+		}
+		tgt := e.client.ResolveSwarmNetworkTarget(ctx, mn.Name)
+		if tgt == "" || seenExtraTarget[tgt] || seenExtraTarget[mn.Name] {
+			continue
+		}
+		seenExtraTarget[tgt] = true
+		seenExtraTarget[mn.Name] = true
+		attachedNetNames = append(attachedNetNames, mn.Name)
+		extraNetworks = append(extraNetworks, SwarmNetworkAttachment{
+			Target:  tgt,
+			Aliases: primaryAliases,
+		})
+	}
+
 	if stackNetName := strings.TrimSpace(svc.CustomLabels["tinypass.stack_network"]); stackNetName != "" && stackNetName != overlayNet {
 		if stackOverlay, sErr := e.client.EnsureOverlayNetwork(ctx, stackNetName); sErr == nil && stackOverlay != "" {
-			var aliases []string
-			aliasSeen := map[string]bool{}
-			addAlias := func(a string) {
-				a = strings.TrimSpace(a)
-				if a == "" || aliasSeen[a] {
-					return
-				}
-				aliasSeen[a] = true
-				aliases = append(aliases, a)
+			stackTarget := e.client.ResolveSwarmNetworkTarget(ctx, stackOverlay)
+			if !seenExtraTarget[stackTarget] && !seenExtraTarget[stackOverlay] {
+				seenExtraTarget[stackTarget] = true
+				seenExtraTarget[stackOverlay] = true
+				attachedNetNames = append(attachedNetNames, stackOverlay)
+				extraNetworks = append(extraNetworks, SwarmNetworkAttachment{
+					Target:  stackTarget,
+					Aliases: primaryAliases,
+				})
 			}
-			addAlias(svc.CustomLabels["tinypass.stack_alias"])
-			addAlias(sanitizeName(svc.Name))
-			addAlias(swarmSvcName)
-			extraNetworks = append(extraNetworks, SwarmNetworkAttachment{
-				Target:  stackOverlay,
-				Aliases: aliases,
-			})
 		} else if sErr != nil {
 			logFn("[warn] stack overlay network " + stackNetName + ": " + sErr.Error())
 		}
@@ -346,8 +396,8 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		Labels:              labels,
 		Mounts:              mounts,
 		Ports:               ports,
-		Network:             overlayNet,
-		NetworkAliases:      []string{sanitizeName(svc.Name), swarmSvcName},
+		Network:             primaryNetTarget,
+		NetworkAliases:      primaryAliases,
 		ExtraNetworks:       extraNetworks,
 		Replicas:            replicas,
 		UpdateOrder:         order,
@@ -362,7 +412,8 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	if regAuth != nil {
 		authNote = fmt.Sprintf(", registry_auth: %s", regAuth.ServerAddress)
 	}
-	logFn(fmt.Sprintf("==> Deploying Docker Swarm Service %s (replicas: %d, order: %s, network: %s%s) ...", swarmSvcName, replicas, order, overlayNet, authNote))
+	logFn(fmt.Sprintf("==> Deploying Docker Swarm Service %s (replicas: %d, order: %s, network: %s, dns: %s%s) ...",
+		swarmSvcName, replicas, order, strings.Join(attachedNetNames, "+"), strings.Join(primaryAliases, ","), authNote))
 	swarmID, updated, err := e.client.CreateOrUpdateSwarmService(ctx, spec, regAuth)
 	if err != nil {
 		return "", imageTag, commitSHA, err
@@ -624,7 +675,7 @@ func (e *Executor) ListServiceTasks(ctx context.Context, svc *store.Service) ([]
 				continue
 			}
 			out = append(out, SwarmTask{
-				ID:           c.ID[:12],
+				ID:           c.ID[:min(12, len(c.ID))],
 				Slot:         slot,
 				ContainerID:  c.ID,
 				Image:        c.Image,
@@ -705,6 +756,31 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 		return "", "", "", err
 	}
 
+	// Attach Compose services to tinyPass's shared attachable Swarm overlay network(s) so
+	// Compose workloads can resolve Swarm services (apps & managed databases) by service name/alias.
+	var sharedNets []string
+	seenNet := map[string]bool{}
+	addShared := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seenNet[name] {
+			return
+		}
+		seenNet[name] = true
+		sharedNets = append(sharedNets, name)
+	}
+	if err := e.client.EnsureSwarm(ctx); err == nil {
+		if overlayNet, oerr := e.client.EnsureOverlayNetwork(ctx, e.networkName); oerr == nil && overlayNet != "" {
+			addShared(overlayNet)
+			for _, mn := range e.client.ListManagedOverlayNetworks(ctx, e.networkName) {
+				addShared(mn.Name)
+			}
+		}
+	}
+	if len(sharedNets) == 0 {
+		_ = e.client.EnsureNetwork(ctx, e.networkName)
+		addShared(e.networkName)
+	}
+
 	var extraEnv []string
 	allAuths := make([]RegistryAuth, 0, len(opts.ComposeRegistries)+1)
 	allAuths = append(allAuths, opts.ComposeRegistries...)
@@ -723,7 +799,7 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 
 	proj := composeProjectName(svc)
 	args := []string{"compose", "-p", proj, "-f", composeFile}
-	if overrideYAML, ok := buildComposeLabelsOverrideYAML(svc); ok {
+	if overrideYAML, ok := buildComposeOverrideYAML(svc, sharedNets); ok {
 		overrideFile := filepath.Join(stackDir, "docker-compose.tinypass.yml")
 		if err := os.WriteFile(overrideFile, overrideYAML, 0o644); err == nil {
 			args = append(args, "-f", overrideFile)
@@ -731,7 +807,7 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 	}
 	args = append(args, "up", "-d", "--remove-orphans", "--build")
 
-	logFn(fmt.Sprintf("==> Deploying Compose stack %s ...", proj))
+	logFn(fmt.Sprintf("==> Deploying Compose stack %s (shared network: %s) ...", proj, strings.Join(sharedNets, "+")))
 	if err := runStreamedCommand(ctx, stackDir, extraEnv, logFn, "docker", args...); err != nil {
 		return "", "", "", fmt.Errorf("docker compose up failed: %w", err)
 	}
@@ -739,22 +815,50 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 	return proj, "compose:" + proj, "", nil
 }
 
-// buildComposeLabelsOverrideYAML builds a small docker-compose override file that stamps
-// tinyPass management labels onto every Compose service so container monitoring and discovery
-// recognize them automatically.
+// buildComposeLabelsOverrideYAML keeps backward compatibility for callers/tests without explicit shared networks.
 func buildComposeLabelsOverrideYAML(svc *store.Service) ([]byte, bool) {
+	return buildComposeOverrideYAML(svc, nil)
+}
+
+// buildComposeOverrideYAML builds a docker-compose override file that stamps tinyPass management
+// labels and attaches non-host-networked Compose services to tinyPass's shared overlay network(s)
+// so Compose stacks and Swarm services can discover each other via Docker DNS.
+func buildComposeOverrideYAML(svc *store.Service, sharedNets []string) ([]byte, bool) {
 	var parsed struct {
-		Services map[string]any `yaml:"services"`
+		Services map[string]map[string]any `yaml:"services"`
 	}
 	if err := yaml.Unmarshal([]byte(svc.ComposeYAML), &parsed); err != nil || len(parsed.Services) == 0 {
 		return nil, false
 	}
+
+	cleanShared := make([]string, 0, len(sharedNets))
+	seenShared := map[string]bool{}
+	for _, n := range sharedNets {
+		n = strings.TrimSpace(n)
+		if n == "" || seenShared[n] {
+			continue
+		}
+		seenShared[n] = true
+		cleanShared = append(cleanShared, n)
+	}
+
 	override := map[string]any{
 		"services": map[string]any{},
 	}
 	svcsMap := override["services"].(map[string]any)
-	for name := range parsed.Services {
-		svcsMap[name] = map[string]any{
+	sharedKeyNames := make([]string, len(cleanShared))
+	for i := range cleanShared {
+		if i == 0 {
+			sharedKeyNames[i] = "tinypass_shared"
+		} else {
+			sharedKeyNames[i] = fmt.Sprintf("tinypass_shared_%d", i+1)
+		}
+	}
+
+	singleSvc := len(parsed.Services) == 1
+	anyAttached := false
+	for name, rawDef := range parsed.Services {
+		svcOverride := map[string]any{
 			"labels": map[string]string{
 				"tinypass.managed":    "true",
 				"tinypass.service_id": svc.ID,
@@ -762,7 +866,54 @@ func buildComposeLabelsOverrideYAML(svc *store.Service) ([]byte, bool) {
 				"tinypass.service":    svc.Name,
 			},
 		}
+
+		// Respect services with explicit network_mode (e.g. host, none, service:xxx, container:xxx).
+		netMode, _ := rawDef["network_mode"].(string)
+		if strings.TrimSpace(netMode) == "" && len(cleanShared) > 0 {
+			anyAttached = true
+			aliases := []string{sanitizeName(name)}
+			if singleSvc {
+				for _, a := range []string{sanitizeName(svc.Name), composeProjectName(svc)} {
+					if a != "" && a != aliases[0] {
+						aliases = append(aliases, a)
+					}
+				}
+			}
+
+			rawNets, hasNets := rawDef["networks"]
+			switch rawNets.(type) {
+			case []any:
+				// Match sequence YAML type so Compose v2 merges cleanly without sequence/mapping conflict.
+				svcOverride["networks"] = append([]string(nil), sharedKeyNames...)
+			default:
+				netsMap := map[string]any{}
+				if !hasNets {
+					// Keep the Compose stack's implicit default network so intra-stack DNS stays intact.
+					netsMap["default"] = map[string]any{}
+				}
+				for _, key := range sharedKeyNames {
+					netsMap[key] = map[string]any{
+						"aliases": aliases,
+					}
+				}
+				svcOverride["networks"] = netsMap
+			}
+		}
+
+		svcsMap[name] = svcOverride
 	}
+
+	if anyAttached && len(cleanShared) > 0 {
+		topNets := map[string]any{}
+		for i, netName := range cleanShared {
+			topNets[sharedKeyNames[i]] = map[string]any{
+				"external": true,
+				"name":     netName,
+			}
+		}
+		override["networks"] = topNets
+	}
+
 	raw, err := yaml.Marshal(override)
 	if err != nil {
 		return nil, false
@@ -879,30 +1030,6 @@ func (e *Executor) ServiceActionWithAuth(ctx context.Context, svc *store.Service
 	}
 }
 
-// StreamServiceLogs streams aggregated Swarm Service logs or Compose stack logs.
-func (e *Executor) StreamServiceLogs(ctx context.Context, svc *store.Service, tail int, follow bool, onLine func(string)) error {
-	if svc.Type == "compose" {
-		stackDir := filepath.Join(e.dataDir, "stacks", svc.ID)
-		composeFile := filepath.Join(stackDir, "docker-compose.yml")
-		proj := composeProjectName(svc)
-		args := []string{"compose", "-p", proj, "-f", composeFile, "logs", "--timestamps", "--tail", fmt.Sprintf("%d", tail)}
-		if follow {
-			args = append(args, "-f")
-		}
-		return runStreamedCommand(ctx, stackDir, nil, onLine, "docker", args...)
-	}
-	swarmName := ContainerNameForService(svc)
-	if _, err := e.client.InspectSwarmService(ctx, swarmName); err == nil {
-		return e.client.StreamSwarmServiceLogs(ctx, swarmName, tail, follow, onLine)
-	}
-	// Fallback to standalone container logs if legacy container exists
-	target := svc.ContainerID
-	if target == "" {
-		target = swarmName
-	}
-	return e.client.StreamContainerLogs(ctx, target, tail, follow, onLine)
-}
-
 // ResolveServiceUpstream finds a routable upstream http://ip:port for a Swarm Service or Compose sub-service.
 func (e *Executor) ResolveServiceUpstream(ctx context.Context, svc *store.Service, targetService string, targetPort int) (string, error) {
 	if targetPort <= 0 {
@@ -966,6 +1093,19 @@ func (e *Executor) ResolveServiceUpstream(ctx context.Context, svc *store.Servic
 	if svc.ContainerID != "" {
 		if ip, err := e.client.ResolveRoutableContainerIP(ctx, svc.ContainerID, e.networkName); err == nil && ip != "" {
 			return fmt.Sprintf("http://%s:%d", ip, targetPort), nil
+		}
+	}
+
+	// Swarm Worker container fallback: when running inside a container attached to the Swarm overlay
+	// network (e.g. a standalone tinypass-agent on a Swarm worker node where GET /tasks returns 503),
+	// Swarm's embedded DNS resolves the service name directly to its load-balanced overlay VIP.
+	if detectRunningInContainer() {
+		e.client.EnsureSelfConnectedToManagedNetworks(ctx, e.networkName)
+		lCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		addrs, err := net.DefaultResolver.LookupHost(lCtx, swarmName)
+		cancel()
+		if err == nil && len(addrs) > 0 {
+			return fmt.Sprintf("http://%s:%d", swarmName, targetPort), nil
 		}
 	}
 	return "", fmt.Errorf("no running swarm task found for %s", svc.Name)

@@ -29,6 +29,10 @@ func (s *Server) handleListServiceTasks(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "service not found")
 		return
 	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if !s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
 		writeErr(w, http.StatusForbidden, "forbidden")
 		return
@@ -41,6 +45,7 @@ func (s *Server) handleListServiceTasks(w http.ResponseWriter, r *http.Request) 
 	if tasks == nil {
 		tasks = []docker.SwarmTask{}
 	}
+	s.populateTaskDetails(sv, tasks)
 	if sv.Status == "error" && sv.Type != "compose" {
 		for _, t := range tasks {
 			if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
@@ -56,10 +61,40 @@ func (s *Server) handleListServiceTasks(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"swarm_service_name": docker.ContainerNameForService(sv),
-		"replicas":           sv.Replicas,
-		"tasks":              tasks,
+		"swarm_service_name":   docker.ContainerNameForService(sv),
+		"internal_dns_aliases": docker.InternalDNSAliasesForService(sv),
+		"replicas":             sv.Replicas,
+		"tasks":                tasks,
+		"task_logs_supported":  s.hub.SupportsTaskLogs(sv.NodeID),
 	})
+}
+
+func (s *Server) populateTaskDetails(svc *store.Service, tasks []docker.SwarmTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	names := make(map[string]string)
+	if sw := s.getCachedSwarmInfo(svc.NodeID); sw != nil {
+		for _, node := range sw.SwarmNodes {
+			names[node.ID] = node.Hostname
+		}
+	}
+	for _, member := range s.hub.ListSwarmMembers(svc.NodeID) {
+		if names[member.SwarmNodeID] == "" {
+			names[member.SwarmNodeID] = member.Hostname
+		}
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		if svc.Type == "compose" {
+			t.NodeName = svc.NodeName
+		} else if name := names[t.NodeID]; name != "" && t.NodeID != "" {
+			t.NodeName = name
+		}
+		if ts := s.monitor.ContainerStartTime(t.ContainerID); ts != "" {
+			t.StartedAt = ts
+		}
+	}
 }
 
 func (s *Server) handleScaleService(w http.ResponseWriter, r *http.Request) {

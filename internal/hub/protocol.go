@@ -35,6 +35,9 @@ const (
 	MsgListTasks        = "list_tasks"
 	MsgPruneNode        = "prune_node"
 	MsgFetchLogs        = "fetch_logs"
+	MsgFollowLogs       = "follow_logs"
+	MsgLogBatch         = "log_batch"
+	MsgStopLogs         = "stop_logs"
 	MsgUpdateAgent      = "update_agent"
 	MsgDiscoverApps     = "discover_apps"
 	MsgStopAppSource    = "stop_app_source"
@@ -42,6 +45,7 @@ const (
 	MsgSwarmInspect     = "swarm_inspect"
 	MsgSwarmAction      = "swarm_action"
 	MsgEnsureSwarmAgent = "ensure_swarm_agent"
+	MsgSyncEdgeIngress  = "sync_edge_ingress"
 	MsgCommandResult    = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
@@ -59,6 +63,7 @@ func AgentCapabilities() []string {
 		MsgServiceAction,
 		MsgListTasks,
 		MsgFetchLogs,
+		MsgFollowLogs,
 		MsgUpdateAgent,
 		MsgDiscoverApps,
 		MsgStopAppSource,
@@ -66,6 +71,7 @@ func AgentCapabilities() []string {
 		MsgSwarmInspect,
 		MsgSwarmAction,
 		MsgEnsureSwarmAgent,
+		MsgSyncEdgeIngress,
 		MsgPruneNode,
 		MsgTerminalOpen,
 	}
@@ -92,12 +98,19 @@ type MetricsBatchPayload struct {
 	Samples    []store.RequestSample   `json:"samples,omitempty"`
 }
 
+type EdgeIngressPayload struct {
+	Upstreams []string `json:"upstreams"`
+	HTTPPort  int      `json:"http_port,omitempty"`
+	HTTPSPort int      `json:"https_port,omitempty"`
+}
+
 type ProxyRouteSpec struct {
 	DomainID      string            `json:"domain_id"`
 	ServiceID     string            `json:"service_id"`
 	Host          string            `json:"host"`
 	PathPrefix    string            `json:"path_prefix"`
 	UpstreamURL   string            `json:"upstream_url"`
+	PeerNodeURL   string            `json:"peer_node_url,omitempty"`
 	TargetService string            `json:"target_service"`
 	TargetPort    int               `json:"target_port"`
 	HTTPSEnabled  bool              `json:"https_enabled"`
@@ -132,6 +145,13 @@ type ServiceActionPayload struct {
 type FetchLogsPayload struct {
 	Service store.Service `json:"service"`
 	Tail    int           `json:"tail"`
+	TaskID  string        `json:"task_id,omitempty"`
+}
+
+type LogBatchPayload struct {
+	Entries []docker.LogEntry `json:"entries,omitempty"`
+	Done    bool              `json:"done,omitempty"`
+	Error   string            `json:"error,omitempty"`
 }
 
 type TerminalOpenPayload struct {

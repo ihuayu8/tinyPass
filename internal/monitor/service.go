@@ -310,6 +310,11 @@ func (s *Service) HandleContainerEvent(nodeID string, evt docker.ContainerEvent)
 	}
 }
 
+// RefreshDomainCertificates immediately refreshes TLS certificate statuses for all HTTPS domains.
+func (s *Service) RefreshDomainCertificates(ctx context.Context) {
+	s.checkDomainCertificates(ctx)
+}
+
 func (s *Service) checkDomainCertificates(ctx context.Context) {
 	domains, err := s.store.ListDomainsByNode(ctx, "")
 	if err != nil {
@@ -323,16 +328,36 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 		if !d.HTTPSEnabled {
 			continue
 		}
-		// Local domains: read certmagic state directly. This is instant and does not
-		// depend on NAT hairpin / public DNS from inside the container.
+		// Local domains: read certmagic state directly first. If certmagic already has an active
+		// or expiring cert, update immediately without external dial. Otherwise (e.g. domain
+		// resolves to a peer node in the cluster), also fall back to probing the public TLS endpoint.
 		if certSrc != nil && d.NodeID == s.localNodeID {
 			status, exp, _ := certSrc.CertificateStatus(d.Host)
-			if status == "" {
-				status = "pending"
+			if status == "active" || status == "expiring" {
+				if status != d.TLSStatus || exp != d.TLSExpiresAt {
+					_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
+				}
+				continue
 			}
-			if status != d.TLSStatus || exp != d.TLSExpiresAt {
-				_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
+			localStatus := status
+			if localStatus == "" {
+				localStatus = "pending"
 			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(d store.Domain, fallbackStatus string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if pStatus, pExp, ok := probeDomainTLS(d.Host); ok {
+					if pStatus != d.TLSStatus || pExp != d.TLSExpiresAt {
+						_ = s.store.UpdateDomainTLS(ctx, d.ID, pStatus, pExp)
+					}
+					return
+				}
+				if fallbackStatus != d.TLSStatus || d.TLSExpiresAt != 0 {
+					_ = s.store.UpdateDomainTLS(ctx, d.ID, fallbackStatus, 0)
+				}
+			}(d, localStatus)
 			continue
 		}
 		// Remote node: probe the public TLS endpoint.
@@ -560,6 +585,20 @@ func (s *Service) IngestNodeBatch(nodeID string, batch hub.MetricsBatchPayload) 
 	s.mu.Unlock()
 
 	s.broadcast(s.Snapshot())
+}
+
+// ContainerStartTime also works for recently stopped tasks while their samples
+// are still available. Stopped containers have no new inspect data.
+func (s *Service) ContainerStartTime(containerID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	points := s.contRing[containerID]
+	for i := len(points) - 1; i >= 0; i-- {
+		if points[i].StartedAt != "" {
+			return points[i].StartedAt
+		}
+	}
+	return ""
 }
 
 // Snapshot returns the current live state across all nodes, containers, and applications.

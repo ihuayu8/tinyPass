@@ -28,15 +28,17 @@ import {
   type NodeItem,
   type Registry,
   type Service,
+  type SwarmTask,
 } from '@/lib/api'
 import { formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, StatusDot } from '@/components/ui/primitives'
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, StatusDot } from '@/components/ui/primitives'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/overlays'
 import { ContainerTerminal } from '@/components/ContainerTerminal'
 import { DatabaseBackupsPanel } from '@/components/DatabaseBackupsPanel'
 import { DomainLink } from '@/components/ServiceLinks'
 import { ServiceOverviewTab } from '@/components/ServiceOverviewTab'
+import { ServiceLogsTab } from '@/components/ServiceLogsTab'
 import { ServiceMonitoringTab } from '@/components/ServiceMonitoringTab'
 import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
 import { ServiceConfigTab } from '@/components/ServiceConfigTab'
@@ -54,12 +56,10 @@ export function ServiceDetailPage() {
   const [deployments, setDeployments] = useState<Deployment[]>([])
   const [activeDepId, setActiveDepId] = useState('')
   const [buildLogs, setBuildLogs] = useState<string[]>([])
-  const [runtimeLogs, setRuntimeLogs] = useState<string[]>([])
-  const [logSearch, setLogSearch] = useState('')
+  const [logTarget, setLogTarget] = useState<{ serviceID: string; task: SwarmTask } | null>(null)
   const [latestContainer, setLatestContainer] = useState<ContainerMetric | undefined>()
 
   const buildLogEndRef = useRef<HTMLDivElement>(null)
-  const runtimeLogEndRef = useRef<HTMLDivElement>(null)
 
   const loadAll = async () => {
     try {
@@ -106,30 +106,6 @@ export function ServiceDetailPage() {
   useEffect(() => {
     buildLogEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [buildLogs])
-
-  // Stream Swarm service runtime logs when Logs tab is open
-  useEffect(() => {
-    if (tab !== 'logs' || !id) return
-    setRuntimeLogs([])
-    const es = new EventSource(`/api/v1/services/${id}/logs/stream?tail=200`)
-    es.addEventListener('log', (e) => {
-      try {
-        const d = JSON.parse((e as MessageEvent).data)
-        if (d.line) setRuntimeLogs((prev) => [...prev.slice(-1500), d.line])
-      } catch {}
-    })
-    es.addEventListener('error', (e) => {
-      try {
-        const d = JSON.parse((e as MessageEvent).data)
-        if (d.error) setRuntimeLogs((prev) => [...prev, `[stream error] ${d.error}`])
-      } catch {}
-    })
-    return () => es.close()
-  }, [tab, id])
-
-  useEffect(() => {
-    runtimeLogEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [runtimeLogs])
 
   const handleDeploy = async () => {
     try {
@@ -183,9 +159,6 @@ export function ServiceDetailPage() {
 
   const node = nodes.find((n) => n.id === svc.node_id)
   const portHost = node?.public_ip ?? ''
-  const filteredLogs = logSearch
-    ? runtimeLogs.filter((l) => l.toLowerCase().includes(logSearch.toLowerCase()))
-    : runtimeLogs
 
   return (
     <div className="space-y-6">
@@ -258,7 +231,7 @@ export function ServiceDetailPage() {
       </div>
 
       {/* Main Workbench Tabs */}
-      <Tabs value={tab} onValueChange={setTab}>
+      <Tabs value={tab} onValueChange={(next) => { setLogTarget(null); setTab(next) }}>
         <TabsList className="h-9 flex-nowrap sm:h-auto sm:flex-wrap">
           <TabsTrigger value="overview">
             <LayoutDashboard className="h-3.5 w-3.5" /> {lang === 'zh' ? '概览' : 'Overview'}
@@ -294,11 +267,16 @@ export function ServiceDetailPage() {
         <TabsContent value="overview">
           <ServiceOverviewTab
             svc={svc}
+            node={node}
             portHost={portHost}
             deployments={deployments}
             latestContainer={latestContainer}
             onRefresh={loadAll}
             onSwitchTab={setTab}
+            onTaskLogs={(task) => {
+              setLogTarget({ serviceID: svc.id, task })
+              setTab('logs')
+            }}
             onDeploy={handleDeploy}
           />
         </TabsContent>
@@ -398,42 +376,7 @@ export function ServiceDetailPage() {
         </TabsContent>
 
         <TabsContent value="logs">
-          <Card>
-            <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-3">
-              <div>
-                <CardTitle className="flex items-center gap-2">
-                  <StatusDot status={tab === 'logs' ? 'online' : 'stopped'} />
-                  {t('svc.liveLogs')}
-                </CardTitle>
-                <CardDescription>{lang === 'zh' ? '实时聚合拉取 Docker Swarm 全部副本的 stdout / stderr 日志流' : t('svc.liveLogsDesc')}</CardDescription>
-              </div>
-              <div className="flex w-full items-center gap-2 sm:w-auto">
-                <Input
-                  placeholder={t('svc.filterLogs')}
-                  className="h-9 min-w-0 flex-1 font-mono text-xs sm:h-8 sm:w-52 sm:flex-none"
-                  value={logSearch}
-                  onChange={(e) => setLogSearch(e.target.value)}
-                />
-                <Button size="sm" variant="outline" onClick={() => setRuntimeLogs([])}>
-                  {t('common.clear')}
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="h-[340px] overflow-y-auto rounded-lg border border-border bg-[#06070a] p-3 font-mono text-[11px] leading-relaxed text-zinc-200 sm:h-[460px] sm:p-4">
-                {filteredLogs.length === 0 ? (
-                  <span className="text-zinc-500">{t('svc.waitingLogs')}</span>
-                ) : (
-                  filteredLogs.map((line, idx) => (
-                    <div key={idx} className="whitespace-pre-wrap break-all hover:bg-white/5 px-1 rounded">
-                      {line}
-                    </div>
-                  ))
-                )}
-                <div ref={runtimeLogEndRef} />
-              </div>
-            </CardContent>
-          </Card>
+          <ServiceLogsTab key={svc.id} svc={svc} initialTask={logTarget?.serviceID === svc.id ? logTarget.task : undefined} />
         </TabsContent>
 
         <TabsContent value="terminal">

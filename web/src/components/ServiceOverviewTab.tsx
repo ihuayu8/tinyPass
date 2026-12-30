@@ -14,37 +14,71 @@ import {
   Plus,
   RefreshCw,
   Rocket,
+  ScrollText,
   Server,
 } from 'lucide-react'
-import { api, type ContainerMetric, type Deployment, type Service, type SwarmTask } from '@/lib/api'
+import { api, type ContainerMetric, type Deployment, type NodeItem, type Service, type SwarmTask } from '@/lib/api'
 import { formatBytes, formatRate, formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { domainAddress, DomainLink, PublishedPortLink } from '@/components/ServiceLinks'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, MetricBar, StatusDot, Switch } from '@/components/ui/primitives'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/overlays'
 
+function TaskNode({ task, node, compose }: { task: SwarmTask; node?: NodeItem; compose: boolean }) {
+  const { lang } = useI18n()
+  const member = task.node_id && node?.cluster_members?.find((m) => m.swarm_node_id === task.node_id)
+  const self = compose || (!!task.node_id && task.node_id === node?.system_info?.swarm_node_id)
+  const name = task.node_name || (member && member.node_name) || (self && node?.name)
+  const ip = (member && member.public_ip) || (self && node?.public_ip)
+  const id = task.node_id?.slice(0, 12)
+  return (
+    <div className="max-w-40" title={[name, task.node_id, ip].filter(Boolean).join(' · ')}>
+      <div className="truncate">{name || id || (lang === 'zh' ? '未分配' : 'Unassigned')}</div>
+      <div className="truncate text-[10px] text-muted-foreground">{ip || (name && id)}</div>
+    </div>
+  )
+}
+
+function TaskStart({ value }: { value?: string }) {
+  const { lang } = useI18n()
+  const date = new Date(value ?? '')
+  if (!(date.getTime() > 0)) return <span className="text-muted-foreground">—</span>
+  return (
+    <time dateTime={value} title={date.toLocaleString()}>
+      {date.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour12: false })}
+      <span className="block text-[10px] text-muted-foreground">{formatRelativeTime(date.getTime() / 1000, lang)}</span>
+    </time>
+  )
+}
+
 interface ServiceOverviewTabProps {
   svc: Service
+  node?: NodeItem
   portHost: string
   deployments: Deployment[]
   latestContainer?: ContainerMetric
   onRefresh: () => void
   onSwitchTab: (tab: string) => void
+  onTaskLogs: (task: SwarmTask) => void
   onDeploy: () => void
 }
 
 export function ServiceOverviewTab({
   svc,
+  node,
   portHost,
   deployments,
   latestContainer,
   onRefresh,
   onSwitchTab,
+  onTaskLogs,
   onDeploy,
 }: ServiceOverviewTabProps) {
   const { lang, statusLabel } = useI18n()
   const [swarmName, setSwarmName] = useState('')
+  const [dnsAliases, setDnsAliases] = useState<string[]>([])
   const [tasks, setTasks] = useState<SwarmTask[]>([])
+  const [taskLogsSupported, setTaskLogsSupported] = useState(false)
   const [showShutdown, setShowShutdown] = useState(false)
   const [replicas, setReplicas] = useState(svc.replicas || 1)
   const [scaling, setScaling] = useState(false)
@@ -55,7 +89,9 @@ export function ServiceOverviewTab({
     try {
       const res = await api.listServiceTasks(svc.id)
       setSwarmName(res.swarm_service_name)
+      setDnsAliases(res.internal_dns_aliases ?? [])
       setTasks(res.tasks ?? [])
+      setTaskLogsSupported(!!res.task_logs_supported)
       setReplicas(res.replicas || svc.replicas || 1)
     } catch {
       setTasks([])
@@ -243,7 +279,10 @@ export function ServiceOverviewTab({
                 </button>
               )}
               <span>·</span>
-              <span>{lang === 'zh' ? '内网 DNS 别名：' : 'Internal DNS: '}{svc.name.toLowerCase()}</span>
+              <span>
+                {lang === 'zh' ? '内网 DNS 别名：' : 'Internal DNS: '}
+                {dnsAliases[0] || svc.name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '') || 'svc'}
+              </span>
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -276,10 +315,13 @@ export function ServiceOverviewTab({
                 <TableRow>
                   <TableHead>{lang === 'zh' ? '槽位' : 'Slot'}</TableHead>
                   <TableHead>Task / Container ID</TableHead>
+                  <TableHead>{lang === 'zh' ? '所在节点' : 'Node'}</TableHead>
+                  <TableHead>{lang === 'zh' ? '启动时间' : 'Started'}</TableHead>
                   <TableHead>{lang === 'zh' ? '镜像' : 'Image'}</TableHead>
                   <TableHead>{lang === 'zh' ? '当前状态' : 'State'}</TableHead>
                   <TableHead>{lang === 'zh' ? '期望状态' : 'Desired'}</TableHead>
                   <TableHead>{lang === 'zh' ? '调度信息 / 错误' : 'Message'}</TableHead>
+                  {taskLogsSupported && <TableHead className="text-right">{lang === 'zh' ? '日志' : 'Logs'}</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -292,7 +334,9 @@ export function ServiceOverviewTab({
                         <div className="text-[10px] text-muted-foreground">ctn:{t.container_id.slice(0, 12)}</div>
                       )}
                     </TableCell>
-                    <TableCell className="max-w-[200px] truncate text-muted-foreground">{t.image}</TableCell>
+                    <TableCell><TaskNode task={t} node={node} compose={svc.type === 'compose'} /></TableCell>
+                    <TableCell className="whitespace-nowrap"><TaskStart value={t.started_at} /></TableCell>
+                    <TableCell title={t.image} className="max-w-[152px] truncate text-muted-foreground">{t.image}</TableCell>
                     <TableCell>
                       <Badge
                         variant={
@@ -307,9 +351,18 @@ export function ServiceOverviewTab({
                       </Badge>
                     </TableCell>
                     <TableCell className="text-muted-foreground">{t.desired_state}</TableCell>
-                    <TableCell className="max-w-[240px] truncate">
+                    <TableCell className="max-w-[180px] truncate" title={t.err || t.message}>
                       {t.err ? <span className="text-rose-400">{t.err}</span> : <span className="text-muted-foreground">{t.message || '—'}</span>}
                     </TableCell>
+                    {taskLogsSupported && (
+                      <TableCell className="text-right">
+                        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => onTaskLogs(t)}
+                          title={lang === 'zh' ? '查看该任务的实时日志' : 'View task logs'}
+                          aria-label={lang === 'zh' ? `查看任务 ${t.id.slice(0, 12)} 的日志` : `Logs for task ${t.id.slice(0, 12)}`}>
+                          <ScrollText />
+                        </Button>
+                      </TableCell>
+                    )}
                   </TableRow>
                 ))}
               </TableBody>

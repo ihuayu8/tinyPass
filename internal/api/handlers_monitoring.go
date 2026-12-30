@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1022,44 +1021,6 @@ func (s *Server) handleStreamDeploymentLogs(w http.ResponseWriter, r *http.Reque
 				return
 			}
 		}
-	}
-}
-
-func (s *Server) handleStreamServiceLogs(w http.ResponseWriter, r *http.Request) {
-	u := auth.UserFromContext(r.Context())
-	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "service not found")
-		return
-	}
-	if !s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
-		writeErr(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
-	if tail <= 0 {
-		tail = 200
-	}
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	err = s.hub.StreamServiceLogs(r.Context(), sv, tail, true, func(line string) {
-		raw, _ := json.Marshal(map[string]string{"line": line})
-		_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", raw)
-		flusher.Flush()
-	})
-	if err != nil && r.Context().Err() == nil {
-		raw, _ := json.Marshal(map[string]string{"error": err.Error()})
-		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", raw)
-		flusher.Flush()
 	}
 }
 

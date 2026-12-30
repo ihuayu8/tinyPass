@@ -366,6 +366,27 @@ func (e *Engine) submitCertManagement(hosts []string) {
 	}()
 }
 
+// RetryPendingCertificates re-arms certificate acquisition for HTTPS hosts that are
+// not yet active (e.g. after DNS propagation or a Swarm member edge forwarder comes online),
+// resetting CertMagic retry backoff without disrupting already-active certificates.
+func (e *Engine) RetryPendingCertificates() {
+	rt := e.table.Load()
+	if rt == nil || e.magic == nil || len(rt.hosts) == 0 {
+		return
+	}
+	pending := make([]string, 0, len(rt.hosts))
+	for _, h := range rt.hosts {
+		status, _, _ := e.CertificateStatus(h)
+		if status != "active" {
+			pending = append(pending, h)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	e.submitCertManagement(pending)
+}
+
 // RetryCertificateManagement re-arms certificate acquisition for every HTTPS
 // host in the current routing table (e.g. after ACME/DNS-01 settings changed).
 func (e *Engine) RetryCertificateManagement() {
@@ -485,6 +506,9 @@ func (e *Engine) Start(ctx context.Context) error {
 		if iss := e.currentIssuer(); iss != nil && iss.HandleHTTPChallenge(w, r) {
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") && e.forwardPeerACMEChallenge(w, r) {
+			return
+		}
 		baseHandler.ServeHTTP(w, r)
 	})
 
@@ -534,6 +558,44 @@ func (e *Engine) Start(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+func (e *Engine) forwardPeerACMEChallenge(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("X-Tinypass-ACME-Forwarded") == "1" {
+		return false
+	}
+	host := strings.ToLower(r.Host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	rt := e.table.Load()
+	if rt == nil {
+		return false
+	}
+	var peerRaw string
+	for _, c := range rt.byHost[host] {
+		if c.spec.PeerNodeURL != "" {
+			peerRaw = c.spec.PeerNodeURL
+			break
+		}
+	}
+	if peerRaw == "" {
+		return false
+	}
+	target, err := url.Parse(peerRaw)
+	if err != nil || target.Host == "" {
+		return false
+	}
+	rp := httputil.NewSingleHostReverseProxy(target)
+	origDirector := rp.Director
+	rp.Director = func(req *http.Request) {
+		origHost := req.Host
+		origDirector(req)
+		req.Host = origHost
+		req.Header.Set("X-Tinypass-ACME-Forwarded", "1")
+	}
+	rp.ServeHTTP(w, r)
+	return true
 }
 
 func (e *Engine) serveHTTP(w http.ResponseWriter, r *http.Request) {

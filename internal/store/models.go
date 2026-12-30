@@ -338,6 +338,7 @@ type ContainerMetric struct {
 	ServiceID      string  `json:"service_id"`
 	ContainerID    string  `json:"container_id"`
 	ContainerName  string  `json:"container_name"`
+	StartedAt      string  `json:"started_at,omitempty"` // live Docker state, not a rollup metric
 	Image          string  `json:"image,omitempty"`
 	SwarmService   string  `json:"swarm_service,omitempty"`
 	ComposeProject string  `json:"compose_project,omitempty"`

@@ -118,9 +118,18 @@ func main() {
 	if proxyEngine != nil {
 		proxyEngine.SetUpstreamResolver(func(rCtx context.Context, spec hub.ProxyRouteSpec) (string, error) {
 			if spec.Service == nil {
+				if spec.PeerNodeURL != "" {
+					return spec.PeerNodeURL, nil
+				}
 				return "", errors.New("missing service metadata")
 			}
-			return dockerExec.ResolveServiceUpstream(rCtx, spec.Service, spec.TargetService, spec.TargetPort)
+			if up, err := dockerExec.ResolveServiceUpstream(rCtx, spec.Service, spec.TargetService, spec.TargetPort); err == nil && up != "" {
+				return up, nil
+			}
+			if spec.PeerNodeURL != "" {
+				return spec.PeerNodeURL, nil
+			}
+			return "", errors.New("no routable upstream found")
 		})
 		savedSettings := st.GetAllSettings(ctx)
 		if savedSettings["acme_email"] != "" || savedSettings["dns01_provider"] != "" {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,25 @@ func newClusterTopologyState() *clusterTopologyState {
 // StartBackgroundTasks starts periodic Swarm cluster topology inspection,
 // automatic Swarm member node Agent deployment, and stale service status reconciliation.
 func (s *Server) StartBackgroundTasks(ctx context.Context) {
+	if s.hub != nil {
+		s.hub.SetOnSwarmMemberConnected(func(clusterNodeID, _ string) {
+			pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if clusterNode, err := s.store.GetNodeByID(pCtx, clusterNodeID); err == nil && clusterNode != nil {
+				info := s.getCachedSwarmInfo(clusterNodeID)
+				upstreams := resolveClusterEdgeUpstreams(clusterNode, info)
+				httpPort, httpsPort := s.resolveClusterEdgePorts(clusterNode)
+				if len(upstreams) > 0 {
+					s.hub.SyncSwarmEdgeIngress(pCtx, clusterNodeID, upstreams, httpPort, httpsPort)
+				}
+			}
+			// A Swarm worker edge forwarder just came online: re-arm pending HTTPS certificates
+			// whose DNS may point to this worker node.
+			if s.proxyEngine != nil && clusterNodeID == s.hub.LocalNodeID() {
+				s.proxyEngine.RetryPendingCertificates()
+			}
+		})
+	}
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -296,6 +316,92 @@ func isLoopbackURL(raw string) bool {
 	return netutil.IsLoopbackOrUnspecified(u)
 }
 
+func parsePortFromListenAddr(addr string, fallback int) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return fallback
+	}
+	if strings.HasPrefix(addr, ":") {
+		if p, err := strconv.Atoi(strings.TrimPrefix(addr, ":")); err == nil && p > 0 && p <= 65535 {
+			return p
+		}
+		return fallback
+	}
+	if _, portStr, err := net.SplitHostPort(addr); err == nil {
+		if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return fallback
+}
+
+func (s *Server) resolveClusterEdgePorts(clusterNode *store.Node) (httpPort int, httpsPort int) {
+	httpPort, httpsPort = 80, 443
+	if clusterNode != nil && s.hub != nil && clusterNode.ID == s.hub.LocalNodeID() && s.cfg != nil {
+		httpPort = parsePortFromListenAddr(s.cfg.HTTPAddr, 80)
+		httpsPort = parsePortFromListenAddr(s.cfg.HTTPSAddr, 443)
+	}
+	return httpPort, httpsPort
+}
+
+// resolveClusterEdgeUpstreams returns the ordered list of reachable host IPs for the Swarm Manager's
+// reverse proxy (private/LAN IP first for low-latency VPC forwarding, public IP as fallback).
+func resolveClusterEdgeUpstreams(clusterNode *store.Node, info *docker.SwarmClusterInfo) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if host, _, err := net.SplitHostPort(raw); err == nil {
+			raw = host
+		}
+		raw = strings.Trim(raw, "[]")
+		ip := netutil.ReachableIP(raw)
+		if ip == "" || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+
+	// Prefer private/LAN IP on the Swarm Manager node first.
+	if info != nil {
+		for _, sn := range info.SwarmNodes {
+			if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
+				if priv := netutil.PrivateIP(sn.Addr); priv != "" {
+					add(priv)
+				}
+				if priv := netutil.PrivateIP(sn.ManagerAddr); priv != "" {
+					add(priv)
+				}
+			}
+		}
+		if priv := netutil.PrivateIP(info.PrivateAdvertiseAddr); priv != "" {
+			add(priv)
+		}
+	}
+	if clusterNode != nil {
+		if priv := netutil.PrivateIP(clusterNode.SystemInfo.PrivateIP); priv != "" {
+			add(priv)
+		}
+		add(clusterNode.PublicIP())
+		add(clusterNode.HostIP)
+	}
+	if info != nil {
+		add(info.PublicAdvertiseAddr)
+		add(info.AdvertiseAddr)
+		for _, sn := range info.SwarmNodes {
+			if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
+				add(sn.Addr)
+				add(sn.ManagerAddr)
+			}
+		}
+	}
+	return out
+}
+
 // reconcileSwarmMemberAgentsForNode ensures a lightweight Swarm global-mode agent service runs
 // on every Swarm member node that does not already have a registered standalone tinyPass agent.
 func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *docker.SwarmClusterInfo) {
@@ -386,6 +492,9 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 		}
 	}
 
+	edgeUpstreams := resolveClusterEdgeUpstreams(clusterNode, info)
+	edgeHTTPPort, edgeHTTPSPort := s.resolveClusterEdgePorts(clusterNode)
+
 	changed, err := s.hub.EnsureSwarmNodeAgent(ctx, clusterNodeID, docker.SwarmNodeAgentSpec{
 		ServiceName:    docker.DefaultSwarmNodeAgentServiceName,
 		Image:          agentImage,
@@ -393,6 +502,9 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 		Token:          token,
 		ClusterNodeID:  clusterNodeID,
 		ExcludeNodeIDs: excludeList,
+		EdgeUpstreams:  edgeUpstreams,
+		EdgeHTTPPort:   edgeHTTPPort,
+		EdgeHTTPSPort:  edgeHTTPSPort,
 		RegistryAuth:   agentRegAuth,
 	}, false)
 	if err != nil {
@@ -401,8 +513,11 @@ func (s *Server) reconcileSwarmMemberAgentsForNode(clusterNodeID string, info *d
 		return
 	}
 	s.setSwarmAgentError(clusterNodeID, "")
+	if len(edgeUpstreams) > 0 {
+		s.hub.SyncSwarmEdgeIngress(ctx, clusterNodeID, edgeUpstreams, edgeHTTPPort, edgeHTTPSPort)
+	}
 	if changed {
-		s.logger.Info("reconciled swarm global member agent service", "cluster_node_id", clusterNodeID, "uncovered_nodes", uncovered, "server_url", serverURL)
+		s.logger.Info("reconciled swarm global member agent service", "cluster_node_id", clusterNodeID, "uncovered_nodes", uncovered, "server_url", serverURL, "edge_upstreams", edgeUpstreams)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"os"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -198,6 +196,7 @@ type ContainerInspect struct {
 	RestartCount int    `json:"RestartCount"`
 	State        struct {
 		Status    string `json:"Status"`
+		StartedAt string `json:"StartedAt"`
 		Running   bool   `json:"Running"`
 		OOMKilled bool   `json:"OOMKilled"`
 		ExitCode  int    `json:"ExitCode"`
@@ -338,6 +337,16 @@ func (c *Client) EnsureSelfConnectedToManagedNetworks(ctx context.Context, baseN
 	baseNetwork = strings.TrimSpace(baseNetwork)
 	if baseNetwork == "" {
 		baseNetwork = "tinypass-net"
+	}
+	if managed := c.ListManagedOverlayNetworks(ctx, baseNetwork); len(managed) > 0 {
+		for _, n := range managed {
+			target := n.Name
+			if n.ID != "" {
+				target = n.ID
+			}
+			_ = c.EnsureSelfConnectedToNetwork(ctx, target)
+		}
+		return
 	}
 	for _, cand := range []string{baseNetwork, baseNetwork + "-overlay"} {
 		var netInfo struct {
@@ -754,70 +763,6 @@ func (c *Client) ContainerStats(ctx context.Context, idOrName string) (*Containe
 		}
 	}
 	return snap, nil
-}
-
-// StreamContainerLogs follows stdout/stderr logs and invokes onLine for each line.
-func (c *Client) StreamContainerLogs(ctx context.Context, idOrName string, tail int, follow bool, onLine func(string)) error {
-	if tail <= 0 {
-		tail = 200
-	}
-	path := fmt.Sprintf("http://docker/%s/containers/%s/logs?stdout=true&stderr=true&timestamps=true&tail=%s&follow=%t",
-		apiVersion, url.PathEscape(idOrName), strconv.Itoa(tail), follow)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.streamClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("container logs (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-
-	// Detect Docker multiplexed stream (8-byte header) vs raw TTY stream.
-	br := bufio.NewReaderSize(resp.Body, 32*1024)
-	hdr, err := br.Peek(8)
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		return err
-	}
-
-	multiplexed := (hdr[0] == 1 || hdr[0] == 2) && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0
-	if !multiplexed {
-		scanner := bufio.NewScanner(br)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			onLine(scanner.Text())
-		}
-		return scanner.Err()
-	}
-
-	header := make([]byte, 8)
-	for {
-		if _, err := io.ReadFull(br, header); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil
-			}
-			return err
-		}
-		size := binary.BigEndian.Uint32(header[4:8])
-		if size == 0 {
-			continue
-		}
-		payload := make([]byte, size)
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return err
-		}
-		for _, line := range strings.Split(strings.TrimRight(string(payload), "\r\n"), "\n") {
-			onLine(line)
-		}
-	}
 }
 
 type PruneResult struct {

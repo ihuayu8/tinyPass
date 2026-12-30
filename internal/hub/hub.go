@@ -132,6 +132,7 @@ type agentConn struct {
 	swarmNodeID   string
 	conn          *websocket.Conn
 	sendMu        sync.Mutex
+	logStreams    sync.Map // request ID -> *logSubscription, scoped to this Agent connection
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -312,12 +313,13 @@ type Hub struct {
 	ingester    MetricsIngester
 	logger      *slog.Logger
 
-	mu           sync.RWMutex
-	agents       map[string]*agentConn
-	swarmMembers map[string]*SwarmMemberSnapshot
-	pending      map[string]chan CommandResultPayload
-	logSink      map[string]func(string)
-	terminals    map[string]*remoteTerminalBridge
+	mu                     sync.RWMutex
+	agents                 map[string]*agentConn
+	swarmMembers           map[string]*SwarmMemberSnapshot
+	pending                map[string]chan CommandResultPayload
+	logSink                map[string]func(string)
+	terminals              map[string]*remoteTerminalBridge
+	onSwarmMemberConnected func(clusterNodeID, memberKey string)
 }
 
 func New(st *store.Store, localNodeID string, localExec *docker.Executor, localProxy LocalProxyUpdater, logger *slog.Logger) *Hub {
@@ -337,6 +339,42 @@ func New(st *store.Store, localNodeID string, localExec *docker.Executor, localP
 
 func (h *Hub) SetMetricsIngester(ing MetricsIngester) {
 	h.ingester = ing
+}
+
+// SetOnSwarmMemberConnected registers a callback invoked asynchronously when a Swarm member agent connects.
+func (h *Hub) SetOnSwarmMemberConnected(fn func(clusterNodeID, memberKey string)) {
+	h.mu.Lock()
+	h.onSwarmMemberConnected = fn
+	h.mu.Unlock()
+}
+
+// SyncSwarmEdgeIngress pushes Manager edge proxy upstream targets to all connected Swarm member agents of clusterNodeID.
+func (h *Hub) SyncSwarmEdgeIngress(ctx context.Context, clusterNodeID string, upstreams []string, httpPort, httpsPort int) {
+	if clusterNodeID == "" || len(upstreams) == 0 {
+		return
+	}
+	raw, err := json.Marshal(EdgeIngressPayload{
+		Upstreams: upstreams,
+		HTTPPort:  httpPort,
+		HTTPSPort: httpsPort,
+	})
+	if err != nil {
+		return
+	}
+	h.mu.RLock()
+	targets := make([]*agentConn, 0, 4)
+	for _, ac := range h.agents {
+		if ac.isSwarmMember && ac.clusterNodeID == clusterNodeID {
+			targets = append(targets, ac)
+		}
+	}
+	h.mu.RUnlock()
+	for _, ac := range targets {
+		_ = ac.send(ctx, Envelope{
+			Type:    MsgSyncEdgeIngress,
+			Payload: raw,
+		})
+	}
 }
 
 func (h *Hub) LocalNodeID() string {
@@ -634,9 +672,13 @@ func (h *Hub) handleSwarmMemberWS(w http.ResponseWriter, r *http.Request, token 
 	snap.Online = true
 	snap.DockerAvailable = true
 	snap.LastSeenAt = now
+	onConnect := h.onSwarmMemberConnected
 	h.mu.Unlock()
 
 	h.logger.Info("swarm member agent connected", "cluster_node_id", clusterNodeID, "swarm_node_id", swarmNodeID, "hostname", displayName)
+	if onConnect != nil {
+		go onConnect(clusterNodeID, memberKey)
+	}
 
 	wsCtx, wsCancel := context.WithCancel(r.Context())
 	defer wsCancel()
@@ -737,6 +779,8 @@ func (h *Hub) handleAgentMessage(ac *agentConn, env Envelope) {
 		if err := json.Unmarshal(env.Payload, &evt); err == nil && h.ingester != nil {
 			h.ingester.HandleContainerEvent(nodeID, evt)
 		}
+	case MsgLogBatch:
+		ac.receiveLogBatch(env)
 	case MsgDeployLog:
 		var p DeployLogPayload
 		if err := json.Unmarshal(env.Payload, &p); err == nil {
@@ -952,6 +996,9 @@ func (h *Hub) ListServiceTasks(ctx context.Context, svc *store.Service) ([]docke
 
 // StreamServiceLogs streams logs from local Docker or fetches recent logs from a remote Agent.
 func (h *Hub) StreamServiceLogs(ctx context.Context, svc *store.Service, tail int, follow bool, onLine func(string)) error {
+	if follow {
+		return h.FollowServiceLogs(ctx, svc, "", tail, func(entry docker.LogEntry) { onLine(entry.Line) })
+	}
 	if svc.NodeID == h.localNodeID || svc.NodeID == "" {
 		return h.localExec.StreamServiceLogs(ctx, svc, tail, follow, onLine)
 	}
@@ -1174,8 +1221,66 @@ func (h *Hub) PruneNode(ctx context.Context, nodeID string) (*docker.PruneResult
 	return &pr, nil
 }
 
-// SyncNodeRoutes resolves and pushes all domain routing specs to the target node's Go Reverse Proxy.
+// SyncNodeRoutes resolves and pushes all domain routing specs to the target node's Go Reverse Proxy,
+// and also propagates cluster-shared peer routes to any other registered nodes in the same Swarm cluster.
 func (h *Hub) SyncNodeRoutes(ctx context.Context, nodeID string) error {
+	if nodeID == "" {
+		nodeID = h.localNodeID
+	}
+	err := h.syncSingleNodeRoutes(ctx, nodeID)
+
+	// Propagate updated routes to peer registered nodes sharing the same Swarm cluster
+	// so resolving a domain to any registered node in the Swarm cluster serves traffic seamlessly.
+	for _, peerID := range h.sameSwarmClusterPeerNodeIDs(ctx, nodeID) {
+		_ = h.syncSingleNodeRoutes(ctx, peerID)
+	}
+	return err
+}
+
+func (h *Hub) sameSwarmClusterPeerNodeIDs(ctx context.Context, nodeID string) []string {
+	if h.store == nil || nodeID == "" {
+		return nil
+	}
+	allNodes, err := h.store.ListNodes(ctx)
+	if err != nil {
+		return nil
+	}
+	var clusterID string
+	for _, n := range allNodes {
+		if n.ID == nodeID {
+			clusterID = strings.TrimSpace(n.SystemInfo.SwarmClusterID)
+			break
+		}
+	}
+	if clusterID == "" {
+		return nil
+	}
+	var peers []string
+	for _, n := range allNodes {
+		if n.ID == nodeID {
+			continue
+		}
+		if strings.TrimSpace(n.SystemInfo.SwarmClusterID) == clusterID && h.IsNodeOnline(n.ID) {
+			peers = append(peers, n.ID)
+		}
+	}
+	return peers
+}
+
+func nodeHTTPPeerURL(n store.Node) string {
+	for _, cand := range []string{
+		netutil.PrivateIP(n.SystemInfo.PrivateIP),
+		n.PublicIP(),
+		netutil.ReachableIP(n.HostIP),
+	} {
+		if cand != "" {
+			return "http://" + net.JoinHostPort(cand, "80")
+		}
+	}
+	return ""
+}
+
+func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string) error {
 	domains, err := h.store.ListDomainsByNode(ctx, nodeID)
 	if err != nil {
 		return err
@@ -1190,6 +1295,14 @@ func (h *Hub) SyncNodeRoutes(ctx context.Context, nodeID string) error {
 	}
 
 	routes := make([]ProxyRouteSpec, 0, len(domains))
+	seenRoute := make(map[string]bool, len(domains))
+	routeKey := func(host, prefix string) string {
+		if prefix == "" {
+			prefix = "/"
+		}
+		return strings.ToLower(strings.TrimSpace(host)) + "|" + prefix
+	}
+
 	for _, d := range domains {
 		sv, ok := svcMap[d.ServiceID]
 		if !ok {
@@ -1213,7 +1326,62 @@ func (h *Hub) SyncNodeRoutes(ctx context.Context, nodeID string) error {
 				spec.UpstreamURL = upstream
 			}
 		}
+		seenRoute[routeKey(d.Host, d.PathPrefix)] = true
 		routes = append(routes, spec)
+	}
+
+	// Include peer routes from other registered nodes in the same Swarm cluster.
+	if peerIDs := h.sameSwarmClusterPeerNodeIDs(ctx, nodeID); len(peerIDs) > 0 {
+		allNodes, _ := h.store.ListNodes(ctx)
+		nodeMap := make(map[string]store.Node, len(allNodes))
+		for _, n := range allNodes {
+			nodeMap[n.ID] = n
+		}
+		for _, peerID := range peerIDs {
+			peerDomains, derr := h.store.ListDomainsByNode(ctx, peerID)
+			if derr != nil || len(peerDomains) == 0 {
+				continue
+			}
+			peerSvcs, _ := h.store.ListAllServices(ctx, peerID)
+			peerSvcMap := make(map[string]store.Service, len(peerSvcs))
+			for _, sv := range peerSvcs {
+				peerSvcMap[sv.ID] = sv
+			}
+			peerURL := nodeHTTPPeerURL(nodeMap[peerID])
+			for _, d := range peerDomains {
+				rk := routeKey(d.Host, d.PathPrefix)
+				if seenRoute[rk] {
+					continue
+				}
+				sv, ok := peerSvcMap[d.ServiceID]
+				if !ok {
+					continue
+				}
+				spec := ProxyRouteSpec{
+					DomainID:      d.ID,
+					ServiceID:     d.ServiceID,
+					Host:          d.Host,
+					PathPrefix:    d.PathPrefix,
+					PeerNodeURL:   peerURL,
+					TargetService: d.TargetService,
+					TargetPort:    d.TargetPort,
+					HTTPSEnabled:  d.HTTPSEnabled,
+					ForceHTTPS:    d.ForceHTTPS,
+					CustomHeaders: d.CustomHeaders,
+				}
+				svCopy := sv
+				spec.Service = &svCopy
+				if nodeID == h.localNodeID {
+					if upstream, uerr := h.localExec.ResolveServiceUpstream(ctx, &sv, d.TargetService, d.TargetPort); uerr == nil && upstream != "" {
+						spec.UpstreamURL = upstream
+					} else if peerURL != "" {
+						spec.UpstreamURL = peerURL
+					}
+				}
+				seenRoute[rk] = true
+				routes = append(routes, spec)
+			}
+		}
 	}
 
 	if nodeID == h.localNodeID {

@@ -262,3 +262,28 @@ func TestDomainBindingAcceptsAnyClusterOrSwarmNodePublicIP(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveClusterEdgeUpstreamsPrefersPrivateThenPublic(t *testing.T) {
+	node := &store.Node{
+		ID:     "mgr-1",
+		HostIP: "3.106.114.51",
+		SystemInfo: store.NodeSystemInfo{
+			PrivateIP: "172.31.10.5",
+			PublicIP:  "3.106.114.51",
+		},
+	}
+	sw := &docker.SwarmClusterInfo{
+		NodeID:               "sw-mgr-1",
+		AdvertiseAddr:        "172.31.10.5:2377",
+		PrivateAdvertiseAddr: "172.31.10.5:2377",
+		PublicAdvertiseAddr:  "3.106.114.51:2377",
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "sw-mgr-1", IsSelf: true, Addr: "172.31.10.5"},
+			{ID: "sw-wrk-2", IsSelf: false, Addr: "172.31.20.9"},
+		},
+	}
+	got := resolveClusterEdgeUpstreams(node, sw)
+	if len(got) != 2 || got[0] != "172.31.10.5" || got[1] != "3.106.114.51" {
+		t.Fatalf("expected [172.31.10.5 3.106.114.51], got %v", got)
+	}
+}

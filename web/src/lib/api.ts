@@ -545,6 +545,8 @@ export interface SwarmTask {
   id: string
   slot: number
   node_id: string
+  node_name?: string
+  started_at?: string
   container_id: string
   image: string
   desired_state: string
@@ -1171,7 +1173,7 @@ export const api = {
       body: JSON.stringify({ deployment_id: deploymentId ?? '' }),
     }),
   listServiceTasks: (id: string) =>
-    request<{ swarm_service_name: string; replicas: number; tasks: SwarmTask[] }>(`/api/v1/services/${id}/tasks`),
+    request<{ swarm_service_name: string; internal_dns_aliases?: string[]; replicas: number; tasks: SwarmTask[]; task_logs_supported?: boolean }>(`/api/v1/services/${id}/tasks`),
   scaleService: (id: string, replicas: number) =>
     request<{ replicas: number; status: string }>(`/api/v1/services/${id}/scale`, {
       method: 'POST',
