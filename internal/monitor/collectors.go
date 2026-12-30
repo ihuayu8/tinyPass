@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	gnet "github.com/shirou/gopsutil/v4/net"
 
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/netutil"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -53,16 +55,22 @@ func NewNodeCollector(dockerClient *docker.Client) *NodeCollector {
 
 // CollectSystemInfo inspects static/slow-changing host & Docker daemon metadata.
 func (nc *NodeCollector) CollectSystemInfo(ctx context.Context) (store.NodeSystemInfo, string, bool) {
+	hn, _ := os.Hostname()
 	info := store.NodeSystemInfo{
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		CPUCores: runtime.NumCPU(),
+		Hostname:  strings.TrimSpace(hn),
+		PrivateIP: netutil.PrivateIP(netutil.DetectLocalIP()),
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
+		CPUCores:  runtime.NumCPU(),
 	}
 	if hi, err := host.InfoWithContext(ctx); err == nil {
 		info.OS = hi.OS
 		info.Platform = strings.TrimSpace(hi.Platform + " " + hi.PlatformVersion)
 		info.Kernel = hi.KernelVersion
 		info.UptimeSec = hi.Uptime
+		if strings.TrimSpace(hi.Hostname) != "" && info.Hostname == "" {
+			info.Hostname = strings.TrimSpace(hi.Hostname)
+		}
 	}
 	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil {
 		info.MemTotalBytes = vm.Total
@@ -72,6 +80,21 @@ func (nc *NodeCollector) CollectSystemInfo(ctx context.Context) (store.NodeSyste
 		if dinfo, err := nc.docker.Info(ctx); err == nil {
 			dockerAvail = true
 			info.DockerVersion = dinfo.ServerVersion
+			if strings.TrimSpace(dinfo.Name) != "" {
+				// Docker /info Name is the actual host machine hostname even inside containers.
+				info.Hostname = strings.TrimSpace(dinfo.Name)
+			}
+			if strings.EqualFold(strings.TrimSpace(dinfo.Swarm.LocalNodeState), "active") {
+				info.SwarmNodeID = strings.TrimSpace(dinfo.Swarm.NodeID)
+				if dinfo.Swarm.Cluster != nil {
+					info.SwarmClusterID = strings.TrimSpace(dinfo.Swarm.Cluster.ID)
+				}
+				if dinfo.Swarm.ControlAvailable {
+					info.SwarmRole = "manager"
+				} else {
+					info.SwarmRole = "worker"
+				}
+			}
 		}
 	}
 	if dockerAvail {
@@ -184,14 +207,16 @@ func (nc *NodeCollector) CollectContainers(ctx context.Context, nodeID string) [
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
 		cm := store.ContainerMetric{
-			NodeID:        nodeID,
-			ServiceID:     c.Labels["tinypass.service_id"],
-			ContainerID:   c.ID,
-			ContainerName: name,
-			Image:         c.Image,
-			Timestamp:     now.Unix(),
-			Granularity:   "5s",
-			Status:        c.State,
+			NodeID:         nodeID,
+			ServiceID:      c.Labels["tinypass.service_id"],
+			ContainerID:    c.ID,
+			ContainerName:  name,
+			Image:          c.Image,
+			SwarmService:   strings.TrimSpace(c.Labels["com.docker.swarm.service.name"]),
+			ComposeProject: strings.TrimSpace(c.Labels["com.docker.compose.project"]),
+			Timestamp:      now.Unix(),
+			Granularity:    "5s",
+			Status:         c.State,
 		}
 
 		if c.State != "running" {

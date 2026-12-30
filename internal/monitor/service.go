@@ -38,22 +38,24 @@ type CertificateStatusSource interface {
 
 // LiveSnapshot is pushed over SSE and returned by the overview/monitoring APIs.
 type LiveSnapshot struct {
-	Timestamp  int64                            `json:"ts_sec"`
-	Hosts      map[string]store.HostMetric      `json:"hosts"`
-	Containers []store.ContainerMetric          `json:"containers"`
-	Apps       []store.AppMetric                `json:"apps"`
-	Samples    []store.RequestSample            `json:"samples"`
+	Timestamp    int64                       `json:"ts_sec"`
+	Hosts        map[string]store.HostMetric `json:"hosts"`
+	Containers   []store.ContainerMetric     `json:"containers"`
+	Apps         []store.AppMetric           `json:"apps"`
+	Samples      []store.RequestSample       `json:"samples"`
+	ControlPlane *ControlPlaneMetric         `json:"control_plane,omitempty"`
 }
 
 // Service coordinates 3-tier monitoring (Host + Container + Application),
 // real-time SSE broadcasting, 1-minute downsampling persistence, uptime probing, and alerting.
 type Service struct {
-	store       *store.Store
-	localNodeID string
-	collector   *NodeCollector
-	proxySrc    ProxyTelemetrySource
-	version     string
-	logger      *slog.Logger
+	store        *store.Store
+	localNodeID  string
+	collector    *NodeCollector
+	proxySrc     ProxyTelemetrySource
+	controlPlane *ControlPlaneCollector
+	version      string
+	logger       *slog.Logger
 
 	mu             sync.RWMutex
 	hostRing       map[string][]store.HostMetric
@@ -82,20 +84,33 @@ type serviceMatchEntry struct {
 
 func NewService(st *store.Store, localNodeID string, collector *NodeCollector, proxySrc ProxyTelemetrySource, version string, logger *slog.Logger) *Service {
 	return &Service{
-		store:       st,
-		localNodeID: localNodeID,
-		collector:   collector,
-		proxySrc:    proxySrc,
-		version:     version,
-		logger:      logger,
-		hostRing:    make(map[string][]store.HostMetric),
-		latestHost:  make(map[string]store.HostMetric),
-		latestCont:  make(map[string][]store.ContainerMetric),
-		contRing:    make(map[string][]store.ContainerMetric),
-		appRing:     make(map[string][]store.AppMetric),
-		latestApp:   make(map[string]store.AppMetric),
-		subscribers: make(map[chan LiveSnapshot]struct{}),
+		store:        st,
+		localNodeID:  localNodeID,
+		collector:    collector,
+		proxySrc:     proxySrc,
+		controlPlane: NewControlPlaneCollector(version),
+		version:      version,
+		logger:       logger,
+		hostRing:     make(map[string][]store.HostMetric),
+		latestHost:   make(map[string]store.HostMetric),
+		latestCont:   make(map[string][]store.ContainerMetric),
+		contRing:     make(map[string][]store.ContainerMetric),
+		appRing:      make(map[string][]store.AppMetric),
+		latestApp:    make(map[string]store.AppMetric),
+		subscribers:  make(map[chan LiveSnapshot]struct{}),
 	}
+}
+
+// ControlPlane returns the control-plane self-performance collector.
+func (s *Service) ControlPlane() *ControlPlaneCollector {
+	return s.controlPlane
+}
+
+// SubscriberCount returns the number of active SSE monitoring stream subscribers.
+func (s *Service) SubscriberCount() int {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	return len(s.subscribers)
 }
 
 // Start launches 5s collection, 1m/5m/1h downsampling rollups, Docker events watcher, uptime & TLS probing, and pruning.
@@ -153,6 +168,9 @@ func (s *Service) Start(ctx context.Context) {
 					}
 				}
 				s.store.PruneOldMetrics(ctx, retDays)
+				if auditRetDays := s.store.GetAuditRetentionDays(ctx); auditRetDays > 0 {
+					_, _ = s.store.PruneOldAuditLogs(ctx, auditRetDays)
+				}
 			case <-uptimeTicker.C:
 				s.runUptimeProbes(ctx)
 			case <-tlsTicker.C:
@@ -297,6 +315,11 @@ func (s *Service) collectLocal(ctx context.Context) {
 	cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
+	// Always sample tinyPass control-plane self-performance (even in control-plane-only mode).
+	if s.controlPlane != nil {
+		s.controlPlane.Collect(time.Now())
+	}
+
 	// Keep local node metadata fresh
 	info, ip, dockerAvail := s.collector.CollectSystemInfo(cCtx)
 	_ = s.store.UpdateNodeHeartbeat(cCtx, s.localNodeID, "online", ip, s.version, info, dockerAvail)
@@ -305,6 +328,7 @@ func (s *Service) collectLocal(ctx context.Context) {
 	// hide local host metrics from cluster snapshots so overview/monitoring focus on worker nodes.
 	if !dockerAvail {
 		s.evictNodeTelemetry(s.localNodeID)
+		s.broadcast(s.Snapshot())
 		return
 	}
 
@@ -492,12 +516,18 @@ func (s *Service) Snapshot() LiveSnapshot {
 		samples[i], samples[j] = samples[j], samples[i]
 	}
 
+	var cpMetric *ControlPlaneMetric
+	if s.controlPlane != nil {
+		cpMetric = s.controlPlane.Latest()
+	}
+
 	return LiveSnapshot{
-		Timestamp:  time.Now().Unix(),
-		Hosts:      hosts,
-		Containers: containers,
-		Apps:       apps,
-		Samples:    samples,
+		Timestamp:    time.Now().Unix(),
+		Hosts:        hosts,
+		Containers:   containers,
+		Apps:         apps,
+		Samples:      samples,
+		ControlPlane: cpMetric,
 	}
 }
 

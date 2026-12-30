@@ -346,7 +346,9 @@ func (s *HTTPServer) dispatchRPC(ctx context.Context, u *store.User, req rpcRequ
 				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params"},
 			}, true
 		}
-		res, err := s.engine.CallTool(ctx, u, params.Name, params.Arguments)
+		meta := auth.AuditMetaFromContext(ctx)
+		meta.Source = "mcp"
+		res, err := s.engine.CallTool(auth.WithAuditMeta(ctx, meta), u, params.Name, params.Arguments)
 		if err != nil {
 			return rpcResponse{
 				JSONRPC: "2.0",

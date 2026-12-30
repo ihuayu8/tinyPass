@@ -137,6 +137,7 @@ func main() {
 	}
 
 	apiServer := api.NewServer(cfg, version, st, authSvc, nodeHub, deployQueue, monSvc, backupSvc, proxyEngine, webFS, logger)
+	apiServer.StartBackgroundTasks(ctx)
 	httpSrv := &http.Server{
 		Addr:              cfg.PanelAddr,
 		Handler:           apiServer.Router(),

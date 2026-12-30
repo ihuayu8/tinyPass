@@ -123,15 +123,39 @@ func (e *Engine) CallTool(ctx context.Context, u *store.User, name string, args 
 		args = map[string]any{}
 	}
 	res, err := td.Handler(ctx, u, args)
-	if td.Mutating && err == nil {
+	if td.Mutating {
+		meta := auth.AuditMetaFromContext(ctx)
+		source := meta.Source
+		if source == "" {
+			source = "mcp"
+		}
+		status := "success"
+		errMsg := ""
+		if err != nil {
+			status = "failed"
+			errMsg = err.Error()
+		}
 		detail, _ := json.Marshal(map[string]any{"tool": name, "args": redactArgs(args)})
+		resName := name
+		if n := strings.TrimSpace(strArg(args, "name")); n != "" {
+			resName = n
+		} else if h := strings.TrimSpace(strArg(args, "host")); h != "" {
+			resName = h
+		}
 		e.store.RecordAudit(ctx, store.AuditLog{
 			UserID:       u.ID,
 			UserEmail:    u.Email,
+			UserName:     u.Name,
 			Action:       "mcp.tool." + name,
 			ResourceType: "mcp",
 			ResourceID:   name,
+			ResourceName: resName,
+			Status:       status,
+			Source:       source,
 			DetailJSON:   string(detail),
+			ErrorMsg:     errMsg,
+			IP:           meta.IP,
+			UserAgent:    meta.UserAgent,
 		})
 	}
 	return res, err
@@ -409,6 +433,21 @@ func (e *Engine) registerTools() {
 			"domain":      strProp("Optional domain hostname to bind automatically"),
 		}, []string{"template_id", "project_id"}),
 		Handler: e.toolDeployTemplate,
+	})
+
+	e.addTool(ToolDef{
+		Name:        "list_audit_logs",
+		Description: "Query platform audit logs (admin/owner only) with optional filters for keyword, category, status, source, action, or resource.",
+		InputSchema: objSchema(map[string]any{
+			"query":         strProp("Free-text keyword matching user email, action, resource name/ID, IP, or detail"),
+			"category":      enumProp("Optional audit category", []string{"auth", "user", "node", "project", "service", "domain", "backup", "alert", "registry", "mcp", "system"}),
+			"status":        enumProp("Optional result status", []string{"success", "failed", "denied", "issues"}),
+			"source":        enumProp("Optional origin source", []string{"web", "api_token", "mcp", "ai_assistant", "webhook", "system"}),
+			"resource_type": strProp("Optional resource type filter"),
+			"resource_id":   strProp("Optional resource ID filter"),
+			"limit":         intProp("Maximum entries to return (default 20, max 100)"),
+		}, nil),
+		Handler: e.toolListAuditLogs,
 	})
 }
 
@@ -1328,6 +1367,29 @@ func deploymentIDOrEmpty(d *store.Deployment) string {
 		return ""
 	}
 	return d.ID
+}
+
+func (e *Engine) toolListAuditLogs(ctx context.Context, u *store.User, args map[string]any) (any, error) {
+	if !auth.IsAdmin(u) {
+		return nil, errors.New("admin permission required to query audit logs")
+	}
+	limit := intArg(args, "limit", 20)
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	return e.store.QueryAuditLogs(ctx, store.AuditLogFilter{
+		Query:        strArg(args, "query"),
+		Category:     strArg(args, "category"),
+		Status:       strArg(args, "status"),
+		Source:       strArg(args, "source"),
+		ResourceType: strArg(args, "resource_type"),
+		ResourceID:   strArg(args, "resource_id"),
+		Page:         1,
+		PageSize:     limit,
+	})
 }
 
 func objSchema(props map[string]any, required []string) map[string]any {

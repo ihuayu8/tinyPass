@@ -88,7 +88,7 @@ func (s *Server) handleScaleService(w http.ResponseWriter, r *http.Request) {
 		nextStatus = "stopped"
 	}
 	_ = s.store.UpdateServiceRuntime(r.Context(), sv.ID, nextStatus, sv.ContainerID, "")
-	s.audit(r, "service.scale", "service", sv.ID, map[string]any{"replicas": req.Replicas})
+	s.audit(r, "service.scale", "service", sv.ID, map[string]any{"name": sv.Name, "replicas": req.Replicas})
 	writeJSON(w, http.StatusOK, map[string]any{"replicas": req.Replicas, "status": nextStatus})
 }
 
@@ -137,7 +137,7 @@ func (s *Server) handleRollbackService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	s.audit(r, "service.rollback", "service", sv.ID, map[string]any{"target_deployment": target.ID, "image_tag": target.ImageTag})
+	s.audit(r, "service.rollback", "service", sv.ID, map[string]any{"name": sv.Name, "target_deployment": target.ID, "image_tag": target.ImageTag})
 	writeJSON(w, http.StatusAccepted, dep)
 }
 
@@ -159,7 +159,7 @@ func (s *Server) handleRegenerateWebhook(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "service.webhook.rotate", "service", sv.ID, nil)
+	s.audit(r, "service.webhook.rotate", "service", sv.ID, map[string]any{"name": sv.Name})
 	writeJSON(w, http.StatusOK, map[string]string{"webhook_token": tok})
 }
 
@@ -202,10 +202,11 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	s.store.RecordAudit(r.Context(), store.AuditLog{
-		UserID: "webhook", UserEmail: "git-webhook", Action: "service.webhook.deploy",
-		ResourceType: "service", ResourceID: sv.ID, IP: clientIP(r),
-	})
+	s.auditEvent(r, store.AuditLog{
+		UserID: "webhook", UserEmail: "git-webhook", UserName: "Git Webhook",
+		Action: "service.webhook.deploy", ResourceType: "service", ResourceID: sv.ID, ResourceName: sv.Name,
+		Status: "success", Source: "webhook",
+	}, map[string]any{"name": sv.Name, "deployment_id": dep.ID, "branch": sv.GitBranch})
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "queued", "deployment_id": dep.ID})
 }
 
@@ -253,11 +254,16 @@ func (s *Server) handleDeleteRegistry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	reg, _ := s.store.GetRegistryByID(r.Context(), id)
 	if err := s.store.DeleteRegistry(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "registry.delete", "registry", id, nil)
+	var detail map[string]any
+	if reg != nil {
+		detail = map[string]any{"name": reg.Name, "server_url": reg.ServerURL}
+	}
+	s.audit(r, "registry.delete", "registry", id, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -293,7 +299,7 @@ func (s *Server) handleServiceTerminalWS(w http.ResponseWriter, r *http.Request)
 	}
 	defer bridge.Close()
 
-	s.audit(r, "service.terminal.open", "service", sv.ID, map[string]any{"shell": shell, "node_id": sv.NodeID})
+	s.audit(r, "service.terminal.open", "service", sv.ID, map[string]any{"name": sv.Name, "shell": shell, "node_id": sv.NodeID})
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

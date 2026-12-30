@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tinypass/tinypass/internal/netutil"
 )
 
 // SwarmTask describes a single replica task scheduled by Docker Swarm.
@@ -91,9 +93,13 @@ func (c *Client) EnsureSwarm(ctx context.Context) error {
 	if strings.EqualFold(info.Swarm.LocalNodeState, "active") {
 		return nil
 	}
+	adv := netutil.DetectLocalIP()
+	if adv == "" {
+		adv = "127.0.0.1"
+	}
 	payload := map[string]any{
 		"ListenAddr":    "0.0.0.0:2377",
-		"AdvertiseAddr": "127.0.0.1",
+		"AdvertiseAddr": adv,
 	}
 	if err := c.doJSON(ctx, http.MethodPost, "/swarm/init", payload, nil); err != nil {
 		// Ignore if already part of a swarm due to race

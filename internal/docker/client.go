@@ -125,12 +125,22 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 type SystemInfo struct {
+	Name          string `json:"Name"`
 	ServerVersion string `json:"ServerVersion"`
 	Containers    int    `json:"Containers"`
 	Running       int    `json:"ContainersRunning"`
 	Images        int    `json:"Images"`
 	OSType        string `json:"OSType"`
 	Architecture  string `json:"Architecture"`
+	Swarm         struct {
+		NodeID           string `json:"NodeID"`
+		NodeAddr         string `json:"NodeAddr"`
+		LocalNodeState   string `json:"LocalNodeState"`
+		ControlAvailable bool   `json:"ControlAvailable"`
+		Cluster          *struct {
+			ID string `json:"ID"`
+		} `json:"Cluster"`
+	} `json:"Swarm"`
 }
 
 func (c *Client) Info(ctx context.Context) (*SystemInfo, error) {

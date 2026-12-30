@@ -107,9 +107,11 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to issue session")
 		return
 	}
-	s.store.RecordAudit(r.Context(), store.AuditLog{
-		UserID: u.ID, UserEmail: u.Email, Action: "auth.setup", ResourceType: "user", ResourceID: u.ID, IP: clientIP(r),
-	})
+	s.auditEvent(r, store.AuditLog{
+		UserID: u.ID, UserEmail: u.Email, UserName: u.Name,
+		Action: "auth.setup", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+		Status: "success", Source: "web",
+	}, map[string]any{"email": u.Email, "role": u.GlobalRole})
 	writeJSON(w, http.StatusCreated, map[string]any{"user": u, "token": tok})
 }
 
@@ -123,12 +125,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	u, err := s.store.GetUserByEmail(r.Context(), strings.ToLower(strings.TrimSpace(req.Email)))
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	u, err := s.store.GetUserByEmail(r.Context(), email)
 	if err != nil || !crypto.VerifyPassword(req.Password, u.PasswordHash) {
+		uid, uname := "anonymous", ""
+		if u != nil {
+			uid, uname = u.ID, u.Name
+		}
+		s.auditEvent(r, store.AuditLog{
+			UserID: uid, UserEmail: email, UserName: uname,
+			Action: "auth.login", ResourceType: "user", ResourceID: uid, ResourceName: email,
+			Status: "failed", Source: "web", ErrorMsg: "invalid email or password",
+		}, map[string]any{"email": email})
 		writeErr(w, http.StatusUnauthorized, "invalid email or password")
 		return
 	}
 	if u.Disabled {
+		s.auditEvent(r, store.AuditLog{
+			UserID: u.ID, UserEmail: u.Email, UserName: u.Name,
+			Action: "auth.login", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+			Status: "denied", Source: "web", ErrorMsg: "account is disabled",
+		}, map[string]any{"email": u.Email})
 		writeErr(w, http.StatusForbidden, "account is disabled")
 		return
 	}
@@ -138,6 +155,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !auth.VerifyTOTP(u.TOTPSecret, req.TOTPCode) {
+			s.auditEvent(r, store.AuditLog{
+				UserID: u.ID, UserEmail: u.Email, UserName: u.Name,
+				Action: "auth.login", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+				Status: "failed", Source: "web", ErrorMsg: "invalid 2FA code",
+			}, map[string]any{"email": u.Email, "totp_required": true})
 			writeErr(w, http.StatusUnauthorized, "invalid 2FA code")
 			return
 		}
@@ -147,13 +169,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to issue session")
 		return
 	}
-	s.store.RecordAudit(r.Context(), store.AuditLog{
-		UserID: u.ID, UserEmail: u.Email, Action: "auth.login", ResourceType: "user", ResourceID: u.ID, IP: clientIP(r),
-	})
+	s.auditEvent(r, store.AuditLog{
+		UserID: u.ID, UserEmail: u.Email, UserName: u.Name,
+		Action: "auth.login", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+		Status: "success", Source: "web",
+	}, map[string]any{"email": u.Email, "totp_used": u.TOTPEnabled})
 	writeJSON(w, http.StatusOK, map[string]any{"user": u, "token": tok})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if u, err := s.auth.AuthenticateRequest(r); err == nil && u != nil {
+		s.auditEvent(r, store.AuditLog{
+			UserID: u.ID, UserEmail: u.Email, UserName: u.Name,
+			Action: "auth.logout", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+			Status: "success", Source: "web",
+		}, nil)
+	}
 	s.auth.ClearSession(w)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
@@ -251,11 +282,16 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot disable your own account")
 		return
 	}
+	targetUser, _ := s.store.GetUserByID(r.Context(), id)
 	if err := s.store.UpdateUserRoleAndStatus(r.Context(), id, req.GlobalRole, req.Disabled); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "user.update", "user", id, map[string]any{"role": req.GlobalRole, "disabled": req.Disabled})
+	detail := map[string]any{"role": req.GlobalRole, "disabled": req.Disabled}
+	if targetUser != nil {
+		detail["email"] = targetUser.Email
+	}
+	s.audit(r, "user.update", "user", id, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -270,11 +306,16 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot delete yourself")
 		return
 	}
+	targetUser, _ := s.store.GetUserByID(r.Context(), id)
 	if err := s.store.DeleteUser(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "user.delete", "user", id, nil)
+	var detail map[string]any
+	if targetUser != nil {
+		detail = map[string]any{"email": targetUser.Email, "role": targetUser.GlobalRole}
+	}
+	s.audit(r, "user.delete", "user", id, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -329,38 +370,50 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
-	if err := s.store.DeleteAPIToken(r.Context(), chi.URLParam(r, "id"), u.ID); err != nil {
+	tokenID := chi.URLParam(r, "id")
+	var tokenName string
+	if list, err := s.store.ListAPITokens(r.Context(), u.ID); err == nil {
+		for _, tok := range list {
+			if tok.ID == tokenID {
+				tokenName = tok.Name
+				break
+			}
+		}
+	}
+	if err := s.store.DeleteAPIToken(r.Context(), tokenID, u.ID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var detail map[string]any
+	if tokenName != "" {
+		detail = map[string]any{"name": tokenName}
+	}
+	s.audit(r, "token.delete", "api_token", tokenID, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
-}
-
-func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
-		writeErr(w, http.StatusForbidden, "admin permission required")
-		return
-	}
-	logs, err := s.store.ListAuditLogs(r.Context(), 100)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, logs)
 }
 
 // ---- Multi-Server Nodes ----
 
 type nodeWithMetrics struct {
 	store.Node
-	PublicIP        string            `json:"public_ip"`
-	TargetVersion   string            `json:"target_version"`
-	NeedsUpdate     bool              `json:"needs_update"`
-	LiveMetrics     *store.HostMetric `json:"live_metrics,omitempty"`
-	ContainerCount  int               `json:"container_count"`
-	RunningCount    int               `json:"running_containers"`
-	ServiceCount    int               `json:"service_count"`
-	RunningServices int               `json:"running_services"`
+	PublicIP             string              `json:"public_ip"`
+	TargetVersion        string              `json:"target_version"`
+	NeedsUpdate          bool                `json:"needs_update"`
+	LiveMetrics          *store.HostMetric   `json:"live_metrics,omitempty"`
+	ClusterMetrics       *store.HostMetric   `json:"cluster_metrics,omitempty"`
+	ClusterNodeCount     int                 `json:"cluster_node_count"`
+	ClusterOnlineNodes   int                 `json:"cluster_online_nodes"`
+	ClusterSampledNodes  int                 `json:"cluster_sampled_nodes"`
+	ClusterCPUCores      int                 `json:"cluster_cpu_cores"`
+	ClusterMemTotalBytes uint64              `json:"cluster_mem_total_bytes"`
+	SwarmActive          bool                `json:"swarm_active"`
+	SwarmRole            string              `json:"swarm_role"`
+	SwarmClusterID       string              `json:"swarm_cluster_id,omitempty"`
+	ClusterMembers       []ServerMonitorItem `json:"cluster_members,omitempty"`
+	ContainerCount       int                 `json:"container_count"`
+	RunningCount         int                 `json:"running_containers"`
+	ServiceCount         int                 `json:"service_count"`
+	RunningServices      int                 `json:"running_services"`
 }
 
 func (s *Server) nodeView(n store.Node) nodeWithMetrics {
@@ -369,10 +422,14 @@ func (s *Server) nodeView(n store.Node) nodeWithMetrics {
 		n.HostIP = configured
 	}
 	return nodeWithMetrics{
-		Node:          n,
-		PublicIP:      n.PublicIP(),
-		TargetVersion: s.version,
-		NeedsUpdate:   n.Mode != "local" && isAgentVersionOutdated(n.AgentVersion, s.version),
+		Node:                 n,
+		PublicIP:             n.PublicIP(),
+		TargetVersion:        s.version,
+		NeedsUpdate:          n.Mode != "local" && isAgentVersionOutdated(n.AgentVersion, s.version),
+		ClusterNodeCount:     1,
+		ClusterCPUCores:      n.SystemInfo.CPUCores,
+		ClusterMemTotalBytes: n.SystemInfo.MemTotalBytes,
+		SwarmRole:            "standalone",
 	}
 }
 
@@ -398,17 +455,23 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		item := s.nodeView(n)
 		item.ServiceCount = svcTotals[n.ID]
 		item.RunningServices = svcRunning[n.ID]
-		if hm, ok := snap.Hosts[n.ID]; ok {
-			hmCopy := hm
+		agg := s.buildClusterAggregation(n, nodes, snap)
+		item.ClusterNodeCount = agg.ClusterNodeCount
+		item.ClusterOnlineNodes = agg.ClusterOnlineNodes
+		item.ClusterSampledNodes = agg.ClusterSampledNodes
+		item.ClusterCPUCores = agg.ClusterCPUCores
+		item.ClusterMemTotalBytes = agg.ClusterMemTotal
+		item.SwarmActive = agg.SwarmActive
+		item.SwarmRole = agg.SwarmRole
+		item.SwarmClusterID = agg.SwarmClusterID
+		item.ClusterMembers = agg.MemberServers
+		item.ContainerCount = agg.ContainerCount
+		item.RunningCount = agg.RunningContainers
+		if agg.Metrics != nil {
+			hmCopy := *agg.Metrics
 			item.LiveMetrics = &hmCopy
-		}
-		for _, c := range snap.Containers {
-			if c.NodeID == n.ID {
-				item.ContainerCount++
-				if c.Status == "running" {
-					item.RunningCount++
-				}
-			}
+			hmCopy2 := *agg.Metrics
+			item.ClusterMetrics = &hmCopy2
 		}
 		out = append(out, item)
 	}
@@ -529,6 +592,8 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := s.monitor.Snapshot()
+	allNodes, _ := s.store.ListNodes(r.Context())
+	allNodes = store.FilterVisibleNodes(allNodes)
 	svcs, _ := s.store.ListAllServices(r.Context(), node.ID)
 	runningSvcs := 0
 	for _, sv := range svcs {
@@ -539,17 +604,23 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	item := s.nodeView(*node)
 	item.ServiceCount = len(svcs)
 	item.RunningServices = runningSvcs
-	if hm, ok := snap.Hosts[node.ID]; ok {
-		hmCopy := hm
+	agg := s.buildClusterAggregation(*node, allNodes, snap)
+	item.ClusterNodeCount = agg.ClusterNodeCount
+	item.ClusterOnlineNodes = agg.ClusterOnlineNodes
+	item.ClusterSampledNodes = agg.ClusterSampledNodes
+	item.ClusterCPUCores = agg.ClusterCPUCores
+	item.ClusterMemTotalBytes = agg.ClusterMemTotal
+	item.SwarmActive = agg.SwarmActive
+	item.SwarmRole = agg.SwarmRole
+	item.SwarmClusterID = agg.SwarmClusterID
+	item.ClusterMembers = agg.MemberServers
+	item.ContainerCount = agg.ContainerCount
+	item.RunningCount = agg.RunningContainers
+	if agg.Metrics != nil {
+		hmCopy := *agg.Metrics
 		item.LiveMetrics = &hmCopy
-	}
-	for _, c := range snap.Containers {
-		if c.NodeID == node.ID {
-			item.ContainerCount++
-			if c.Status == "running" {
-				item.RunningCount++
-			}
-		}
+		hmCopy2 := *agg.Metrics
+		item.ClusterMetrics = &hmCopy2
 	}
 	writeJSON(w, http.StatusOK, item)
 }
@@ -669,7 +740,8 @@ func (s *Server) handleSyncNodeRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if _, err := s.store.GetNodeByID(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	node, err := s.store.GetNodeByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -683,7 +755,11 @@ func (s *Server) handleSyncNodeRoutes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "node.sync_routes", "node", id, nil)
+	var detail map[string]any
+	if node != nil {
+		detail = map[string]any{"name": node.Name}
+	}
+	s.audit(r, "node.sync_routes", "node", id, detail)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "synced", "node_id": id})
 }
 
@@ -697,6 +773,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot delete local control-plane node")
 		return
 	}
+	node, _ := s.store.GetNodeByID(r.Context(), id)
 	if svcs, err := s.store.ListAllServices(r.Context(), id); err == nil && len(svcs) > 0 {
 		writeErr(w, http.StatusConflict, fmt.Sprintf("该节点上仍有 %d 个托管服务，请先迁移或删除服务后再移除节点", len(svcs)))
 		return
@@ -706,7 +783,11 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.DisconnectNode(id, "node deleted")
-	s.audit(r, "node.delete", "node", id, nil)
+	var detail map[string]any
+	if node != nil {
+		detail = map[string]any{"name": node.Name, "host_ip": node.HostIP}
+	}
+	s.audit(r, "node.delete", "node", id, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -716,6 +797,7 @@ func (s *Server) handleUpdateNodeAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	node, _ := s.store.GetNodeByID(r.Context(), id)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	lines, err := s.hub.UpdateNodeAgent(ctx, id, s.cfg.AgentImage)
@@ -723,7 +805,11 @@ func (s *Server) handleUpdateNodeAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "node.agent_update", "node", id, map[string]any{"image": s.cfg.AgentImage})
+	detail := map[string]any{"image": s.cfg.AgentImage}
+	if node != nil {
+		detail["name"] = node.Name
+	}
+	s.audit(r, "node.agent_update", "node", id, detail)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "updating",
 		"image":  s.cfg.AgentImage,
@@ -737,12 +823,17 @@ func (s *Server) handlePruneNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	node, _ := s.store.GetNodeByID(r.Context(), id)
 	res, err := s.hub.PruneNode(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "node.prune", "node", id, map[string]any{"reclaimed": res.SpaceReclaimed})
+	detail := map[string]any{"reclaimed": res.SpaceReclaimed}
+	if node != nil {
+		detail["name"] = node.Name
+	}
+	s.audit(r, "node.prune", "node", id, detail)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -834,10 +925,13 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.UpdateProject(r.Context(), id, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description)); err != nil {
+	name := strings.TrimSpace(req.Name)
+	desc := strings.TrimSpace(req.Description)
+	if err := s.store.UpdateProject(r.Context(), id, name, desc); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "project.update", "project", id, map[string]any{"name": name, "description": desc})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -847,6 +941,7 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	proj, _ := s.store.GetProjectByID(r.Context(), id)
 	services, _ := s.store.ListServicesByProject(r.Context(), id)
 	for _, sv := range services {
 		_ = s.hub.ServiceAction(r.Context(), &sv, "remove")
@@ -855,7 +950,11 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "project.delete", "project", id, nil)
+	var detail map[string]any
+	if proj != nil {
+		detail = map[string]any{"name": proj.Name, "services_removed": len(services)}
+	}
+	s.audit(r, "project.delete", "project", id, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -895,7 +994,14 @@ func (s *Server) handleUpsertProjectMember(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "project.member.upsert", "project", projectID, map[string]any{"user_id": req.UserID, "role": req.Role})
+	detail := map[string]any{"user_id": req.UserID, "role": req.Role}
+	if proj, err := s.store.GetProjectByID(r.Context(), projectID); err == nil && proj != nil {
+		detail["name"] = proj.Name
+	}
+	if targetUser, err := s.store.GetUserByID(r.Context(), req.UserID); err == nil && targetUser != nil {
+		detail["user_email"] = targetUser.Email
+	}
+	s.audit(r, "project.member.upsert", "project", projectID, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 
@@ -910,6 +1016,14 @@ func (s *Server) handleRemoveProjectMember(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	detail := map[string]any{"user_id": userID}
+	if proj, err := s.store.GetProjectByID(r.Context(), projectID); err == nil && proj != nil {
+		detail["name"] = proj.Name
+	}
+	if targetUser, err := s.store.GetUserByID(r.Context(), userID); err == nil && targetUser != nil {
+		detail["user_email"] = targetUser.Email
+	}
+	s.audit(r, "project.member.remove", "project", projectID, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
 }
 
@@ -1094,7 +1208,7 @@ func (s *Server) handleDeployService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	s.audit(r, "service.deploy", "service", sv.ID, map[string]any{"deployment_id": dep.ID})
+	s.audit(r, "service.deploy", "service", sv.ID, map[string]any{"name": sv.Name, "deployment_id": dep.ID})
 	writeJSON(w, http.StatusAccepted, dep)
 }
 
@@ -1123,7 +1237,7 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.UpdateServiceRuntime(r.Context(), sv.ID, nextStatus, sv.ContainerID, "")
 	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
-	s.audit(r, "service."+action, "service", sv.ID, nil)
+	s.audit(r, "service."+action, "service", sv.ID, map[string]any{"name": sv.Name, "status": nextStatus})
 	writeJSON(w, http.StatusOK, map[string]string{"status": nextStatus})
 }
 

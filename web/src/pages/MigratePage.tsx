@@ -28,6 +28,7 @@ import {
   type MigrateImportResult,
   type NodeItem,
   type Project,
+  type ScannedNodeSummary,
 } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useI18n, type TranslationKey } from '@/lib/i18n'
@@ -72,10 +73,11 @@ export function MigratePage() {
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [nodesLoaded, setNodesLoaded] = useState(false)
   const [projects, setProjects] = useState<Project[]>([])
-  const [nodeId, setNodeId] = useState('')
+  const [nodeId, setNodeId] = useState('__all__')
   const [projectId, setProjectId] = useState('')
 
   const [apps, setApps] = useState<DiscoveredApp[]>([])
+  const [scannedNodes, setScannedNodes] = useState<ScannedNodeSummary[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [expanded, setExpanded] = useState<string | null>(null)
   const [scanned, setScanned] = useState(false)
@@ -104,12 +106,7 @@ export function MigratePage() {
       .then(([nodeList, projectList]) => {
         setNodes(nodeList)
         setProjects(projectList)
-        const preferred =
-          nodeList.find((n) => n.mode === 'local' && n.docker_available) ??
-          nodeList.find((n) => n.status === 'online' && n.docker_available) ??
-          nodeList.find((n) => n.status === 'online') ??
-          nodeList[0]
-        if (preferred) setNodeId(preferred.id)
+        setNodeId(nodeList.length > 0 ? '__all__' : '')
         if (projectList[0]) setProjectId(projectList[0].id)
       })
       .catch((err: any) => toast.error(err?.message || 'Failed to load nodes / projects'))
@@ -121,6 +118,7 @@ export function MigratePage() {
 
   const resetResultsOnNodeChange = () => {
     setApps([])
+    setScannedNodes([])
     setSelected(new Set())
     setExpanded(null)
     setScanned(false)
@@ -151,9 +149,10 @@ export function MigratePage() {
     setResults(null)
     setScanError(null)
     try {
-      const res = await api.scanMigrateApps(targetNodeId)
+      const res = await api.scanAllMigrateApps(targetNodeId)
       const list = res.apps ?? []
       setApps(list)
+      setScannedNodes(res.scanned_nodes ?? [])
       setSelected(new Set())
       setExpanded(null)
       setScanned(true)
@@ -172,7 +171,7 @@ export function MigratePage() {
   }
 
   const handleUpdateAgent = async () => {
-    if (!nodeId) return
+    if (!nodeId || nodeId === '__all__') return
     setUpdatingAgent(true)
     try {
       await api.updateNodeAgent(nodeId)
@@ -209,11 +208,23 @@ export function MigratePage() {
       names[a.key] = a.name
     })
     try {
-      const res = await api.importMigrateApps(nodeId, {
-        project_id: projectId,
-        remove_original: removeOriginal,
-        items: selectedApps.map((a) => ({ key: a.key, name: a.name })),
-      })
+      const res =
+        nodeId === '__all__'
+          ? await api.importAllMigrateApps({
+              project_id: projectId,
+              remove_original: removeOriginal,
+              items: selectedApps.map((a) => ({
+                key: a.key,
+                name: a.name,
+                source_node_id: a.source_node_id,
+                source_member_id: a.source_member_id,
+              })),
+            })
+          : await api.importMigrateApps(nodeId, {
+              project_id: projectId,
+              remove_original: removeOriginal,
+              items: selectedApps.map((a) => ({ key: a.key, name: a.name })),
+            })
       const rows = res.results ?? []
       rows.forEach((r) => {
         if (r.service?.name) names[r.key] = r.service.name
@@ -230,8 +241,9 @@ export function MigratePage() {
       if (failCount > 0) toast.error(`${t('migrate.resultFailed')} (${failCount})`)
 
       try {
-        const scan = await api.scanMigrateApps(nodeId)
+        const scan = await api.scanAllMigrateApps(nodeId)
         setApps(scan.apps ?? [])
+        setScannedNodes(scan.scanned_nodes ?? [])
         setScanned(true)
       } catch {
         // keep previous list if rescan fails
@@ -358,9 +370,14 @@ export function MigratePage() {
                   <SelectValue placeholder={t('migrate.noNodes')} />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="__all__">
+                    {lang === 'zh' ? '全部集群与 Swarm 节点（全量扫描）' : 'All Clusters & Swarm Nodes (Full Scan)'}
+                  </SelectItem>
                   {nodes.map((n) => (
                     <SelectItem key={n.id} value={n.id}>
-                      {n.name} · {n.mode === 'local' ? t('common.local') : t('common.remote')}
+                      {n.name}
+                      {(n.cluster_node_count ?? 1) > 1 ? ` · ${n.cluster_node_count} ${lang === 'zh' ? '节点' : 'nodes'}` : ''} ·{' '}
+                      {n.mode === 'local' ? t('common.local') : t('common.remote')}
                       {n.status !== 'online' ? ` (${t('common.offline')})` : !n.docker_available ? ` (${t('nodes.dockerDisconnected')})` : ''}
                     </SelectItem>
                   ))}
@@ -402,7 +419,13 @@ export function MigratePage() {
             <div className="lg:col-span-3">
               <Button className="w-full" disabled={scanning || !nodeId} onClick={() => handleScan()}>
                 {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                {scanning ? t('migrate.scanning') : t('migrate.scan')}
+                {scanning
+                  ? t('migrate.scanning')
+                  : nodeId === '__all__'
+                    ? lang === 'zh'
+                      ? '扫描整个集群'
+                      : 'Scan Entire Cluster'
+                    : t('migrate.scan')}
               </Button>
             </div>
           </div>
@@ -563,6 +586,35 @@ export function MigratePage() {
         </Card>
       )}
 
+      {/* Scanned cluster nodes summary strip */}
+      {!scanning && scanned && scannedNodes.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-card/60 px-3.5 py-2.5 text-xs">
+          <span className="font-medium text-muted-foreground">
+            {lang === 'zh' ? `已扫描集群节点 (${scannedNodes.length})：` : `Scanned nodes (${scannedNodes.length}):`}
+          </span>
+          {scannedNodes.map((sn) => (
+            <Badge
+              key={sn.id}
+              variant={sn.status === 'ok' ? 'secondary' : sn.status === 'offline' ? 'warning' : 'destructive'}
+              className="font-mono text-[10px]"
+              title={sn.error || undefined}
+            >
+              <StatusDot status={sn.status === 'ok' ? 'online' : 'offline'} />
+              {sn.display_name}
+              {sn.status === 'ok'
+                ? ` (${sn.app_count})`
+                : sn.status === 'offline'
+                  ? lang === 'zh'
+                    ? ' 离线'
+                    : ' offline'
+                  : lang === 'zh'
+                    ? ' 异常'
+                    : ' error'}
+            </Badge>
+          ))}
+        </div>
+      )}
+
       {/* Scanned empty state */}
       {!scanning && scanned && apps.length === 0 && (
         <Card className="border-dashed">
@@ -665,6 +717,12 @@ export function MigratePage() {
                             <StatusDot status={app.status === 'partial' ? 'warning' : app.status} pulse={app.status === 'running'} />
                             {t(statusMeta.labelKey)}
                           </Badge>
+                          {(app.source_member_name || app.source_node_name) && (
+                            <Badge variant="secondary" className="font-mono text-[10px]">
+                              <Server className="h-2.5 w-2.5" />
+                              {app.source_member_name || app.source_node_name}
+                            </Badge>
+                          )}
                         </div>
 
                         {app.kind !== 'compose' && app.image && (

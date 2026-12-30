@@ -17,27 +17,32 @@ type Envelope struct {
 const (
 	HeaderAgentVersion      = "X-Tinypass-Agent-Version"
 	HeaderAgentCapabilities = "X-Tinypass-Capabilities"
+	HeaderAgentRole         = "X-Tinypass-Agent-Role"
+	HeaderClusterNodeID     = "X-Tinypass-Cluster-Node-ID"
+	HeaderSwarmNodeID       = "X-Tinypass-Swarm-Node-ID"
+	HeaderSwarmHostname     = "X-Tinypass-Swarm-Hostname"
 )
 
 const (
-	MsgHeartbeat       = "heartbeat"
-	MsgMetricsBatch    = "metrics_batch"
-	MsgContainerEvent  = "container_event"
-	MsgSyncRoutes      = "sync_routes"
-	MsgPing            = "ping"
-	MsgDeployService   = "deploy_service"
-	MsgDeployLog       = "deploy_log"
-	MsgServiceAction   = "service_action"
-	MsgListTasks       = "list_tasks"
-	MsgPruneNode       = "prune_node"
-	MsgFetchLogs       = "fetch_logs"
-	MsgUpdateAgent     = "update_agent"
-	MsgDiscoverApps    = "discover_apps"
-	MsgStopAppSource   = "stop_app_source"
-	MsgRemoveAppSource = "remove_app_source"
-	MsgSwarmInspect    = "swarm_inspect"
-	MsgSwarmAction     = "swarm_action"
-	MsgCommandResult   = "command_result"
+	MsgHeartbeat        = "heartbeat"
+	MsgMetricsBatch     = "metrics_batch"
+	MsgContainerEvent   = "container_event"
+	MsgSyncRoutes       = "sync_routes"
+	MsgPing             = "ping"
+	MsgDeployService    = "deploy_service"
+	MsgDeployLog        = "deploy_log"
+	MsgServiceAction    = "service_action"
+	MsgListTasks        = "list_tasks"
+	MsgPruneNode        = "prune_node"
+	MsgFetchLogs        = "fetch_logs"
+	MsgUpdateAgent      = "update_agent"
+	MsgDiscoverApps     = "discover_apps"
+	MsgStopAppSource    = "stop_app_source"
+	MsgRemoveAppSource  = "remove_app_source"
+	MsgSwarmInspect     = "swarm_inspect"
+	MsgSwarmAction      = "swarm_action"
+	MsgEnsureSwarmAgent = "ensure_swarm_agent"
+	MsgCommandResult    = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
 	MsgTerminalOpen   = "term_open"
@@ -60,6 +65,7 @@ func AgentCapabilities() []string {
 		MsgRemoveAppSource,
 		MsgSwarmInspect,
 		MsgSwarmAction,
+		MsgEnsureSwarmAgent,
 		MsgPruneNode,
 		MsgTerminalOpen,
 	}
@@ -68,9 +74,15 @@ func AgentCapabilities() []string {
 type HeartbeatPayload struct {
 	AgentVersion    string               `json:"agent_version"`
 	HostIP          string               `json:"host_ip"`
+	ServerURL       string               `json:"server_url,omitempty"`
 	DockerAvailable bool                 `json:"docker_available"`
 	SystemInfo      store.NodeSystemInfo `json:"system_info"`
 	Capabilities    []string             `json:"capabilities,omitempty"`
+}
+
+type EnsureSwarmAgentPayload struct {
+	Remove bool                      `json:"remove,omitempty"`
+	Spec   docker.SwarmNodeAgentSpec `json:"spec"`
 }
 
 type MetricsBatchPayload struct {

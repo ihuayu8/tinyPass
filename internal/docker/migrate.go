@@ -50,8 +50,12 @@ type DiscoveredApp struct {
 	CPULimit      float64               `json:"cpu_limit,omitempty"`
 	MemLimitMB    int64                 `json:"mem_limit_mb,omitempty"`
 	RestartPolicy string                `json:"restart_policy,omitempty"`
-	CustomLabels  map[string]string     `json:"custom_labels,omitempty"`
-	Warnings      []string              `json:"warnings,omitempty"`
+	CustomLabels     map[string]string     `json:"custom_labels,omitempty"`
+	Warnings         []string              `json:"warnings,omitempty"`
+	SourceNodeID     string                `json:"source_node_id,omitempty"`
+	SourceNodeName   string                `json:"source_node_name,omitempty"`
+	SourceMemberID   string                `json:"source_member_id,omitempty"`
+	SourceMemberName string                `json:"source_member_name,omitempty"`
 
 	// Source identifiers used internally to stop / remove the original workload on import.
 	// They are intentionally not serialized to API clients; the server re-discovers before import.
@@ -67,11 +71,17 @@ func (a *DiscoveredApp) HydrateSourceMeta() {
 	if a == nil {
 		return
 	}
+	rawKey := a.Key
+	if strings.HasPrefix(rawKey, "node:") {
+		if idx := strings.Index(rawKey, "|"); idx > 0 {
+			rawKey = rawKey[idx+1:]
+		}
+	}
 	switch a.Kind {
 	case "compose":
 		if a.ComposeProject == "" {
-			if strings.HasPrefix(a.Key, "compose:") {
-				a.ComposeProject = strings.TrimPrefix(a.Key, "compose:")
+			if strings.HasPrefix(rawKey, "compose:") {
+				a.ComposeProject = strings.TrimPrefix(rawKey, "compose:")
 			} else {
 				a.ComposeProject = a.Name
 			}
@@ -84,15 +94,15 @@ func (a *DiscoveredApp) HydrateSourceMeta() {
 		}
 	case "container":
 		if len(a.ContainerIDs) == 0 {
-			if id, ok := strings.CutPrefix(a.Key, "container:"); ok && id != "" {
+			if id, ok := strings.CutPrefix(rawKey, "container:"); ok && id != "" {
 				a.ContainerIDs = []string{id}
 			} else if len(a.Containers) > 0 && a.Containers[0].ID != "" {
 				a.ContainerIDs = []string{a.Containers[0].ID}
 			}
 		}
 	case "swarm":
-		if a.SwarmServiceID == "" && strings.HasPrefix(a.Key, "swarm:") {
-			a.SwarmServiceID = strings.TrimPrefix(a.Key, "swarm:")
+		if a.SwarmServiceID == "" && strings.HasPrefix(rawKey, "swarm:") {
+			a.SwarmServiceID = strings.TrimPrefix(rawKey, "swarm:")
 		}
 		if a.SwarmName == "" {
 			a.SwarmName = a.Name
@@ -277,6 +287,9 @@ func (e *Executor) DiscoverHostApps(ctx context.Context) ([]DiscoveredApp, error
 }
 
 func isSelfContainer(c ContainerSummary, hostname string) bool {
+	if c.Labels["tinypass.internal"] == "swarm-agent" {
+		return true
+	}
 	id := strings.ToLower(c.ID)
 	hn := strings.ToLower(strings.TrimSpace(hostname))
 	if len(hn) >= 12 && strings.HasPrefix(id, hn) {
@@ -284,7 +297,7 @@ func isSelfContainer(c ContainerSummary, hostname string) bool {
 	}
 	for _, rawName := range c.Names {
 		name := strings.TrimPrefix(strings.ToLower(rawName), "/")
-		if name == "tinypass" || name == "tinypass-agent" {
+		if name == "tinypass" || name == "tinypass-agent" || strings.HasPrefix(name, "tinypass-node-agent") {
 			return true
 		}
 	}

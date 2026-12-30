@@ -38,11 +38,12 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
   const [sys, setSys] = useState<SystemSettings | null>(null)
   const [storages, setStorages] = useState<BackupStorage[]>([])
 
-  // ACME / DNS-01 & Monitoring Retention state
+  // ACME / DNS-01 & Monitoring / Audit Retention state
   const [acmeEmail, setAcmeEmail] = useState('')
   const [dnsProvider, setDnsProvider] = useState('none')
   const [cfToken, setCfToken] = useState('')
   const [retentionDays, setRetentionDays] = useState('7')
+  const [auditRetentionDays, setAuditRetentionDays] = useState('90')
 
   // S3 storage dialog
   const [s3Open, setS3Open] = useState(false)
@@ -70,6 +71,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
         setAcmeEmail(s.acme_email || '')
         setDnsProvider(s.dns01_provider || 'none')
         setRetentionDays(String(s.metrics_retention_days || 7))
+        setAuditRetentionDays(String(s.audit_retention_days ?? 90))
       }
       setStorages(stList)
     } catch {}
@@ -82,13 +84,17 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
   const handleSaveGateway = async (e: React.FormEvent) => {
     e.preventDefault()
     try {
+      const parsedAuditDays = Number(auditRetentionDays)
+      const normalizedAuditDays =
+        parsedAuditDays === 0 ? 0 : Math.max(7, Math.min(3650, parsedAuditDays || 90))
       await api.updateSystemSettings({
         acme_email: acmeEmail,
         dns01_provider: dnsProvider,
         cf_api_token: cfToken,
         metrics_retention_days: Math.max(1, Math.min(90, Number(retentionDays) || 7)),
+        audit_retention_days: normalizedAuditDays,
       })
-      toast.success(lang === 'zh' ? '系统与监控保留配置已保存生效' : 'Settings saved & applied')
+      toast.success(lang === 'zh' ? '系统与数据保留配置已保存生效' : 'Settings saved & applied')
       setCfToken('')
       await load()
     } catch (err: any) {
@@ -302,6 +308,39 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                     {lang === 'zh'
                       ? '超出保留天数的服务器、容器与应用历史指标将由后台每小时自动清理，保持 SQLite/PG 体积极轻量。'
                       : 'Host, container, and application metrics older than this threshold are automatically pruned hourly.'}
+                  </p>
+                </div>
+
+                <div className="pt-3 border-t border-border/60 space-y-2.5">
+                  <Label>{lang === 'zh' ? '审计日志保留天数（默认 90 天，填 0 表示永久保留）' : 'Audit Log Retention (days, default 90, 0 = forever)'}</Label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      className="w-24 font-mono"
+                      value={auditRetentionDays}
+                      onChange={(e) => setAuditRetentionDays(e.target.value)}
+                    />
+                    {[30, 90, 180, 365, 0].map((d) => (
+                      <button
+                        type="button"
+                        key={d}
+                        onClick={() => setAuditRetentionDays(String(d))}
+                        className={`rounded-md border px-2.5 py-1 text-xs font-mono cursor-pointer transition-colors ${
+                          auditRetentionDays === String(d)
+                            ? 'border-foreground bg-accent text-foreground'
+                            : 'border-border text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {d === 0 ? (lang === 'zh' ? '永久' : 'Forever') : `${d}${lang === 'zh' ? '天' : 'd'}`}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    {lang === 'zh'
+                      ? '超出保留天数的历史审计记录将自动定期清理（设为 0 则永久留存，超级管理员也可在审计日志页手动清理）。'
+                      : 'Audit entries older than this threshold are automatically pruned hourly (set 0 to retain indefinitely).'}
                   </p>
                 </div>
 

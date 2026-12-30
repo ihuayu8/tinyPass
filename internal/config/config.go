@@ -38,9 +38,11 @@ type Config struct {
 	AgentImage   string
 
 	// Agent-specific settings
-	ServerURL string
-	NodeToken string
-	NodeName  string
+	ServerURL     string
+	NodeToken     string
+	NodeName      string
+	SwarmMember   bool
+	ClusterNodeID string
 }
 
 // Load parses environment variables and ensures persistent directories & secret key exist.
@@ -85,9 +87,11 @@ func Load() (*Config, error) {
 		BuildWorkers: getEnvInt("TINYPASS_BUILD_WORKERS", 1),
 		PublicURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("TINYPASS_PUBLIC_URL")), "/"),
 		AgentImage:   getEnv("TINYPASS_AGENT_IMAGE", "huayu8/tinypass:latest"),
-		ServerURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("TINYPASS_SERVER_URL")), "/"),
-		NodeToken:    strings.TrimSpace(os.Getenv("TINYPASS_NODE_TOKEN")),
-		NodeName:     getEnv("TINYPASS_NODE_NAME", hostname),
+		ServerURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("TINYPASS_SERVER_URL")), "/"),
+		NodeToken:     strings.TrimSpace(os.Getenv("TINYPASS_NODE_TOKEN")),
+		NodeName:      getEnv("TINYPASS_NODE_NAME", hostname),
+		SwarmMember:   getEnvBool("TINYPASS_SWARM_MEMBER", false),
+		ClusterNodeID: strings.TrimSpace(os.Getenv("TINYPASS_CLUSTER_NODE_ID")),
 	}
 
 	if cfg.BuildWorkers < 1 {

@@ -122,6 +122,37 @@ func TestMCPStreamableHTTPLifecycle(t *testing.T) {
 		t.Fatalf("create_project failed: %s", rec.Body.String())
 	}
 
+	// 3b. Failing mutating call also records a failed MCP audit entry, and list_audit_logs returns both
+	rec, out = callRPC(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      31,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "create_project",
+			"arguments": map[string]any{},
+		},
+	})
+	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != true {
+		t.Fatalf("expected error result for empty project name: %s", rec.Body.String())
+	}
+
+	rec, out = callRPC(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      32,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "list_audit_logs",
+			"arguments": map[string]any{"source": "mcp", "limit": 10},
+		},
+	})
+	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != false {
+		t.Fatalf("list_audit_logs failed: %s", rec.Body.String())
+	}
+	auditPage, err := st.QueryAuditLogs(ctx, store.AuditLogFilter{Source: "mcp"})
+	if err != nil || auditPage.Total != 2 {
+		t.Fatalf("expected 2 mcp audit entries (1 success + 1 failed), got total=%d err=%v", auditPage.Total, err)
+	}
+
 	// 4. resources/read tinypass://overview
 	rec, out = callRPC(map[string]any{
 		"jsonrpc": "2.0",

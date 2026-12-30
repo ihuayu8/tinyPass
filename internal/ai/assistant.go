@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/mcp"
 	"github.com/tinypass/tinypass/internal/store"
 )
@@ -422,7 +423,9 @@ func (s *Service) runOpenAILoop(
 			})
 
 			start := time.Now()
-			res, callErr := s.mcpEngine.CallTool(ctx, u, tc.Name, parsedArgs)
+			toolMeta := auth.AuditMetaFromContext(ctx)
+			toolMeta.Source = "ai_assistant"
+			res, callErr := s.mcpEngine.CallTool(auth.WithAuditMeta(ctx, toolMeta), u, tc.Name, parsedArgs)
 			dur := time.Since(start).Milliseconds()
 
 			var resultText string
@@ -657,7 +660,9 @@ func (s *Service) runAnthropicLoop(
 			})
 
 			start := time.Now()
-			res, callErr := s.mcpEngine.CallTool(ctx, u, tc.Name, parsedArgs)
+			toolMeta := auth.AuditMetaFromContext(ctx)
+			toolMeta.Source = "ai_assistant"
+			res, callErr := s.mcpEngine.CallTool(auth.WithAuditMeta(ctx, toolMeta), u, tc.Name, parsedArgs)
 			dur := time.Since(start).Milliseconds()
 
 			var resultText string

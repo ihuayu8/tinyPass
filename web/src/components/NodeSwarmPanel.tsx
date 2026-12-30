@@ -73,7 +73,9 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
   const [error, setError] = useState<{ message: string; code?: string; canSelfUpdate?: boolean } | null>(null)
   const [busyKey, setBusyKey] = useState('')
   const [showTokens, setShowTokens] = useState(false)
+  const [joinIPMode, setJoinIPMode] = useState<'auto' | 'public' | 'private'>('auto')
   const [copiedKey, setCopiedKey] = useState('')
+  const [syncingAgents, setSyncingAgents] = useState(false)
 
   // Init Swarm dialog
   const [initOpen, setInitOpen] = useState(false)
@@ -138,6 +140,23 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
     setShowTokens(false)
     loadSwarm()
   }, [node.id, node.status, node.docker_available])
+
+  const handleSyncAgents = async () => {
+    setSyncingAgents(true)
+    try {
+      await api.syncSwarmAgents(node.id)
+      toast.success(
+        lang === 'zh'
+          ? '已下发 Swarm 全局节点 Agent 同步，成员节点将自动上线汇报监控'
+          : 'Swarm global node agent reconciled across cluster members',
+      )
+      await loadSwarm()
+    } catch (err: any) {
+      toast.error(err?.message || 'Sync Swarm agents failed')
+    } finally {
+      setSyncingAgents(false)
+    }
+  }
 
   const copyText = (key: string, text: string) => {
     navigator.clipboard.writeText(text)
@@ -297,7 +316,22 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
   if (!info) return null
 
   const isActive = info.local_node_state === 'active'
-  const defaultAdv = node.public_ip || (node.host_ip && node.host_ip !== '127.0.0.1' ? node.host_ip : '')
+  const defaultAdv = node.public_ip || node.system_info?.private_ip || (node.host_ip && node.host_ip !== '127.0.0.1' ? node.host_ip : '')
+  const publicAdv = info.public_advertise_addr || ''
+  const privateAdv = info.private_advertise_addr || ''
+  const hasBothAddrs = !!publicAdv && !!privateAdv && publicAdv !== privateAdv
+  const effectiveJoinAddr =
+    joinIPMode === 'public' && publicAdv
+      ? publicAdv
+      : joinIPMode === 'private' && privateAdv
+        ? privateAdv
+        : info.advertise_addr || publicAdv || privateAdv || '<MANAGER-IP>:2377'
+  const displayJoinWorkerCmd = info.worker_token
+    ? `docker swarm join --token ${info.worker_token} ${effectiveJoinAddr}`
+    : info.join_worker_cmd || ''
+  const displayJoinManagerCmd = info.manager_token
+    ? `docker swarm join --token ${info.manager_token} ${effectiveJoinAddr}`
+    : info.join_manager_cmd || ''
 
   return (
     <div className="space-y-4">
@@ -378,7 +412,13 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
             </>
           ) : (
             <>
-              {info.control_available && (info.join_worker_cmd || info.join_manager_cmd) && (
+              {info.control_available && info.swarm_nodes.length > 1 && (
+                <Button size="sm" variant="outline" onClick={handleSyncAgents} disabled={syncingAgents}>
+                  {syncingAgents ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Network className="h-3.5 w-3.5" />}
+                  {lang === 'zh' ? '同步节点 Agent' : 'Sync Member Agents'}
+                </Button>
+              )}
+              {info.control_available && (displayJoinWorkerCmd || displayJoinManagerCmd) && (
                 <Button size="sm" variant="outline" onClick={() => setShowTokens((v) => !v)}>
                   <KeyRound className="h-3.5 w-3.5" />
                   {showTokens
@@ -408,49 +448,95 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
 
       {/* Copyable Join Tokens panel (Manager only) */}
       {isActive && info.control_available && showTokens && (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          {info.join_worker_cmd && (
-            <div className="space-y-1.5 rounded-lg border border-border bg-black/40 p-3">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-medium text-emerald-400">
-                  {lang === 'zh' ? '作为 Worker 节点加入' : 'Join as Worker'}
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 px-2 text-[10px]"
-                  onClick={() => copyText('worker', info.join_worker_cmd!)}
-                >
-                  {copiedKey === 'worker' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                  {lang === 'zh' ? '复制' : 'Copy'}
-                </Button>
-              </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[10px] text-zinc-300">
-                {info.join_worker_cmd}
-              </pre>
+        <div className="space-y-3">
+          {info.loopback_advertise_warning && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-600 dark:text-amber-400">
+              <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                {lang === 'zh'
+                  ? `检测到该 Swarm 初始广播地址为回环地址 (127.0.0.1)，已自动将加入命令替换为可访问地址 ${effectiveJoinAddr}。若其他主机加入仍提示连接 127.0.0.1 失败，建议退出后指定公网或内网 IP 重新初始化 Swarm。`
+                  : `Swarm was originally initialized on loopback (127.0.0.1); join commands below have been rewritten to ${effectiveJoinAddr}. If remote nodes still fail to reach Raft, re-init Swarm with an explicit AdvertiseAddr.`}
+              </span>
             </div>
           )}
-          {info.join_manager_cmd && (
-            <div className="space-y-1.5 rounded-lg border border-border bg-black/40 p-3">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-medium text-amber-400">
-                  {lang === 'zh' ? '作为 Manager 管理节点加入' : 'Join as Manager'}
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 px-2 text-[10px]"
-                  onClick={() => copyText('manager', info.join_manager_cmd!)}
-                >
-                  {copiedKey === 'manager' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                  {lang === 'zh' ? '复制' : 'Copy'}
-                </Button>
-              </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[10px] text-zinc-300">
-                {info.join_manager_cmd}
-              </pre>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="font-mono text-muted-foreground">
+              {lang === 'zh' ? '控制节点接入地址：' : 'Manager endpoint: '}
+              <span className="font-semibold text-foreground">{effectiveJoinAddr}</span>
             </div>
-          )}
+            {hasBothAddrs && (
+              <div className="inline-flex rounded-lg border border-border bg-secondary/50 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setJoinIPMode('public')}
+                  className={`cursor-pointer rounded-md px-2.5 py-0.5 transition-colors ${
+                    (joinIPMode === 'public' || (joinIPMode === 'auto' && effectiveJoinAddr === publicAdv))
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {lang === 'zh' ? `公网 IP (${publicAdv.replace(':2377', '')})` : `Public (${publicAdv.replace(':2377', '')})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setJoinIPMode('private')}
+                  className={`cursor-pointer rounded-md px-2.5 py-0.5 transition-colors ${
+                    (joinIPMode === 'private' || (joinIPMode === 'auto' && effectiveJoinAddr === privateAdv && effectiveJoinAddr !== publicAdv))
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {lang === 'zh' ? `内网 IP (${privateAdv.replace(':2377', '')})` : `Private (${privateAdv.replace(':2377', '')})`}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            {displayJoinWorkerCmd && (
+              <div className="space-y-1.5 rounded-lg border border-border bg-black/40 p-3">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-emerald-400">
+                    {lang === 'zh' ? '作为 Worker 节点加入' : 'Join as Worker'}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-[10px]"
+                    onClick={() => copyText('worker', displayJoinWorkerCmd)}
+                  >
+                    {copiedKey === 'worker' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {lang === 'zh' ? '复制' : 'Copy'}
+                  </Button>
+                </div>
+                <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[10px] text-zinc-300">
+                  {displayJoinWorkerCmd}
+                </pre>
+              </div>
+            )}
+            {displayJoinManagerCmd && (
+              <div className="space-y-1.5 rounded-lg border border-border bg-black/40 p-3">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-amber-400">
+                    {lang === 'zh' ? '作为 Manager 管理节点加入' : 'Join as Manager'}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-[10px]"
+                    onClick={() => copyText('manager', displayJoinManagerCmd)}
+                  >
+                    {copiedKey === 'manager' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {lang === 'zh' ? '复制' : 'Copy'}
+                  </Button>
+                </div>
+                <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[10px] text-zinc-300">
+                  {displayJoinManagerCmd}
+                </pre>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

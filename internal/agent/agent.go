@@ -62,13 +62,15 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	// Proactively attach the agent container to any existing managed Swarm overlay network
 	// so the built-in edge reverse proxy can immediately dial Swarm service containers.
-	go func() {
-		nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		r.exec.Client().EnsureSelfConnectedToManagedNetworks(nCtx, r.cfg.NetworkName)
-	}()
+	if !r.cfg.SwarmMember {
+		go func() {
+			nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			r.exec.Client().EnsureSelfConnectedToManagedNetworks(nCtx, r.cfg.NetworkName)
+		}()
+	}
 
-	if r.cfg.EnableProxy && r.proxy != nil {
+	if r.cfg.EnableProxy && !r.cfg.SwarmMember && r.proxy != nil {
 		go func() {
 			if err := r.proxy.Start(ctx); err != nil {
 				r.logger.Error("agent reverse proxy stopped", "err", err)
@@ -117,6 +119,23 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 	headers.Set("Authorization", "Bearer "+r.cfg.NodeToken)
 	headers.Set(hub.HeaderAgentVersion, r.version)
 	headers.Set(hub.HeaderAgentCapabilities, strings.Join(hub.AgentCapabilities(), ","))
+	if r.cfg.SwarmMember {
+		headers.Set(hub.HeaderAgentRole, "swarm-member")
+		headers.Set(hub.HeaderClusterNodeID, r.cfg.ClusterNodeID)
+		infoCtx, infoCancel := context.WithTimeout(ctx, 5*time.Second)
+		if dinfo, err := r.exec.Client().Info(infoCtx); err == nil && dinfo != nil {
+			if swID := strings.TrimSpace(dinfo.Swarm.NodeID); swID != "" {
+				headers.Set(hub.HeaderSwarmNodeID, swID)
+			}
+			if hn := strings.TrimSpace(dinfo.Name); hn != "" {
+				headers.Set(hub.HeaderSwarmHostname, hn)
+			}
+		}
+		infoCancel()
+		if headers.Get(hub.HeaderSwarmHostname) == "" && r.cfg.NodeName != "" {
+			headers.Set(hub.HeaderSwarmHostname, r.cfg.NodeName)
+		}
+	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
@@ -237,6 +256,7 @@ func (r *Runner) sendHeartbeat(ctx context.Context, send func(hub.Envelope) erro
 	raw, _ := json.Marshal(hub.HeartbeatPayload{
 		AgentVersion:    r.version,
 		HostIP:          ip,
+		ServerURL:       r.cfg.ServerURL,
 		DockerAvailable: dockerAvail,
 		SystemInfo:      info,
 		Capabilities:    hub.AgentCapabilities(),
@@ -429,6 +449,33 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			return
 		}
 		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgEnsureSwarmAgent:
+		var req hub.EnsureSwarmAgentPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		aCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if req.Remove {
+			if err := r.exec.Client().RemoveSwarmNodeAgentService(aCtx, req.Spec.ServiceName); err != nil {
+				reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+				return
+			}
+			reply(hub.CommandResultPayload{OK: true})
+			return
+		}
+		if strings.TrimSpace(req.Spec.ServerURL) == "" {
+			req.Spec.ServerURL = r.cfg.ServerURL
+		}
+		changed, err := r.exec.Client().EnsureSwarmNodeAgentService(aCtx, req.Spec)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(map[string]any{"changed": changed})
+		reply(hub.CommandResultPayload{OK: true, Data: data})
 
 	case hub.MsgPruneNode:
 		res, err := r.exec.Client().SystemPrune(ctx)

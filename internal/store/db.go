@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -24,10 +26,11 @@ const (
 
 // Store wraps SQLite (default WAL) or PostgreSQL with encrypted secret helpers.
 type Store struct {
-	db      *sql.DB
-	dialect Dialect
-	cipher  *crypto.Cipher
-	writeMu sync.Mutex // serializes SQLite writes to eliminate SQLITE_BUSY under burst traffic
+	db         *sql.DB
+	dialect    Dialect
+	sqlitePath string
+	cipher     *crypto.Cipher
+	writeMu    sync.Mutex // serializes SQLite writes to eliminate SQLITE_BUSY under burst traffic
 }
 
 // Open connects to either SQLite (empty/sqlite:// DSN) or PostgreSQL (postgres:// DSN)
@@ -37,6 +40,7 @@ func Open(dsn, dataDir string, cipher *crypto.Cipher) (*Store, error) {
 		driverName string
 		connStr    string
 		dialect    Dialect
+		sqlitePath string
 	)
 
 	dsn = strings.TrimSpace(dsn)
@@ -51,9 +55,11 @@ func Open(dsn, dataDir string, cipher *crypto.Cipher) (*Store, error) {
 		if dsn != "" {
 			path = strings.TrimPrefix(dsn, "sqlite://")
 		}
-		if strings.Contains(path, "?") {
+		if idx := strings.Index(path, "?"); idx >= 0 {
+			sqlitePath = strings.TrimPrefix(path[:idx], "file:")
 			connStr = path
 		} else {
+			sqlitePath = strings.TrimPrefix(path, "file:")
 			connStr = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path)
 		}
 	}
@@ -77,9 +83,10 @@ func Open(dsn, dataDir string, cipher *crypto.Cipher) (*Store, error) {
 	}
 
 	s := &Store{
-		db:      db,
-		dialect: dialect,
-		cipher:  cipher,
+		db:         db,
+		dialect:    dialect,
+		sqlitePath: sqlitePath,
+		cipher:     cipher,
 	}
 
 	if err := s.migrate(context.Background()); err != nil {
@@ -98,6 +105,34 @@ func (s *Store) Dialect() Dialect {
 // Close closes the underlying database pool.
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// DBStats exposes database connection pool statistics for control-plane monitoring.
+func (s *Store) DBStats() sql.DBStats {
+	return s.db.Stats()
+}
+
+// PingLatencyMs measures a round-trip database ping in milliseconds.
+func (s *Store) PingLatencyMs(ctx context.Context) float64 {
+	start := time.Now()
+	if err := s.db.PingContext(ctx); err != nil {
+		return -1
+	}
+	return float64(time.Since(start).Microseconds()) / 1000.0
+}
+
+// DBFileSizeBytes returns the on-disk SQLite database + WAL file size (0 for PostgreSQL / in-memory).
+func (s *Store) DBFileSizeBytes() int64 {
+	if s.dialect != DialectSQLite || s.sqlitePath == "" || s.sqlitePath == ":memory:" {
+		return 0
+	}
+	var total int64
+	for _, p := range []string{s.sqlitePath, s.sqlitePath + "-wal", s.sqlitePath + "-shm"} {
+		if fi, err := os.Stat(p); err == nil {
+			total += fi.Size()
+		}
+	}
+	return total
 }
 
 // rebind converts '?' placeholders into '$1, $2, ...' for PostgreSQL.
@@ -180,11 +215,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			id TEXT PRIMARY KEY,
 			user_id TEXT NOT NULL,
 			user_email TEXT NOT NULL,
+			user_name TEXT NOT NULL DEFAULT '',
 			action TEXT NOT NULL,
 			resource_type TEXT NOT NULL,
 			resource_id TEXT NOT NULL,
+			resource_name TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'success',
+			source TEXT NOT NULL DEFAULT 'web',
 			detail_json TEXT NOT NULL DEFAULT '{}',
+			error_msg TEXT NOT NULL DEFAULT '',
 			ip TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
 			created_at BIGINT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC)`,
@@ -508,11 +549,21 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"services", "file_mounts_enc", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_secret_enc", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"},
+		{"audit_logs", "user_name", "TEXT NOT NULL DEFAULT ''"},
+		{"audit_logs", "resource_name", "TEXT NOT NULL DEFAULT ''"},
+		{"audit_logs", "status", "TEXT NOT NULL DEFAULT 'success'"},
+		{"audit_logs", "source", "TEXT NOT NULL DEFAULT 'web'"},
+		{"audit_logs", "error_msg", "TEXT NOT NULL DEFAULT ''"},
+		{"audit_logs", "user_agent", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, a := range alters {
 		s.ensureColumn(ctx, a.table, a.col, a.def)
 	}
 	_, _ = s.exec(ctx, `CREATE INDEX IF NOT EXISTS idx_services_webhook ON services(webhook_token)`)
+	_, _ = s.exec(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC)`)
+	_, _ = s.exec(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_logs_resource ON audit_logs(resource_type, resource_id, created_at DESC)`)
+	_, _ = s.exec(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id, created_at DESC)`)
+	_, _ = s.exec(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_logs_status ON audit_logs(status, created_at DESC)`)
 	return nil
 }
 

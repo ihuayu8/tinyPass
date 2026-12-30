@@ -2,12 +2,18 @@ package docker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/tinypass/tinypass/internal/netutil"
 )
 
 // SwarmNodeInfo represents a single member node inside a Docker Swarm cluster.
@@ -33,21 +39,24 @@ type SwarmNodeInfo struct {
 
 // SwarmClusterInfo captures Docker Swarm membership, join tokens, and member nodes for a host.
 type SwarmClusterInfo struct {
-	LocalNodeState   string          `json:"local_node_state"` // active | inactive | pending | error | locked
-	ControlAvailable bool            `json:"control_available"`
-	NodeID           string          `json:"node_id,omitempty"`
-	NodeAddr         string          `json:"node_addr,omitempty"`
-	ClusterID        string          `json:"cluster_id,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	Managers         int             `json:"managers"`
-	NodesCount       int             `json:"nodes_count"`
-	RemoteManagers   []string        `json:"remote_managers,omitempty"`
-	AdvertiseAddr    string          `json:"advertise_addr,omitempty"`
-	WorkerToken      string          `json:"worker_token,omitempty"`
-	ManagerToken     string          `json:"manager_token,omitempty"`
-	JoinWorkerCmd    string          `json:"join_worker_cmd,omitempty"`
-	JoinManagerCmd   string          `json:"join_manager_cmd,omitempty"`
-	SwarmNodes       []SwarmNodeInfo `json:"swarm_nodes"`
+	LocalNodeState           string          `json:"local_node_state"` // active | inactive | pending | error | locked
+	ControlAvailable         bool            `json:"control_available"`
+	NodeID                   string          `json:"node_id,omitempty"`
+	NodeAddr                 string          `json:"node_addr,omitempty"`
+	ClusterID                string          `json:"cluster_id,omitempty"`
+	Error                    string          `json:"error,omitempty"`
+	Managers                 int             `json:"managers"`
+	NodesCount               int             `json:"nodes_count"`
+	RemoteManagers           []string        `json:"remote_managers,omitempty"`
+	AdvertiseAddr            string          `json:"advertise_addr,omitempty"`
+	PublicAdvertiseAddr      string          `json:"public_advertise_addr,omitempty"`
+	PrivateAdvertiseAddr     string          `json:"private_advertise_addr,omitempty"`
+	LoopbackAdvertiseWarning bool            `json:"loopback_advertise_warning,omitempty"`
+	WorkerToken              string          `json:"worker_token,omitempty"`
+	ManagerToken             string          `json:"manager_token,omitempty"`
+	JoinWorkerCmd            string          `json:"join_worker_cmd,omitempty"`
+	JoinManagerCmd           string          `json:"join_manager_cmd,omitempty"`
+	SwarmNodes               []SwarmNodeInfo `json:"swarm_nodes"`
 }
 
 // SwarmActionRequest describes a Swarm cluster or member-node management operation.
@@ -113,13 +122,78 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 		}
 	}
 
+	rawAdv := ""
 	if len(out.RemoteManagers) > 0 {
-		out.AdvertiseAddr = out.RemoteManagers[0]
+		rawAdv = out.RemoteManagers[0]
 	} else if out.NodeAddr != "" {
-		out.AdvertiseAddr = out.NodeAddr + ":2377"
+		rawAdv = net.JoinHostPort(out.NodeAddr, "2377")
+	}
+	if rawAdv != "" && netutil.IsLoopbackOrUnspecified(rawAdv) {
+		out.LoopbackAdvertiseWarning = true
+	}
+
+	// Pick a non-loopback advertise address from RemoteManagers or NodeAddr first.
+	for _, rm := range out.RemoteManagers {
+		if !netutil.IsLoopbackOrUnspecified(rm) {
+			out.AdvertiseAddr = rm
+			break
+		}
+	}
+	if out.AdvertiseAddr == "" && out.NodeAddr != "" && !netutil.IsLoopbackOrUnspecified(out.NodeAddr) {
+		out.AdvertiseAddr = net.JoinHostPort(out.NodeAddr, "2377")
 	}
 
 	if state == "active" && sw.ControlAvailable {
+		if nodes, err := c.ListSwarmNodes(ctx, sw.NodeID); err == nil {
+			out.SwarmNodes = nodes
+			out.NodesCount = len(nodes)
+			mgrs := 0
+			for _, n := range nodes {
+				if n.Role == "manager" {
+					mgrs++
+				}
+			}
+			out.Managers = mgrs
+			if out.AdvertiseAddr == "" {
+				for _, n := range nodes {
+					if n.Role != "manager" {
+						continue
+					}
+					if n.ManagerAddr != "" && !netutil.IsLoopbackOrUnspecified(n.ManagerAddr) {
+						out.AdvertiseAddr = n.ManagerAddr
+						break
+					}
+					if n.Addr != "" && !netutil.IsLoopbackOrUnspecified(n.Addr) {
+						out.AdvertiseAddr = net.JoinHostPort(n.Addr, "2377")
+						break
+					}
+				}
+			}
+		}
+
+		// Record detected local non-loopback IP as private/public candidate so even
+		// Swarms initially bootstrapped on 127.0.0.1 never emit 127.0.0.1:2377.
+		if localIP := netutil.DetectLocalIP(); localIP != "" {
+			localAddr := net.JoinHostPort(localIP, "2377")
+			if netutil.PublicIP(localIP) != "" {
+				out.PublicAdvertiseAddr = localAddr
+			} else {
+				out.PrivateAdvertiseAddr = localAddr
+			}
+			if out.AdvertiseAddr == "" {
+				out.AdvertiseAddr = localAddr
+			}
+		}
+		if out.AdvertiseAddr != "" {
+			if host, _, err := net.SplitHostPort(out.AdvertiseAddr); err == nil {
+				if netutil.PublicIP(host) != "" && out.PublicAdvertiseAddr == "" {
+					out.PublicAdvertiseAddr = out.AdvertiseAddr
+				} else if netutil.PrivateIP(host) != "" && out.PrivateAdvertiseAddr == "" {
+					out.PrivateAdvertiseAddr = out.AdvertiseAddr
+				}
+			}
+		}
+
 		var swarmMeta struct {
 			ID         string `json:"ID"`
 			JoinTokens struct {
@@ -133,32 +207,28 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 			}
 			out.WorkerToken = swarmMeta.JoinTokens.Worker
 			out.ManagerToken = swarmMeta.JoinTokens.Manager
-			addr := out.AdvertiseAddr
-			if addr == "" {
-				addr = "<MANAGER-IP>:2377"
-			}
-			if out.WorkerToken != "" {
-				out.JoinWorkerCmd = fmt.Sprintf("docker swarm join --token %s %s", out.WorkerToken, addr)
-			}
-			if out.ManagerToken != "" {
-				out.JoinManagerCmd = fmt.Sprintf("docker swarm join --token %s %s", out.ManagerToken, addr)
-			}
-		}
-
-		if nodes, err := c.ListSwarmNodes(ctx, sw.NodeID); err == nil {
-			out.SwarmNodes = nodes
-			out.NodesCount = len(nodes)
-			mgrs := 0
-			for _, n := range nodes {
-				if n.Role == "manager" {
-					mgrs++
-				}
-			}
-			out.Managers = mgrs
+			out.RebuildJoinCommands()
 		}
 	}
 
 	return out, nil
+}
+
+// RebuildJoinCommands regenerates join_worker_cmd and join_manager_cmd from AdvertiseAddr and tokens.
+func (info *SwarmClusterInfo) RebuildJoinCommands() {
+	if info == nil {
+		return
+	}
+	addr := strings.TrimSpace(info.AdvertiseAddr)
+	if addr == "" || netutil.IsLoopbackOrUnspecified(addr) {
+		addr = "<MANAGER-IP>:2377"
+	}
+	if info.WorkerToken != "" {
+		info.JoinWorkerCmd = fmt.Sprintf("docker swarm join --token %s %s", info.WorkerToken, addr)
+	}
+	if info.ManagerToken != "" {
+		info.JoinManagerCmd = fmt.Sprintf("docker swarm join --token %s %s", info.ManagerToken, addr)
+	}
 }
 
 // ListSwarmNodes lists all member nodes visible from a Swarm manager.
@@ -251,7 +321,11 @@ func (c *Client) InitSwarm(ctx context.Context, advertiseAddr, listenAddr string
 	payload := map[string]any{
 		"ListenAddr": listenAddr,
 	}
-	if adv := strings.TrimSpace(advertiseAddr); adv != "" {
+	adv := strings.TrimSpace(advertiseAddr)
+	if adv == "" {
+		adv = netutil.DetectLocalIP()
+	}
+	if adv != "" {
 		payload["AdvertiseAddr"] = adv
 	}
 	return c.doJSON(ctx, http.MethodPost, "/swarm/init", payload, nil)
@@ -366,4 +440,157 @@ func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionReques
 	default:
 		return fmt.Errorf("unsupported swarm action %q", req.Action)
 	}
+}
+
+// SwarmNodeAgentSpec configures the automatic Swarm global-mode telemetry/migration agent
+// deployed across non-manager/unmanaged member nodes in a multi-node Docker Swarm cluster.
+type SwarmNodeAgentSpec struct {
+	ServiceName    string   `json:"service_name,omitempty"`
+	Image          string   `json:"image"`
+	ServerURL      string   `json:"server_url"`
+	Token          string   `json:"token"`
+	ClusterNodeID  string   `json:"cluster_node_id"`
+	ExcludeNodeIDs []string `json:"exclude_node_ids,omitempty"`
+}
+
+const DefaultSwarmNodeAgentServiceName = "tinypass-node-agent"
+
+func swarmAgentConfigHash(spec SwarmNodeAgentSpec, constraints []string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(strings.TrimSpace(spec.Image)))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.TrimSpace(spec.ServerURL)))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.TrimSpace(spec.Token)))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.TrimSpace(spec.ClusterNodeID)))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.Join(constraints, ",")))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// EnsureSwarmNodeAgentService idempotently deploys a Swarm global-mode lightweight tinyPass
+// agent onto every Swarm cluster member node not listed in ExcludeNodeIDs.
+func (c *Client) EnsureSwarmNodeAgentService(ctx context.Context, spec SwarmNodeAgentSpec) (bool, error) {
+	svcName := strings.TrimSpace(spec.ServiceName)
+	if svcName == "" {
+		svcName = DefaultSwarmNodeAgentServiceName
+	}
+	spec.Image = strings.TrimSpace(spec.Image)
+	spec.ServerURL = strings.TrimRight(strings.TrimSpace(spec.ServerURL), "/")
+	spec.Token = strings.TrimSpace(spec.Token)
+	spec.ClusterNodeID = strings.TrimSpace(spec.ClusterNodeID)
+	if spec.Image == "" || spec.ServerURL == "" || spec.Token == "" || spec.ClusterNodeID == "" {
+		return false, errors.New("image, server_url, token, and cluster_node_id are required")
+	}
+
+	seen := map[string]bool{}
+	constraints := make([]string, 0, len(spec.ExcludeNodeIDs))
+	for _, id := range spec.ExcludeNodeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		constraints = append(constraints, "node.id != "+id)
+	}
+	sort.Strings(constraints)
+	cfgHash := swarmAgentConfigHash(spec, constraints)
+
+	existing, inspectErr := c.InspectSwarmService(ctx, svcName)
+	if inspectErr == nil && existing != nil {
+		if labels, ok := existing.Spec["Labels"].(map[string]any); ok {
+			if prevHash, _ := labels["tinypass.agent_config_hash"].(string); prevHash == cfgHash {
+				return false, nil
+			}
+		}
+	}
+
+	buildPayload := func(useHostNet bool) map[string]any {
+		labels := map[string]string{
+			"tinypass.managed":           "true",
+			"tinypass.internal":          "swarm-agent",
+			"tinypass.cluster_node_id":   spec.ClusterNodeID,
+			"tinypass.agent_config_hash": cfgHash,
+		}
+		env := []string{
+			"TINYPASS_MODE=agent",
+			"TINYPASS_SWARM_MEMBER=true",
+			"TINYPASS_ENABLE_PROXY=false",
+			"TINYPASS_DATA_DIR=/tmp/tinypass-agent",
+			"TINYPASS_CLUSTER_NODE_ID=" + spec.ClusterNodeID,
+			"TINYPASS_SERVER_URL=" + spec.ServerURL,
+			"TINYPASS_NODE_TOKEN=" + spec.Token,
+		}
+		taskTemplate := map[string]any{
+			"ContainerSpec": map[string]any{
+				"Image":  spec.Image,
+				"Env":    env,
+				"Labels": labels,
+				"Mounts": []SwarmServiceMount{
+					{
+						Type:   "bind",
+						Source: "/var/run/docker.sock",
+						Target: "/var/run/docker.sock",
+					},
+				},
+			},
+			"RestartPolicy": map[string]any{
+				"Condition": "any",
+				"Delay":     int64(5 * time.Second),
+			},
+		}
+		if len(constraints) > 0 {
+			taskTemplate["Placement"] = map[string]any{
+				"Constraints": constraints,
+			}
+		}
+		if useHostNet {
+			taskTemplate["Networks"] = []map[string]any{
+				{"Target": "host"},
+			}
+		}
+		return map[string]any{
+			"Name":         svcName,
+			"Labels":       labels,
+			"TaskTemplate": taskTemplate,
+			"Mode": map[string]any{
+				"Global": map[string]any{},
+			},
+			"UpdateConfig": map[string]any{
+				"Parallelism": 2,
+				"Delay":       int64(2 * time.Second),
+				"Order":       "start-first",
+			},
+		}
+	}
+
+	apply := func(useHostNet bool) error {
+		payload := buildPayload(useHostNet)
+		if inspectErr == nil && existing != nil {
+			path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
+			return c.doSwarmJSON(ctx, http.MethodPost, path, payload, nil, nil)
+		}
+		return c.doSwarmJSON(ctx, http.MethodPost, "/services/create", payload, nil, nil)
+	}
+
+	if err := apply(true); err != nil {
+		// Fall back to default networking if host network attachment is disallowed on the daemon.
+		if err2 := apply(false); err2 != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// RemoveSwarmNodeAgentService deletes the automatic Swarm global node agent service if present.
+func (c *Client) RemoveSwarmNodeAgentService(ctx context.Context, serviceName string) error {
+	if strings.TrimSpace(serviceName) == "" {
+		serviceName = DefaultSwarmNodeAgentServiceName
+	}
+	err := c.RemoveSwarmService(ctx, serviceName)
+	if err != nil && isDockerNotFound(err) {
+		return nil
+	}
+	return err
 }

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -17,7 +18,37 @@ const CookieName = "tinypass_session"
 
 type contextKey string
 
-const userContextKey contextKey = "tinypass_user"
+const (
+	userContextKey      contextKey = "tinypass_user"
+	auditMetaContextKey contextKey = "tinypass_audit_meta"
+)
+
+// AuditMeta captures request origin details for audit logging.
+type AuditMeta struct {
+	Source    string // web | api_token | mcp | ai_assistant | webhook | system
+	TokenID   string
+	TokenName string
+	IP        string
+	UserAgent string
+}
+
+// WithAuditMeta attaches audit origin metadata to a context.
+func WithAuditMeta(ctx context.Context, meta AuditMeta) context.Context {
+	return context.WithValue(ctx, auditMetaContextKey, meta)
+}
+
+// AuditMetaFromContext returns audit origin metadata stored on the context.
+func AuditMetaFromContext(ctx context.Context) AuditMeta {
+	meta, _ := ctx.Value(auditMetaContextKey).(AuditMeta)
+	return meta
+}
+
+func requestIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
 
 // Claims holds JWT session payload.
 type Claims struct {
@@ -89,6 +120,16 @@ func (a *Service) ClearSession(w http.ResponseWriter) {
 
 // AuthenticateRequest resolves the user from Cookie JWT, Authorization Bearer JWT/API token, or ?token= (for SSE/WS).
 func (a *Service) AuthenticateRequest(r *http.Request) (*store.User, error) {
+	u, _, err := a.authenticateRequest(r)
+	return u, err
+}
+
+func (a *Service) authenticateRequest(r *http.Request) (*store.User, AuditMeta, error) {
+	meta := AuditMeta{
+		Source:    "web",
+		IP:        requestIP(r),
+		UserAgent: r.UserAgent(),
+	}
 	var raw string
 	if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
 		raw = c.Value
@@ -103,22 +144,25 @@ func (a *Service) AuthenticateRequest(r *http.Request) (*store.User, error) {
 		raw = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
 	if raw == "" {
-		return nil, errors.New("missing authentication credentials")
+		return nil, meta, errors.New("missing authentication credentials")
 	}
 
 	// API token path (prefixed with tp_)
 	if strings.HasPrefix(raw, "tp_") {
 		tok, u, err := a.store.LookupAPIToken(r.Context(), crypto.HashToken(raw))
 		if err != nil {
-			return nil, errors.New("invalid api token")
+			return nil, meta, errors.New("invalid api token")
 		}
 		if u.Disabled {
-			return nil, errors.New("account disabled")
+			return nil, meta, errors.New("account disabled")
 		}
 		if tok.ExpiresAt > 0 && time.Now().Unix() > tok.ExpiresAt {
-			return nil, errors.New("api token expired")
+			return nil, meta, errors.New("api token expired")
 		}
-		return u, nil
+		meta.Source = "api_token"
+		meta.TokenID = tok.ID
+		meta.TokenName = tok.Name
+		return u, meta, nil
 	}
 
 	// JWT path
@@ -130,22 +174,22 @@ func (a *Service) AuthenticateRequest(r *http.Request) (*store.User, error) {
 		return a.jwtSecret, nil
 	})
 	if err != nil || !parsed.Valid {
-		return nil, errors.New("invalid session token")
+		return nil, meta, errors.New("invalid session token")
 	}
 	u, err := a.store.GetUserByID(r.Context(), claims.UserID)
 	if err != nil {
-		return nil, errors.New("user not found")
+		return nil, meta, errors.New("user not found")
 	}
 	if u.Disabled {
-		return nil, errors.New("account disabled")
+		return nil, meta, errors.New("account disabled")
 	}
-	return u, nil
+	return u, meta, nil
 }
 
 // Middleware enforces authentication on protected routes.
 func (a *Service) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, err := a.AuthenticateRequest(r)
+		u, meta, err := a.authenticateRequest(r)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -153,6 +197,7 @@ func (a *Service) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), userContextKey, u)
+		ctx = WithAuditMeta(ctx, meta)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

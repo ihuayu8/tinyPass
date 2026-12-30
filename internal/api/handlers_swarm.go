@@ -12,6 +12,7 @@ import (
 
 	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/netutil"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -21,7 +22,8 @@ func (s *Server) handleInspectNodeSwarm(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	nodeID := chi.URLParam(r, "id")
-	if _, err := s.store.GetNodeByID(r.Context(), nodeID); errors.Is(err, store.ErrNotFound) {
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -32,6 +34,9 @@ func (s *Server) handleInspectNodeSwarm(w http.ResponseWriter, r *http.Request) 
 		writeMigrateErr(w, err)
 		return
 	}
+	enrichSwarmClusterInfo(info, node)
+	s.cacheSwarmClusterInfo(nodeID, info)
+	go s.reconcileSwarmMemberAgentsForNode(nodeID, info)
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -41,7 +46,8 @@ func (s *Server) handleSwarmInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID := chi.URLParam(r, "id")
-	if _, err := s.store.GetNodeByID(r.Context(), nodeID); errors.Is(err, store.ErrNotFound) {
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -50,18 +56,32 @@ func (s *Server) handleSwarmInit(w http.ResponseWriter, r *http.Request) {
 		ListenAddr    string `json:"listen_addr"`
 	}
 	_ = decodeJSON(r, &req)
+	adv := strings.TrimSpace(req.AdvertiseAddr)
+	if adv == "" && node != nil {
+		if pub := strings.TrimSpace(node.PublicIP()); pub != "" {
+			adv = pub
+		} else if priv := netutil.ReachableIP(node.SystemInfo.PrivateIP); priv != "" {
+			adv = priv
+		} else if hip := netutil.ReachableIP(node.HostIP); hip != "" {
+			adv = hip
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if err := s.hub.ExecuteNodeSwarmAction(ctx, nodeID, docker.SwarmActionRequest{
 		Action:        "init",
-		AdvertiseAddr: strings.TrimSpace(req.AdvertiseAddr),
+		AdvertiseAddr: adv,
 		ListenAddr:    strings.TrimSpace(req.ListenAddr),
 	}); err != nil {
 		writeMigrateErr(w, err)
 		return
 	}
-	s.audit(r, "swarm.init", "node", nodeID, map[string]any{"advertise_addr": req.AdvertiseAddr})
+	s.audit(r, "swarm.init", "node", nodeID, map[string]any{"advertise_addr": adv})
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if info != nil {
+		enrichSwarmClusterInfo(info, node)
+		s.cacheSwarmClusterInfo(nodeID, info)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "initialized", "swarm": info})
 }
 
@@ -71,7 +91,8 @@ func (s *Server) handleSwarmJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID := chi.URLParam(r, "id")
-	if _, err := s.store.GetNodeByID(r.Context(), nodeID); errors.Is(err, store.ErrNotFound) {
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -118,6 +139,7 @@ func (s *Server) handleSwarmJoin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "所选节点不是活跃的 Swarm Manager")
 			return
 		}
+		enrichSwarmClusterInfo(mgrSwarm, mgrNode)
 		if strings.EqualFold(strings.TrimSpace(req.Role), "manager") {
 			joinToken = mgrSwarm.ManagerToken
 		} else {
@@ -148,6 +170,13 @@ func (s *Server) handleSwarmJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "swarm.join", "node", nodeID, map[string]any{"remote_addrs": remoteAddrs, "manager_node_id": req.ManagerNodeID, "role": req.Role})
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if info != nil {
+		enrichSwarmClusterInfo(info, node)
+		s.cacheSwarmClusterInfo(nodeID, info)
+	}
+	if mgrID := strings.TrimSpace(req.ManagerNodeID); mgrID != "" {
+		go s.refreshSwarmClusterCacheForNode(mgrID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "joined", "swarm": info})
 }
 
@@ -158,7 +187,7 @@ func resolveReachableSwarmAddr(advertiseAddr string, mgrNode *store.Node) string
 		if err != nil {
 			host, port = adv, "2377"
 		}
-		if host != "" && host != "127.0.0.1" && host != "::1" && host != "0.0.0.0" {
+		if host != "" && !netutil.IsLoopbackOrUnspecified(host) {
 			return net.JoinHostPort(host, port)
 		}
 	}
@@ -166,11 +195,85 @@ func resolveReachableSwarmAddr(advertiseAddr string, mgrNode *store.Node) string
 		if pub := strings.TrimSpace(mgrNode.PublicIP()); pub != "" {
 			return net.JoinHostPort(pub, "2377")
 		}
-		if hip := strings.TrimSpace(mgrNode.HostIP); hip != "" && hip != "127.0.0.1" {
+		if hip := netutil.ReachableIP(mgrNode.HostIP); hip != "" {
 			return net.JoinHostPort(hip, "2377")
 		}
+		if priv := netutil.ReachableIP(mgrNode.SystemInfo.PrivateIP); priv != "" {
+			return net.JoinHostPort(priv, "2377")
+		}
 	}
-	return adv
+	if adv != "" && !netutil.IsLoopbackOrUnspecified(adv) {
+		return adv
+	}
+	return ""
+}
+
+// enrichSwarmClusterInfo guarantees Swarm advertise addresses and join commands never emit
+// loopback (127.0.0.1:2377), populating both public and private IP candidates when available.
+func enrichSwarmClusterInfo(info *docker.SwarmClusterInfo, node *store.Node) {
+	if info == nil {
+		return
+	}
+	if node != nil {
+		if pub := strings.TrimSpace(node.PublicIP()); pub != "" && info.PublicAdvertiseAddr == "" {
+			info.PublicAdvertiseAddr = net.JoinHostPort(pub, "2377")
+		}
+		if priv := netutil.PrivateIP(node.HostIP); priv != "" && info.PrivateAdvertiseAddr == "" {
+			info.PrivateAdvertiseAddr = net.JoinHostPort(priv, "2377")
+		}
+		if priv := netutil.PrivateIP(node.SystemInfo.PrivateIP); priv != "" && info.PrivateAdvertiseAddr == "" {
+			info.PrivateAdvertiseAddr = net.JoinHostPort(priv, "2377")
+		}
+	}
+
+	// Scan member manager addresses for any non-loopback public/private candidate.
+	for _, sn := range info.SwarmNodes {
+		if sn.Role != "manager" {
+			continue
+		}
+		for _, raw := range []string{sn.ManagerAddr, sn.Addr} {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			host, port, err := net.SplitHostPort(raw)
+			if err != nil {
+				host, port = raw, "2377"
+			}
+			if netutil.IsLoopbackOrUnspecified(host) {
+				continue
+			}
+			joined := net.JoinHostPort(host, port)
+			if netutil.PublicIP(host) != "" && info.PublicAdvertiseAddr == "" {
+				info.PublicAdvertiseAddr = joined
+			} else if netutil.PrivateIP(host) != "" && info.PrivateAdvertiseAddr == "" {
+				info.PrivateAdvertiseAddr = joined
+			}
+		}
+	}
+
+	// Ensure primary AdvertiseAddr is reachable (never loopback/0.0.0.0).
+	if info.AdvertiseAddr == "" || netutil.IsLoopbackOrUnspecified(info.AdvertiseAddr) {
+		if info.PublicAdvertiseAddr != "" {
+			info.AdvertiseAddr = info.PublicAdvertiseAddr
+		} else if info.PrivateAdvertiseAddr != "" {
+			info.AdvertiseAddr = info.PrivateAdvertiseAddr
+		} else {
+			info.AdvertiseAddr = resolveReachableSwarmAddr(info.AdvertiseAddr, node)
+		}
+	} else {
+		// If Swarm's own advertise address was a private IP and we also know the node's public IP,
+		// keep AdvertiseAddr reachable and surface both public/private options.
+		if host, port, err := net.SplitHostPort(info.AdvertiseAddr); err == nil {
+			if netutil.PublicIP(host) != "" && info.PublicAdvertiseAddr == "" {
+				info.PublicAdvertiseAddr = net.JoinHostPort(host, port)
+			} else if netutil.PrivateIP(host) != "" && info.PrivateAdvertiseAddr == "" {
+				info.PrivateAdvertiseAddr = net.JoinHostPort(host, port)
+			}
+		}
+	}
+
+	info.RebuildJoinCommands()
 }
 
 func (s *Server) handleSwarmLeave(w http.ResponseWriter, r *http.Request) {
@@ -196,6 +299,7 @@ func (s *Server) handleSwarmLeave(w http.ResponseWriter, r *http.Request) {
 		writeMigrateErr(w, err)
 		return
 	}
+	s.clearSwarmClusterCache(nodeID)
 	s.audit(r, "swarm.leave", "node", nodeID, map[string]any{"force": req.Force})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "left"})
 }
@@ -207,7 +311,8 @@ func (s *Server) handleSwarmUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := chi.URLParam(r, "id")
 	swarmNodeID := chi.URLParam(r, "swarmNodeId")
-	if _, err := s.store.GetNodeByID(r.Context(), nodeID); errors.Is(err, store.ErrNotFound) {
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -241,6 +346,10 @@ func (s *Server) handleSwarmUpdateNode(w http.ResponseWriter, r *http.Request) {
 		"update_labels": req.UpdateLabels,
 	})
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if info != nil {
+		enrichSwarmClusterInfo(info, node)
+		s.cacheSwarmClusterInfo(nodeID, info)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "swarm": info})
 }
 
@@ -251,7 +360,8 @@ func (s *Server) handleSwarmRemoveNode(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := chi.URLParam(r, "id")
 	swarmNodeID := chi.URLParam(r, "swarmNodeId")
-	if _, err := s.store.GetNodeByID(r.Context(), nodeID); errors.Is(err, store.ErrNotFound) {
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -268,5 +378,9 @@ func (s *Server) handleSwarmRemoveNode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "swarm.node_remove", "node", nodeID, map[string]any{"swarm_node_id": swarmNodeID, "force": force})
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
+	if info != nil {
+		enrichSwarmClusterInfo(info, node)
+		s.cacheSwarmClusterInfo(nodeID, info)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "removed", "swarm": info})
 }

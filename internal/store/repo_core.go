@@ -156,49 +156,6 @@ func (s *Store) DeleteAPIToken(ctx context.Context, id, userID string) error {
 	return err
 }
 
-// ---- Audit Logs ----
-
-func (s *Store) RecordAudit(ctx context.Context, a AuditLog) {
-	if a.ID == "" {
-		a.ID = NewID()
-	}
-	if a.CreatedAt == 0 {
-		a.CreatedAt = time.Now().Unix()
-	}
-	if a.DetailJSON == "" {
-		a.DetailJSON = "{}"
-	}
-	_, _ = s.exec(ctx,
-		`INSERT INTO audit_logs (id, user_id, user_email, action, resource_type, resource_id, detail_json, ip, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.UserID, a.UserEmail, a.Action, a.ResourceType, a.ResourceID, a.DetailJSON, a.IP, a.CreatedAt,
-	)
-}
-
-func (s *Store) ListAuditLogs(ctx context.Context, limit int) ([]AuditLog, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	rows, err := s.query(ctx,
-		`SELECT id, user_id, user_email, action, resource_type, resource_id, detail_json, ip, created_at
-		   FROM audit_logs ORDER BY created_at DESC LIMIT ?`,
-		limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]AuditLog, 0)
-	for rows.Next() {
-		var a AuditLog
-		if err := rows.Scan(&a.ID, &a.UserID, &a.UserEmail, &a.Action, &a.ResourceType, &a.ResourceID, &a.DetailJSON, &a.IP, &a.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
 // ---- Nodes (Multi-Server) ----
 
 func (s *Store) EnsureLocalNode(ctx context.Context, name, version string, info NodeSystemInfo, dockerAvail bool) (*Node, error) {

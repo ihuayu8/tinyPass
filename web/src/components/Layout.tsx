@@ -17,6 +17,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  ScrollText,
   Search,
   Server,
   Settings,
@@ -49,6 +50,7 @@ const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<{ c
   { to: '/alerts', key: 'nav.alerts', icon: Bell },
   { to: '/registries', key: 'nav.registries', icon: Container },
   { to: '/users', key: 'nav.users', icon: ShieldCheck },
+  { to: '/audit', key: 'nav.audit', icon: ScrollText },
   { to: '/settings', key: 'nav.settings', icon: Settings },
 ]
 
@@ -177,7 +179,7 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
           {t('nav.section')}
         </div>
         {navItems.map((item) => {
-          if ((item.to === '/users' || item.to === '/migrate') && user.global_role === 'member') return null
+          if ((item.to === '/users' || item.to === '/migrate' || item.to === '/audit') && user.global_role === 'member') return null
           const Icon = item.icon
           return (
             <NavLink
@@ -314,7 +316,9 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
               <Command.List className="max-h-[55dvh] overflow-y-auto p-2 text-xs sm:max-h-80">
                 <Command.Empty className="py-6 text-center text-muted-foreground">{t('nav.cmdEmpty')}</Command.Empty>
                 <Command.Group heading={t('nav.cmdNavGroup')} className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  {navItems.map((item) => (
+                  {navItems
+                    .filter((item) => !(user.global_role === 'member' && (item.to === '/users' || item.to === '/migrate' || item.to === '/audit')))
+                    .map((item) => (
                     <Command.Item
                       key={item.to}
                       onSelect={() => {

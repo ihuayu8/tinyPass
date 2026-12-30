@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -40,6 +42,7 @@ type Server struct {
 	mcpHTTP     *mcp.HTTPServer
 	aiSvc        *ai.Service
 	agentUpdates *agentUpdateTracker
+	topology     *clusterTopologyState
 	webFS        fs.FS
 	logger       *slog.Logger
 	lookupIP     domainLookup
@@ -59,30 +62,105 @@ func NewServer(
 	logger *slog.Logger,
 ) *Server {
 	mcpEng := mcp.NewEngine(cfg, version, st, h, q, mon, logger)
-	return &Server{
-		cfg:         cfg,
-		version:     version,
-		store:       st,
-		auth:        authSvc,
-		hub:         h,
-		queue:       q,
-		monitor:     mon,
-		backup:      bkp,
-		proxyEngine: proxyEng,
-		mcpEngine:   mcpEng,
-		mcpHTTP:     mcp.NewHTTPServer(mcpEng),
+	srv := &Server{
+		cfg:          cfg,
+		version:      version,
+		store:        st,
+		auth:         authSvc,
+		hub:          h,
+		queue:        q,
+		monitor:      mon,
+		backup:       bkp,
+		proxyEngine:  proxyEng,
+		mcpEngine:    mcpEng,
+		mcpHTTP:      mcp.NewHTTPServer(mcpEng),
 		aiSvc:        ai.NewService(st, mcpEng),
 		agentUpdates: newAgentUpdateTracker(),
+		topology:     newClusterTopologyState(),
 		webFS:        webFS,
 		logger:       logger,
 		lookupIP:     net.DefaultResolver.LookupNetIP,
 	}
+	if mon != nil && mon.ControlPlane() != nil {
+		mon.ControlPlane().SetStatsProvider(func() monitor.ControlPlaneSubsystemStats {
+			var dbStats monitor.ControlPlaneSubsystemStats
+			if st != nil {
+				ds := st.DBStats()
+				pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				pingMs := st.PingLatencyMs(pCtx)
+				cancel()
+				dbStats.DBDialect = string(st.Dialect())
+				dbStats.DBOpenConns = ds.OpenConnections
+				dbStats.DBInUse = ds.InUse
+				dbStats.DBIdle = ds.Idle
+				dbStats.DBWaitCount = ds.WaitCount
+				dbStats.DBWaitMs = float64(ds.WaitDuration.Microseconds()) / 1000.0
+				dbStats.DBPingMs = pingMs
+				dbStats.DBSizeBytes = st.DBFileSizeBytes()
+			}
+			if h != nil {
+				dbStats.ClusterAgentsCount, dbStats.SwarmMembersCount = h.AgentCounts()
+			}
+			dbStats.SSESubscribers = mon.SubscriberCount()
+			if cfg != nil {
+				dbStats.ProxyEnabled = cfg.EnableProxy
+				dbStats.DataDir = cfg.DataDir
+			}
+			return dbStats
+		})
+	}
+	return srv
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (s *Server) controlPlaneTelemetryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.observePanelURL(r)
+
+		path := r.URL.Path
+		isAPI := strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/mcp")
+		if !isAPI || monitor.IsStreamingPath(path) || s.monitor == nil || s.monitor.ControlPlane() == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		cp := s.monitor.ControlPlane()
+		cp.TrackInflight(1)
+		start := time.Now()
+		cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			cp.TrackInflight(-1)
+			latencyMs := float64(time.Since(start).Microseconds()) / 1000.0
+			cp.RecordAPIRequest(r.Method, path, cw.status, latencyMs)
+		}()
+		next.ServeHTTP(cw, r)
+	})
 }
 
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
+	r.Use(s.controlPlaneTelemetryMiddleware)
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8080"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
@@ -150,6 +228,9 @@ func (s *Server) Router() http.Handler {
 			r.Post("/tokens", s.handleCreateToken)
 			r.Delete("/tokens/{id}", s.handleDeleteToken)
 			r.Get("/audit", s.handleListAuditLogs)
+			r.Get("/audit/stats", s.handleGetAuditStats)
+			r.Get("/audit/export", s.handleExportAuditLogs)
+			r.Delete("/audit/prune", s.handlePruneAuditLogs)
 
 			// Private Container Registries
 			r.Get("/registries", s.handleListRegistries)
@@ -177,10 +258,13 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/{id}/swarm/init", s.handleSwarmInit)
 			r.Post("/nodes/{id}/swarm/join", s.handleSwarmJoin)
 			r.Post("/nodes/{id}/swarm/leave", s.handleSwarmLeave)
+			r.Post("/nodes/{id}/swarm/sync-agents", s.handleSyncSwarmAgents)
 			r.Patch("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmUpdateNode)
 			r.Delete("/nodes/{id}/swarm/nodes/{swarmNodeId}", s.handleSwarmRemoveNode)
 
-			// Host application migration (import docker run / compose / swarm workloads)
+			// Host & cluster-wide application migration (import docker run / compose / swarm workloads)
+			r.Get("/migrate/scan", s.handleDiscoverAllMigrateApps)
+			r.Post("/migrate/import", s.handleImportAllMigrateApps)
 			r.Get("/nodes/{id}/migrate/scan", s.handleDiscoverMigrateApps)
 			r.Post("/nodes/{id}/migrate/import", s.handleImportMigrateApps)
 
@@ -222,6 +306,10 @@ func (s *Server) Router() http.Handler {
 			// 3-Tier Monitoring & Alerts
 			r.Get("/monitoring/live", s.handleMonitoringLive)
 			r.Get("/monitoring/stream", s.handleMonitoringStream)
+			r.Get("/monitoring/servers", s.handleListMonitorServers)
+			r.Get("/monitoring/servers/{serverId}", s.handleGetMonitorServer)
+			r.Get("/monitoring/services", s.handleServiceMonitoring)
+			r.Get("/monitoring/control-plane", s.handleControlPlaneMonitoring)
 			r.Get("/monitoring/hosts/{nodeId}", s.handleHostMetrics)
 			r.Get("/monitoring/containers", s.handleContainerMetrics)
 			r.Get("/monitoring/apps", s.handleAppMetrics)
@@ -305,20 +393,89 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func (s *Server) audit(r *http.Request, action, resourceType, resourceID string, detail map[string]any) {
-	u := auth.UserFromContext(r.Context())
-	uid, email := "system", "system"
-	if u != nil {
-		uid, email = u.ID, u.Email
+func inferAuditResourceName(detail map[string]any) string {
+	for _, key := range []string{"resource_name", "name", "host", "email", "filename", "template", "tool"} {
+		if raw, ok := detail[key]; ok {
+			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
 	}
-	raw, _ := json.Marshal(detail)
-	s.store.RecordAudit(r.Context(), store.AuditLog{
-		UserID:       uid,
-		UserEmail:    email,
+	return ""
+}
+
+func (s *Server) audit(r *http.Request, action, resourceType, resourceID string, detail map[string]any) {
+	s.auditEvent(r, store.AuditLog{
 		Action:       action,
 		ResourceType: resourceType,
 		ResourceID:   resourceID,
-		DetailJSON:   string(raw),
-		IP:           clientIP(r),
-	})
+		Status:       "success",
+	}, detail)
+}
+
+func (s *Server) auditEvent(r *http.Request, entry store.AuditLog, detail map[string]any) {
+	u := auth.UserFromContext(r.Context())
+	meta := auth.AuditMetaFromContext(r.Context())
+
+	if entry.UserID == "" {
+		if u != nil {
+			entry.UserID = u.ID
+			if entry.UserEmail == "" {
+				entry.UserEmail = u.Email
+			}
+			if entry.UserName == "" {
+				entry.UserName = u.Name
+			}
+		} else {
+			entry.UserID = "system"
+			if entry.UserEmail == "" {
+				entry.UserEmail = "system"
+			}
+		}
+	}
+	if entry.Status == "" {
+		entry.Status = "success"
+	}
+	if entry.Source == "" {
+		if meta.Source != "" {
+			entry.Source = meta.Source
+		} else {
+			entry.Source = "web"
+		}
+	}
+	if entry.IP == "" {
+		entry.IP = clientIP(r)
+	}
+	if entry.UserAgent == "" {
+		entry.UserAgent = r.UserAgent()
+	}
+
+	var payload map[string]any
+	if len(detail) > 0 {
+		payload = make(map[string]any, len(detail)+1)
+		for k, v := range detail {
+			payload[k] = v
+		}
+	}
+	if meta.TokenName != "" {
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		if _, exists := payload["api_token"]; !exists {
+			payload["api_token"] = meta.TokenName
+		}
+	}
+	if entry.ResourceName == "" && payload != nil {
+		entry.ResourceName = inferAuditResourceName(payload)
+	}
+	if entry.DetailJSON == "" {
+		if len(payload) > 0 {
+			raw, _ := json.Marshal(payload)
+			entry.DetailJSON = string(raw)
+		} else {
+			entry.DetailJSON = "{}"
+		}
+	}
+
+	s.store.RecordAudit(r.Context(), entry)
 }

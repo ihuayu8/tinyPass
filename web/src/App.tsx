@@ -11,8 +11,10 @@ import { ProjectsPage } from '@/pages/ProjectsPage'
 import { ProjectDetailPage } from '@/pages/ProjectDetailPage'
 import { ServiceDetailPage } from '@/pages/ServiceDetailPage'
 import { MonitoringPage } from '@/pages/MonitoringPage'
+import { ServerMonitoringDetailPage } from '@/pages/ServerMonitoringDetailPage'
 import { AlertsPage } from '@/pages/AlertsPage'
 import { UsersPage } from '@/pages/UsersPage'
+import { AuditLogsPage } from '@/pages/AuditLogsPage'
 import { RegistriesPage } from '@/pages/RegistriesPage'
 import { TemplatesPage } from '@/pages/TemplatesPage'
 import { MigratePage } from '@/pages/MigratePage'
@@ -89,9 +91,11 @@ function AppRoutes() {
             <Route path="/migrate" element={<MigratePage />} />
             <Route path="/services/:id" element={<ServiceDetailPage />} />
             <Route path="/monitoring" element={<MonitoringPage />} />
+            <Route path="/monitoring/servers/:serverId" element={<ServerMonitoringDetailPage />} />
             <Route path="/alerts" element={<AlertsPage />} />
             <Route path="/registries" element={<RegistriesPage />} />
             <Route path="/users" element={<UsersPage />} />
+            <Route path="/audit" element={<AuditLogsPage user={user} />} />
             <Route path="/settings" element={<SettingsPage user={user} onUserUpdate={refreshUser} />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>

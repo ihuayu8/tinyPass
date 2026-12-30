@@ -23,15 +23,77 @@ export interface AuditLog {
   id: string
   user_id: string
   user_email: string
+  user_name: string
   action: string
   resource_type: string
   resource_id: string
+  resource_name: string
+  status: 'success' | 'failed' | 'denied' | string
+  source: 'web' | 'api_token' | 'mcp' | 'ai_assistant' | 'webhook' | 'system' | string
   detail_json: string
+  error_msg: string
   ip: string
+  user_agent: string
   created_at: number
 }
 
+export interface AuditLogFilter {
+  q?: string
+  action?: string
+  category?: string
+  resource_type?: string
+  resource_id?: string
+  user_id?: string
+  user_email?: string
+  status?: string
+  source?: string
+  from?: number
+  to?: number
+  page?: number
+  page_size?: number
+}
+
+export interface AuditLogPage {
+  items: AuditLog[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+}
+
+export interface AuditBucketCount {
+  key: string
+  count: number
+}
+
+export interface AuditActorSummary {
+  user_id: string
+  user_email: string
+  user_name: string
+  count: number
+}
+
+export interface AuditStats {
+  total: number
+  last_24h: number
+  failed_24h: number
+  active_actors_24h: number
+  retention_days: number
+  by_status: AuditBucketCount[]
+  by_source: AuditBucketCount[]
+  by_resource_type: AuditBucketCount[]
+  top_actions: AuditBucketCount[]
+  top_actors: AuditActorSummary[]
+  distinct_actions: string[]
+}
+
 export interface NodeSystemInfo {
+  public_ip?: string
+  private_ip?: string
+  hostname?: string
+  swarm_node_id?: string
+  swarm_cluster_id?: string
+  swarm_role?: string
   os: string
   platform: string
   kernel: string
@@ -72,6 +134,8 @@ export interface ContainerMetric {
   container_id: string
   container_name: string
   image?: string
+  swarm_service?: string
+  compose_project?: string
   ts_sec: number
   granularity: string
   cpu_pct: number
@@ -133,12 +197,186 @@ export interface UptimeCheck {
   error_msg: string
 }
 
+export interface ControlPlaneInfo {
+  version: string
+  go_version: string
+  os: string
+  arch: string
+  num_cpu: number
+  pid: number
+  started_at: number
+  uptime_sec: number
+  db_dialect: string
+  db_size_bytes: number
+  proxy_enabled: boolean
+  data_dir: string
+}
+
+export interface ControlPlaneMetric {
+  ts_sec: number
+  process_cpu_pct: number
+  process_rss_bytes: number
+  process_rss_mb: number
+  heap_alloc_mb: number
+  heap_inuse_mb: number
+  heap_sys_mb: number
+  sys_mem_mb: number
+  stack_inuse_mb: number
+  goroutines: number
+  gc_num: number
+  gc_pause_ms: number
+  gc_cpu_pct: number
+  open_fds: number
+  uptime_sec: number
+  api_req_count: number
+  api_rps: number
+  api_2xx: number
+  api_4xx: number
+  api_5xx: number
+  api_err_rate_pct: number
+  api_latency_avg_ms: number
+  api_latency_p50_ms: number
+  api_latency_p95_ms: number
+  api_latency_p99_ms: number
+  api_inflight: number
+  db_open_conns: number
+  db_in_use: number
+  db_idle: number
+  db_wait_count: number
+  db_ping_ms: number
+  db_size_bytes: number
+  cluster_agents_online: number
+  swarm_members_online: number
+  ws_agents_total: number
+  sse_subscribers: number
+}
+
+export interface ControlPlaneSample {
+  method: string
+  path: string
+  status: number
+  latency_ms: number
+  ts_sec: number
+}
+
+export interface ControlPlaneMonitoringResponse {
+  info: ControlPlaneInfo
+  current?: ControlPlaneMetric
+  series: ControlPlaneMetric[]
+  api_samples: ControlPlaneSample[]
+  proxy: {
+    series: AppMetric[]
+    uptime: UptimeCheck[]
+    samples: RequestSample[]
+    domains: Domain[]
+  }
+}
+
+export interface ServerMonitorItem {
+  id: string
+  display_name: string
+  cluster_id: string
+  cluster_name: string
+  node_name: string
+  mode: 'local' | 'remote' | 'swarm_member' | string
+  is_swarm_cluster: boolean
+  swarm_node_id?: string
+  swarm_role?: string
+  swarm_leader?: boolean
+  swarm_availability?: string
+  swarm_state?: string
+  status: 'online' | 'offline' | 'degraded' | string
+  agent_status: 'online' | 'deploying' | 'offline' | string
+  agent_error?: string
+  agent_version?: string
+  host_ip?: string
+  public_ip?: string
+  private_ip?: string
+  system_info: NodeSystemInfo
+  docker_available: boolean
+  last_seen_at: number
+  live_metrics?: HostMetric
+  container_count: number
+  running_containers: number
+}
+
+export interface ServerMonitorSummary {
+  total: number
+  online: number
+  total_cores: number
+  total_mem_bytes: number
+  used_mem_bytes: number
+  total_disk_bytes: number
+  used_disk_bytes: number
+  avg_cpu_pct: number
+  avg_mem_pct: number
+  avg_disk_pct: number
+  total_net_rx_bps: number
+  total_net_tx_bps: number
+  containers_total: number
+  containers_running: number
+}
+
+export interface ServiceContainerItem extends ContainerMetric {
+  server_id: string
+  server_name: string
+}
+
+export interface ServiceMonitorGroup {
+  key: string
+  service_id?: string
+  service_name: string
+  project_id?: string
+  project_name?: string
+  node_id?: string
+  node_name?: string
+  managed: boolean
+  service_type: string
+  image?: string
+  status: string
+  desired_replicas: number
+  running_containers: number
+  total_containers: number
+  cpu_pct: number
+  mem_bytes: number
+  mem_limit_bytes: number
+  mem_pct: number
+  net_rx_bps: number
+  net_tx_bps: number
+  block_read_bps: number
+  block_write_bps: number
+  pids: number
+  restart_count: number
+  containers: ServiceContainerItem[]
+}
+
+export interface ServiceMonitorSummary {
+  services_total: number
+  services_running: number
+  containers_total: number
+  containers_running: number
+  total_cpu_pct: number
+  total_mem_bytes: number
+  total_net_rx_bps: number
+  total_net_tx_bps: number
+}
+
+export interface ScannedNodeSummary {
+  id: string
+  cluster_id: string
+  display_name: string
+  status: 'ok' | 'offline' | 'error' | string
+  app_count: number
+  error?: string
+}
+
 export interface LiveSnapshot {
   ts_sec: number
   hosts: Record<string, HostMetric>
   containers: ContainerMetric[]
   apps: AppMetric[]
   samples: RequestSample[]
+  control_plane?: ControlPlaneMetric
 }
 
 export interface NodeItem {
@@ -157,6 +395,16 @@ export interface NodeItem {
   last_seen_at: number
   created_at: number
   live_metrics?: HostMetric
+  cluster_metrics?: HostMetric
+  cluster_node_count?: number
+  cluster_online_nodes?: number
+  cluster_sampled_nodes?: number
+  cluster_cpu_cores?: number
+  cluster_mem_total_bytes?: number
+  swarm_active?: boolean
+  swarm_role?: string
+  swarm_cluster_id?: string
+  cluster_members?: ServerMonitorItem[]
   container_count: number
   running_containers: number
   service_count?: number
@@ -194,6 +442,9 @@ export interface SwarmClusterInfo {
   nodes_count: number
   remote_managers?: string[]
   advertise_addr?: string
+  public_advertise_addr?: string
+  private_advertise_addr?: string
+  loopback_advertise_warning?: boolean
   worker_token?: string
   manager_token?: string
   join_worker_cmd?: string
@@ -481,6 +732,7 @@ export interface SystemSettings {
   cf_token_set: boolean
   template_feed: string
   metrics_retention_days: number
+  audit_retention_days: number
 }
 
 export interface OverviewResponse {
@@ -615,6 +867,10 @@ export interface DiscoveredApp {
   restart_policy?: string
   custom_labels?: Record<string, string>
   warnings?: string[]
+  source_node_id?: string
+  source_node_name?: string
+  source_member_id?: string
+  source_member_name?: string
 }
 
 export interface MigrateImportResult {
@@ -711,6 +967,7 @@ export const api = {
     dns01_provider?: string
     cf_api_token?: string
     metrics_retention_days?: number
+    audit_retention_days?: number
   }) =>
     request<{ status: string }>('/api/v1/system/settings', { method: 'PATCH', body: JSON.stringify(body) }),
   listTemplates: (feedUrl?: string) =>
@@ -841,10 +1098,31 @@ export const api = {
       `/api/v1/nodes/${nodeId}/swarm/nodes/${swarmNodeId}${force ? '?force=true' : ''}`,
       { method: 'DELETE' },
     ),
+  syncSwarmAgents: (nodeId: string) =>
+    request<{ status: string; swarm?: SwarmClusterInfo; member_agents?: any[] }>(
+      `/api/v1/nodes/${nodeId}/swarm/sync-agents`,
+      { method: 'POST' },
+    ),
   scanMigrateApps: (nodeId: string) =>
-    request<{ node_id: string; apps: DiscoveredApp[] }>(`/api/v1/nodes/${nodeId}/migrate/scan`),
+    request<{ node_id: string; apps: DiscoveredApp[]; scanned_nodes?: ScannedNodeSummary[] }>(`/api/v1/nodes/${nodeId}/migrate/scan`),
+  scanAllMigrateApps: (nodeId?: string) => {
+    const qs = nodeId && nodeId !== '__all__' && nodeId !== 'all' ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+    return request<{ scope: string; node_id?: string; apps: DiscoveredApp[]; scanned_nodes?: ScannedNodeSummary[] }>(
+      `/api/v1/migrate/scan${qs}`,
+    )
+  },
   importMigrateApps: (nodeId: string, body: { project_id: string; remove_original?: boolean; items: { key: string; name?: string }[] }) =>
     request<{ project_id: string; node_id: string; results: MigrateImportResult[] }>(`/api/v1/nodes/${nodeId}/migrate/import`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  importAllMigrateApps: (body: {
+    project_id: string
+    target_node_id?: string
+    remove_original?: boolean
+    items: { key: string; name?: string; source_node_id?: string; source_member_id?: string }[]
+  }) =>
+    request<{ project_id: string; node_id: string; results: MigrateImportResult[] }>('/api/v1/migrate/import', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -909,15 +1187,39 @@ export const api = {
 
   // Monitoring
   monitoringLive: () => request<LiveSnapshot>('/api/v1/monitoring/live'),
-  hostMetrics: (nodeId: string, range = '1h') =>
-    request<{ node_id: string; points: HostMetric[] }>(`/api/v1/monitoring/hosts/${nodeId}?range=${range}`),
-  containerMetrics: (params?: { node_id?: string; service_id?: string; container_id?: string; range?: string }) => {
+  listMonitorServers: () =>
+    request<{ servers: ServerMonitorItem[]; summary: ServerMonitorSummary }>('/api/v1/monitoring/servers'),
+  getMonitorServer: (serverId: string, range = '1h') =>
+    request<{ server: ServerMonitorItem; points: HostMetric[]; containers: ContainerMetric[] }>(
+      `/api/v1/monitoring/servers/${encodeURIComponent(serverId)}?range=${encodeURIComponent(range)}`,
+    ),
+  serviceMonitoring: (params?: { node_id?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.node_id && params.node_id !== '__all__') qs.set('node_id', params.node_id)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ services: ServiceMonitorGroup[]; summary: ServiceMonitorSummary }>(
+      `/api/v1/monitoring/services${suffix}`,
+    )
+  },
+  controlPlaneMonitoring: (range = '1h') =>
+    request<ControlPlaneMonitoringResponse>(`/api/v1/monitoring/control-plane?range=${encodeURIComponent(range)}`),
+  hostMetrics: (nodeId: string, range = '1h', scope?: 'node' | 'cluster') => {
+    const qs = new URLSearchParams({ range })
+    if (scope) qs.set('scope', scope)
+    return request<{ node_id: string; scope?: string; points: HostMetric[] }>(
+      `/api/v1/monitoring/hosts/${encodeURIComponent(nodeId)}?${qs.toString()}`,
+    )
+  },
+  containerMetrics: (params?: { node_id?: string; service_id?: string; container_id?: string; range?: string; scope?: 'node' | 'cluster' }) => {
     const qs = new URLSearchParams()
     if (params?.node_id) qs.set('node_id', params.node_id)
     if (params?.service_id) qs.set('service_id', params.service_id)
     if (params?.container_id) qs.set('container_id', params.container_id)
     if (params?.range) qs.set('range', params.range)
-    return request<{ containers: ContainerMetric[]; series: ContainerMetric[] }>(`/api/v1/monitoring/containers?${qs.toString()}`)
+    if (params?.scope) qs.set('scope', params.scope)
+    return request<{ containers: ContainerMetric[]; series: ContainerMetric[]; server_names?: Record<string, string> }>(
+      `/api/v1/monitoring/containers?${qs.toString()}`,
+    )
   },
   appMetrics: (params?: { service_id?: string; range?: string }) => {
     const qs = new URLSearchParams()
@@ -951,7 +1253,46 @@ export const api = {
   createToken: (body: { name: string; expires_in_days?: number }) =>
     request<{ token: APIToken; plaintext: string }>('/api/v1/tokens', { method: 'POST', body: JSON.stringify(body) }),
   deleteToken: (id: string) => request<{ status: string }>(`/api/v1/tokens/${id}`, { method: 'DELETE' }),
-  listAuditLogs: () => request<AuditLog[]>('/api/v1/audit'),
+  listAuditLogs: (params?: AuditLogFilter) => {
+    const qs = new URLSearchParams()
+    if (params?.q) qs.set('q', params.q)
+    if (params?.action) qs.set('action', params.action)
+    if (params?.category && params.category !== 'all') qs.set('category', params.category)
+    if (params?.resource_type && params.resource_type !== 'all') qs.set('resource_type', params.resource_type)
+    if (params?.resource_id) qs.set('resource_id', params.resource_id)
+    if (params?.user_id) qs.set('user_id', params.user_id)
+    if (params?.user_email) qs.set('user_email', params.user_email)
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.source && params.source !== 'all') qs.set('source', params.source)
+    if (params?.from && params.from > 0) qs.set('from', String(params.from))
+    if (params?.to && params.to > 0) qs.set('to', String(params.to))
+    if (params?.page && params.page > 0) qs.set('page', String(params.page))
+    if (params?.page_size && params.page_size > 0) qs.set('page_size', String(params.page_size))
+    const queryStr = qs.toString()
+    return request<AuditLogPage>(queryStr ? `/api/v1/audit?${queryStr}` : '/api/v1/audit')
+  },
+  getAuditStats: () => request<AuditStats>('/api/v1/audit/stats'),
+  getAuditExportUrl: (params?: AuditLogFilter & { format?: 'csv' | 'json' }) => {
+    const qs = new URLSearchParams()
+    qs.set('format', params?.format || 'csv')
+    if (params?.q) qs.set('q', params.q)
+    if (params?.action) qs.set('action', params.action)
+    if (params?.category && params.category !== 'all') qs.set('category', params.category)
+    if (params?.resource_type && params.resource_type !== 'all') qs.set('resource_type', params.resource_type)
+    if (params?.resource_id) qs.set('resource_id', params.resource_id)
+    if (params?.user_id) qs.set('user_id', params.user_id)
+    if (params?.user_email) qs.set('user_email', params.user_email)
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.source && params.source !== 'all') qs.set('source', params.source)
+    if (params?.from && params.from > 0) qs.set('from', String(params.from))
+    if (params?.to && params.to > 0) qs.set('to', String(params.to))
+    return `/api/v1/audit/export?${qs.toString()}`
+  },
+  pruneAuditLogs: (days?: number) =>
+    request<{ deleted: number; retention_days: number }>(
+      days ? `/api/v1/audit/prune?days=${days}` : '/api/v1/audit/prune',
+      { method: 'DELETE' },
+    ),
 
   // External MCP & In-page AI Assistant
   getMCPInfo: () => request<MCPInfo>('/api/v1/mcp/info'),

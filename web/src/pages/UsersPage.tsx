@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Copy, Key, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react'
-import { api, type APIToken, type AuditLog, type User } from '@/lib/api'
+import { ArrowUpRight, Copy, Key, Plus, ScrollText, ShieldCheck, Trash2, UserPlus } from 'lucide-react'
+import { api, type APIToken, type User } from '@/lib/api'
 import { formatDateTime, formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label } from '@/components/ui/primitives'
+import { AuditLogsPanel } from '@/components/AuditLogsPanel'
 import {
   Dialog,
   DialogContent,
@@ -34,7 +36,7 @@ export function UsersPage() {
   const { lang, t } = useI18n()
   const [users, setUsers] = useState<User[]>([])
   const [tokens, setTokens] = useState<APIToken[]>([])
-  const [audits, setAudits] = useState<AuditLog[]>([])
+  const [auditTotal, setAuditTotal] = useState<number>(0)
 
   const [userOpen, setUserOpen] = useState(false)
   const [uName, setUName] = useState('')
@@ -47,10 +49,14 @@ export function UsersPage() {
 
   const load = async () => {
     try {
-      const [u, tList, a] = await Promise.all([api.listUsers(), api.listTokens(), api.listAuditLogs()])
+      const [u, tList, a] = await Promise.all([
+        api.listUsers(),
+        api.listTokens(),
+        api.listAuditLogs({ page: 1, page_size: 1 }),
+      ])
       setUsers(u)
       setTokens(tList)
-      setAudits(a)
+      setAuditTotal(a.total)
     } catch {}
   }
 
@@ -175,7 +181,9 @@ export function UsersPage() {
           <TabsTrigger value="tokens">
             <Key className="h-3.5 w-3.5" /> {t('users.tabTokens')} ({tokens.length})
           </TabsTrigger>
-          <TabsTrigger value="audit">{t('users.tabAudit')} ({audits.length})</TabsTrigger>
+          <TabsTrigger value="audit">
+            <ScrollText className="h-3.5 w-3.5" /> {t('users.tabAudit')} ({auditTotal})
+          </TabsTrigger>
         </TabsList>
 
         <TabsContent value="users">
@@ -290,33 +298,16 @@ export function UsersPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="audit">
-          <Card>
-            <CardContent className="pt-5">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t('common.time')}</TableHead>
-                    <TableHead>{t('users.colActor')}</TableHead>
-                    <TableHead>{t('users.colAction')}</TableHead>
-                    <TableHead>{t('users.colResource')}</TableHead>
-                    <TableHead>IP</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {audits.map((a) => (
-                    <TableRow key={a.id} className="font-mono">
-                      <TableCell className="text-muted-foreground">{formatDateTime(a.created_at, lang)}</TableCell>
-                      <TableCell>{a.user_email}</TableCell>
-                      <TableCell><Badge variant="outline">{a.action}</Badge></TableCell>
-                      <TableCell className="text-muted-foreground">{a.resource_type}:{a.resource_id.slice(-8)}</TableCell>
-                      <TableCell className="text-muted-foreground">{a.ip}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
+        <TabsContent value="audit" className="space-y-3">
+          <div className="flex items-center justify-end">
+            <Button asChild variant="outline" size="sm">
+              <Link to="/audit">
+                {t('audit.openCenter')}
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </Link>
+            </Button>
+          </div>
+          <AuditLogsPanel compact showExportInline />
         </TabsContent>
       </Tabs>
     </div>

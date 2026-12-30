@@ -43,24 +43,85 @@ type AuditLog struct {
 	ID           string `json:"id"`
 	UserID       string `json:"user_id"`
 	UserEmail    string `json:"user_email"`
+	UserName     string `json:"user_name"`
 	Action       string `json:"action"`
 	ResourceType string `json:"resource_type"`
 	ResourceID   string `json:"resource_id"`
+	ResourceName string `json:"resource_name"`
+	Status       string `json:"status"` // success | failed | denied
+	Source       string `json:"source"` // web | api_token | mcp | ai_assistant | webhook | system
 	DetailJSON   string `json:"detail_json"`
+	ErrorMsg     string `json:"error_msg"`
 	IP           string `json:"ip"`
+	UserAgent    string `json:"user_agent"`
 	CreatedAt    int64  `json:"created_at"`
 }
 
+type AuditLogFilter struct {
+	Query        string
+	Action       string
+	Category     string
+	ResourceType string
+	ResourceID   string
+	UserID       string
+	UserEmail    string
+	Status       string
+	Source       string
+	From         int64
+	To           int64
+	Page         int
+	PageSize     int
+}
+
+type AuditLogPage struct {
+	Items      []AuditLog `json:"items"`
+	Total      int64      `json:"total"`
+	Page       int        `json:"page"`
+	PageSize   int        `json:"page_size"`
+	TotalPages int        `json:"total_pages"`
+}
+
+type AuditBucketCount struct {
+	Key   string `json:"key"`
+	Count int64  `json:"count"`
+}
+
+type AuditActorSummary struct {
+	UserID    string `json:"user_id"`
+	UserEmail string `json:"user_email"`
+	UserName  string `json:"user_name"`
+	Count     int64  `json:"count"`
+}
+
+type AuditStats struct {
+	Total           int64               `json:"total"`
+	Last24h         int64               `json:"last_24h"`
+	Failed24h       int64               `json:"failed_24h"`
+	ActiveActors24h int64               `json:"active_actors_24h"`
+	RetentionDays   int                 `json:"retention_days"`
+	ByStatus        []AuditBucketCount  `json:"by_status"`
+	BySource        []AuditBucketCount  `json:"by_source"`
+	ByResourceType  []AuditBucketCount  `json:"by_resource_type"`
+	TopActions      []AuditBucketCount  `json:"top_actions"`
+	TopActors       []AuditActorSummary `json:"top_actors"`
+	DistinctActions []string            `json:"distinct_actions"`
+}
+
 type NodeSystemInfo struct {
-	PublicIP      string `json:"public_ip,omitempty"`
-	OS            string `json:"os"`
-	Platform      string `json:"platform"`
-	Kernel        string `json:"kernel"`
-	Arch          string `json:"arch"`
-	CPUCores      int    `json:"cpu_cores"`
-	MemTotalBytes uint64 `json:"mem_total_bytes"`
-	DockerVersion string `json:"docker_version"`
-	UptimeSec     uint64 `json:"uptime_sec"`
+	PublicIP       string `json:"public_ip,omitempty"`
+	PrivateIP      string `json:"private_ip,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
+	SwarmNodeID    string `json:"swarm_node_id,omitempty"`
+	SwarmClusterID string `json:"swarm_cluster_id,omitempty"`
+	SwarmRole      string `json:"swarm_role,omitempty"`
+	OS             string `json:"os"`
+	Platform       string `json:"platform"`
+	Kernel         string `json:"kernel"`
+	Arch           string `json:"arch"`
+	CPUCores       int    `json:"cpu_cores"`
+	MemTotalBytes  uint64 `json:"mem_total_bytes"`
+	DockerVersion  string `json:"docker_version"`
+	UptimeSec      uint64 `json:"uptime_sec"`
 }
 
 type Node struct {
@@ -273,25 +334,27 @@ type HostMetric struct {
 }
 
 type ContainerMetric struct {
-	NodeID        string  `json:"node_id"`
-	ServiceID     string  `json:"service_id"`
-	ContainerID   string  `json:"container_id"`
-	ContainerName string  `json:"container_name"`
-	Image         string  `json:"image,omitempty"`
-	Timestamp     int64   `json:"ts_sec"`
-	Granularity   string  `json:"granularity"`
-	CPUPct        float64 `json:"cpu_pct"`
-	MemBytes      uint64  `json:"mem_bytes"`
-	MemLimitBytes uint64  `json:"mem_limit_bytes"`
-	MemPct        float64 `json:"mem_pct"`
-	NetRxBps      float64 `json:"net_rx_bps"`
-	NetTxBps      float64 `json:"net_tx_bps"`
-	BlockReadBps  float64 `json:"block_read_bps"`
-	BlockWriteBps float64 `json:"block_write_bps"`
-	PIDs          uint64  `json:"pids"`
-	Status        string  `json:"status"`
-	Health        string  `json:"health,omitempty"`
-	RestartCount  int     `json:"restart_count"`
+	NodeID         string  `json:"node_id"`
+	ServiceID      string  `json:"service_id"`
+	ContainerID    string  `json:"container_id"`
+	ContainerName  string  `json:"container_name"`
+	Image          string  `json:"image,omitempty"`
+	SwarmService   string  `json:"swarm_service,omitempty"`
+	ComposeProject string  `json:"compose_project,omitempty"`
+	Timestamp      int64   `json:"ts_sec"`
+	Granularity    string  `json:"granularity"`
+	CPUPct         float64 `json:"cpu_pct"`
+	MemBytes       uint64  `json:"mem_bytes"`
+	MemLimitBytes  uint64  `json:"mem_limit_bytes"`
+	MemPct         float64 `json:"mem_pct"`
+	NetRxBps       float64 `json:"net_rx_bps"`
+	NetTxBps       float64 `json:"net_tx_bps"`
+	BlockReadBps   float64 `json:"block_read_bps"`
+	BlockWriteBps  float64 `json:"block_write_bps"`
+	PIDs           uint64  `json:"pids"`
+	Status         string  `json:"status"`
+	Health         string  `json:"health,omitempty"`
+	RestartCount   int     `json:"restart_count"`
 }
 
 type AppMetric struct {

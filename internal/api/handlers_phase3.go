@@ -138,10 +138,12 @@ func (s *Server) handleDeleteBackupStorage(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusForbidden, "admin permission required")
 		return
 	}
-	if err := s.store.DeleteBackupStorage(r.Context(), chi.URLParam(r, "id")); err != nil {
+	id := chi.URLParam(r, "id")
+	if err := s.store.DeleteBackupStorage(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "backup_storage.delete", "backup_storage", id, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -176,7 +178,7 @@ func (s *Server) handleCreateBackupPolicy(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "backup_policy.create", "service", sv.ID, map[string]any{"interval_hours": req.IntervalHours})
+	s.audit(r, "backup_policy.create", "service", sv.ID, map[string]any{"name": sv.Name, "interval_hours": req.IntervalHours})
 	writeJSON(w, http.StatusCreated, req)
 }
 
@@ -192,10 +194,12 @@ func (s *Server) handleToggleBackupPolicy(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.ToggleBackupPolicy(r.Context(), chi.URLParam(r, "id"), req.Enabled); err != nil {
+	id := chi.URLParam(r, "id")
+	if err := s.store.ToggleBackupPolicy(r.Context(), id, req.Enabled); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "backup_policy.toggle", "backup_policy", id, map[string]any{"enabled": req.Enabled})
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": req.Enabled})
 }
 
@@ -204,10 +208,12 @@ func (s *Server) handleDeleteBackupPolicy(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusForbidden, "admin permission required")
 		return
 	}
-	if err := s.store.DeleteBackupPolicy(r.Context(), chi.URLParam(r, "id")); err != nil {
+	id := chi.URLParam(r, "id")
+	if err := s.store.DeleteBackupPolicy(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "backup_policy.delete", "backup_policy", id, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -242,7 +248,7 @@ func (s *Server) handleRunBackupNow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "backup.run", "service", sv.ID, map[string]any{"record_id": rec.ID, "size": rec.SizeBytes})
+	s.audit(r, "backup.run", "service", sv.ID, map[string]any{"name": sv.Name, "record_id": rec.ID, "size": rec.SizeBytes})
 	writeJSON(w, http.StatusCreated, rec)
 }
 
@@ -262,7 +268,11 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "backup.restore", "service", rec.ServiceID, map[string]any{"record_id": rec.ID})
+	detail := map[string]any{"record_id": rec.ID, "filename": rec.Filename}
+	if sv != nil {
+		detail["name"] = sv.Name
+	}
+	s.audit(r, "backup.restore", "service", rec.ServiceID, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 }
 
@@ -276,7 +286,9 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", rec.Filename))
 	if err := backup.CopyToWriter(rec.LocalPath, w); err != nil {
 		writeErr(w, http.StatusNotFound, "local backup file unavailable")
+		return
 	}
+	s.audit(r, "backup.download", "backup_record", rec.ID, map[string]any{"service_id": rec.ServiceID, "filename": rec.Filename})
 }
 
 // ---- One-Click Template Store ----
@@ -459,6 +471,10 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.VerifyTOTP(fullUser.TOTPSecret, req.Code) {
+		s.auditEvent(r, store.AuditLog{
+			Action: "auth.2fa.enable", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+			Status: "failed", ErrorMsg: "invalid 6-digit verification code",
+		}, nil)
 		writeErr(w, http.StatusBadRequest, "invalid 6-digit verification code")
 		return
 	}
@@ -466,7 +482,7 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "auth.2fa.enable", "user", u.ID, nil)
+	s.audit(r, "auth.2fa.enable", "user", u.ID, map[string]any{"email": u.Email})
 	writeJSON(w, http.StatusOK, map[string]bool{"totp_enabled": true})
 }
 
@@ -485,6 +501,10 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if fullUser.TOTPEnabled && !auth.VerifyTOTP(fullUser.TOTPSecret, req.Code) {
+		s.auditEvent(r, store.AuditLog{
+			Action: "auth.2fa.disable", ResourceType: "user", ResourceID: u.ID, ResourceName: u.Email,
+			Status: "failed", ErrorMsg: "invalid 6-digit code",
+		}, nil)
 		writeErr(w, http.StatusBadRequest, "invalid 6-digit code")
 		return
 	}
@@ -492,7 +512,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "auth.2fa.disable", "user", u.ID, nil)
+	s.audit(r, "auth.2fa.disable", "user", u.ID, map[string]any{"email": u.Email})
 	writeJSON(w, http.StatusOK, map[string]bool{"totp_enabled": false})
 }
 
@@ -521,6 +541,7 @@ func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request)
 			retDays = v
 		}
 	}
+	auditRetDays := s.store.GetAuditRetentionDays(r.Context())
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":                s.version,
@@ -538,6 +559,7 @@ func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request)
 		"cf_token_set":           all["cf_api_token"] != "",
 		"template_feed":          all["template_feed_url"],
 		"metrics_retention_days": retDays,
+		"audit_retention_days":   auditRetDays,
 	})
 }
 
@@ -552,6 +574,7 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		CFAPIToken           string `json:"cf_api_token"`
 		TemplateFeed         string `json:"template_feed"`
 		MetricsRetentionDays int    `json:"metrics_retention_days"`
+		AuditRetentionDays   *int   `json:"audit_retention_days"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -570,6 +593,12 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	if req.MetricsRetentionDays >= 1 && req.MetricsRetentionDays <= 90 {
 		_ = s.store.SetSetting(r.Context(), "metrics_retention_days", strconv.Itoa(req.MetricsRetentionDays))
 	}
+	if req.AuditRetentionDays != nil {
+		d := *req.AuditRetentionDays
+		if d == 0 || (d >= 7 && d <= 3650) {
+			_ = s.store.SetSetting(r.Context(), "audit_retention_days", strconv.Itoa(d))
+		}
+	}
 	all := s.store.GetAllSettings(r.Context())
 	if s.proxyEngine != nil {
 		s.proxyEngine.ConfigureACME(all["acme_email"], all["dns01_provider"], all["cf_api_token"])
@@ -579,6 +608,7 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	s.audit(r, "system.settings.update", "system", "global", map[string]any{
 		"dns01_provider":         all["dns01_provider"],
 		"metrics_retention_days": all["metrics_retention_days"],
+		"audit_retention_days":   s.store.GetAuditRetentionDays(r.Context()),
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }

@@ -403,3 +403,71 @@ func TestResolveRoutableContainerIP_HostNetworkModePrefersGwBridge(t *testing.T)
 		t.Fatalf("expected docker_gwbridge IP 172.18.0.9 in host mode, got %q", ip)
 	}
 }
+
+func TestEnsureSwarmNodeAgentService_CreateNoopAndRemove(t *testing.T) {
+	var createdPayload map[string]any
+	createCalls := 0
+	removeCalls := 0
+	var storedLabels map[string]any
+
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/"+apiVersion+"/services/"+DefaultSwarmNodeAgentServiceName:
+			if createdPayload == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ID":      "svc-agent-1",
+				"Version": map[string]any{"Index": 3},
+				"Spec": map[string]any{
+					"Labels": storedLabels,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/services/create":
+			createCalls++
+			_ = json.NewDecoder(r.Body).Decode(&createdPayload)
+			storedLabels, _ = createdPayload["Labels"].(map[string]any)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ID": "svc-agent-1"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/"+apiVersion+"/services/"+DefaultSwarmNodeAgentServiceName:
+			removeCalls++
+			createdPayload = nil
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	spec := SwarmNodeAgentSpec{
+		Image:          "huayu8/tinypass:latest",
+		ServerURL:      "https://panel.example.com",
+		Token:          "secret-token",
+		ClusterNodeID:  "cluster-1",
+		ExcludeNodeIDs: []string{"mgr-self-id"},
+	}
+
+	changed, err := c.EnsureSwarmNodeAgentService(context.Background(), spec)
+	if err != nil || !changed || createCalls != 1 {
+		t.Fatalf("first EnsureSwarmNodeAgentService failed: changed=%v calls=%d err=%v", changed, createCalls, err)
+	}
+	mode, _ := createdPayload["Mode"].(map[string]any)
+	if _, isGlobal := mode["Global"]; !isGlobal {
+		t.Fatalf("expected Global Swarm mode, got %+v", mode)
+	}
+	tt, _ := createdPayload["TaskTemplate"].(map[string]any)
+	pl, _ := tt["Placement"].(map[string]any)
+	constraints, _ := pl["Constraints"].([]any)
+	if len(constraints) != 1 || constraints[0] != "node.id != mgr-self-id" {
+		t.Fatalf("expected manager exclusion constraint, got %+v", constraints)
+	}
+
+	// Second call with identical spec must be a no-op
+	changed, err = c.EnsureSwarmNodeAgentService(context.Background(), spec)
+	if err != nil || changed || createCalls != 1 {
+		t.Fatalf("expected idempotent no-op on second call, got changed=%v calls=%d err=%v", changed, createCalls, err)
+	}
+
+	if err := c.RemoveSwarmNodeAgentService(context.Background(), ""); err != nil || removeCalls != 1 {
+		t.Fatalf("RemoveSwarmNodeAgentService failed: calls=%d err=%v", removeCalls, err)
+	}
+}

@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Rocket,
   RotateCcw,
+  ScrollText,
   Server,
   Settings,
   Square,
@@ -39,6 +40,7 @@ import { ServiceOverviewTab } from '@/components/ServiceOverviewTab'
 import { ServiceMonitoringTab } from '@/components/ServiceMonitoringTab'
 import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
 import { ServiceConfigTab } from '@/components/ServiceConfigTab'
+import { AuditLogsPanel } from '@/components/AuditLogsPanel'
 
 export function ServiceDetailPage() {
   const { id = '' } = useParams()
@@ -284,6 +286,9 @@ export function ServiceDetailPage() {
           <TabsTrigger value="config">
             <Settings className="h-3.5 w-3.5" /> {t('svc.tabConfig')}
           </TabsTrigger>
+          <TabsTrigger value="audit">
+            <ScrollText className="h-3.5 w-3.5" /> {lang === 'zh' ? '审计记录' : 'Audit'}
+          </TabsTrigger>
         </TabsList>
 
         <TabsContent value="overview">
@@ -465,6 +470,10 @@ export function ServiceDetailPage() {
             onReload={loadAll}
             onDeploy={handleDeploy}
           />
+        </TabsContent>
+
+        <TabsContent value="audit">
+          <AuditLogsPanel lockedResourceType="service" lockedResourceId={svc.id} compact />
         </TabsContent>
       </Tabs>
     </div>
