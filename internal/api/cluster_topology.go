@@ -59,11 +59,9 @@ func (s *Server) StartBackgroundTasks(ctx context.Context) {
 					s.hub.SyncSwarmEdgeIngress(pCtx, clusterNodeID, upstreams, httpPort, httpsPort)
 				}
 			}
-			// A Swarm worker edge forwarder just came online: re-arm pending HTTPS certificates
-			// whose DNS may point to this worker node.
-			if s.proxyEngine != nil && clusterNodeID == s.hub.LocalNodeID() {
-				s.proxyEngine.RetryPendingCertificates()
-			}
+			// A Swarm worker edge forwarder just came online: cancel sleeping ACME backoff
+			// and immediately retry pending HTTPS certificates for this cluster (local or remote).
+			_ = s.hub.SyncNodeRoutesWithTLSRetry(pCtx, clusterNodeID, nil, true)
 		})
 	}
 	go func() {

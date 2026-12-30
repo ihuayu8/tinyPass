@@ -261,15 +261,21 @@ func (s *Server) handleCheckDomainDNS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if host, check := s.validateDomainBindingDetailed(w, r, svc.NodeID, domain.Host, false); host != "" {
 		if domain.HTTPSEnabled && domain.TLSStatus != "active" {
-			if s.proxyEngine != nil && s.hub != nil && domain.NodeID == s.hub.LocalNodeID() {
-				s.proxyEngine.RetryPendingCertificates()
+			if s.hub != nil {
+				go func(nodeID, domainHost string) {
+					rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_ = s.hub.SyncNodeRoutesWithTLSRetry(rCtx, nodeID, []string{domainHost}, false)
+				}(domain.NodeID, domain.Host)
 			}
 			if s.monitor != nil {
 				go func() {
-					time.Sleep(6 * time.Second)
-					cCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					defer cancel()
-					s.monitor.RefreshDomainCertificates(cCtx)
+					for _, delay := range []time.Duration{5 * time.Second, 14 * time.Second} {
+						time.Sleep(delay)
+						cCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						s.monitor.RefreshDomainCertificates(cCtx)
+						cancel()
+					}
 				}()
 			}
 		}
@@ -284,4 +290,44 @@ func (s *Server) handleCheckDomainDNS(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
+}
+
+// handleRetryDomainTLS cancels any sleeping ACME backoff for the domain on its owning node
+// (and peer cluster nodes) and immediately starts a fresh certificate issuance attempt.
+func (s *Server) handleRetryDomainTLS(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	domain, err := s.store.GetDomainByID(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	svc, err := s.store.GetServiceByID(r.Context(), domain.ServiceID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, svc.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	if !domain.HTTPSEnabled {
+		writeErr(w, http.StatusBadRequest, "该域名未启用自动 HTTPS")
+		return
+	}
+	_ = s.store.UpdateDomainTLSWithError(r.Context(), domain.ID, "pending", 0, "")
+	if s.hub != nil {
+		_ = s.hub.SyncNodeRoutesWithTLSRetry(r.Context(), domain.NodeID, []string{domain.Host}, false)
+	}
+	if s.monitor != nil {
+		go func() {
+			for _, delay := range []time.Duration{4 * time.Second, 10 * time.Second, 20 * time.Second} {
+				time.Sleep(delay)
+				cCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				s.monitor.RefreshDomainCertificates(cCtx)
+				cancel()
+			}
+		}()
+	}
+	s.audit(r, "domain.tls.retry", "domain", domain.ID, map[string]any{"host": domain.Host, "service_id": svc.ID})
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "retrying", "host": domain.Host})
 }

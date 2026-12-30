@@ -327,6 +327,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			force_https BOOLEAN NOT NULL DEFAULT TRUE,
 			tls_status TEXT NOT NULL DEFAULT 'none',
 			tls_expires_at BIGINT NOT NULL DEFAULT 0,
+			tls_error TEXT NOT NULL DEFAULT '',
 			custom_headers_json TEXT NOT NULL DEFAULT '{}',
 			created_at BIGINT NOT NULL,
 			updated_at BIGINT NOT NULL
@@ -547,6 +548,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"services", "healthcheck_interval", "INTEGER NOT NULL DEFAULT 30"},
 		{"services", "custom_labels_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"services", "file_mounts_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"domains", "tls_error", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_secret_enc", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"},
 		{"audit_logs", "user_name", "TEXT NOT NULL DEFAULT ''"},

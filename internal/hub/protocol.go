@@ -91,11 +91,25 @@ type EnsureSwarmAgentPayload struct {
 	Spec   docker.SwarmNodeAgentSpec `json:"spec"`
 }
 
+type DomainTLSReport struct {
+	Host      string `json:"host"`
+	Status    string `json:"status"` // pending | active | expiring | error
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type ACMEConfigPayload struct {
+	Email         string `json:"email,omitempty"`
+	DNS01Provider string `json:"dns01_provider,omitempty"`
+	CFAPIToken    string `json:"cf_api_token,omitempty"`
+}
+
 type MetricsBatchPayload struct {
 	Host       *store.HostMetric       `json:"host,omitempty"`
 	Containers []store.ContainerMetric `json:"containers,omitempty"`
 	Apps       []store.AppMetric       `json:"apps,omitempty"`
 	Samples    []store.RequestSample   `json:"samples,omitempty"`
+	DomainTLS  []DomainTLSReport       `json:"domain_tls,omitempty"`
 }
 
 type EdgeIngressPayload struct {
@@ -120,7 +134,10 @@ type ProxyRouteSpec struct {
 }
 
 type SyncRoutesPayload struct {
-	Routes []ProxyRouteSpec `json:"routes"`
+	Routes       []ProxyRouteSpec   `json:"routes"`
+	ACME         *ACMEConfigPayload `json:"acme,omitempty"`
+	RetryHosts   []string           `json:"retry_hosts,omitempty"`
+	RetryPending bool               `json:"retry_pending,omitempty"`
 }
 
 type DeployServicePayload struct {

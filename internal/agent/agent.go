@@ -314,6 +314,7 @@ func (r *Runner) sendMetrics(ctx context.Context, send func(hub.Envelope) error)
 		am, smp := r.proxy.DrainMetrics("")
 		batch.Apps = am
 		batch.Samples = smp
+		batch.DomainTLS = r.proxy.AllCertificateStatuses()
 	}
 	raw, _ := json.Marshal(batch)
 	_ = send(hub.Envelope{Type: hub.MsgMetricsBatch, Payload: raw})
@@ -345,6 +346,10 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		if err := json.Unmarshal(env.Payload, &p); err != nil || r.proxy == nil {
 			return
 		}
+		acmeChanged := false
+		if p.ACME != nil {
+			acmeChanged = r.proxy.ConfigureACME(p.ACME.Email, p.ACME.DNS01Provider, p.ACME.CFAPIToken)
+		}
 		for i := range p.Routes {
 			if p.Routes[i].UpstreamURL == "" && p.Routes[i].Service != nil {
 				if up, err := r.exec.ResolveServiceUpstream(ctx, p.Routes[i].Service, p.Routes[i].TargetService, p.Routes[i].TargetPort); err == nil {
@@ -355,6 +360,14 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			}
 		}
 		r.proxy.UpdateRoutes(p.Routes)
+		switch {
+		case acmeChanged:
+			r.proxy.RetryCertificateManagement()
+		case len(p.RetryHosts) > 0:
+			r.proxy.RetryHostCertificates(p.RetryHosts)
+		case p.RetryPending:
+			r.proxy.RetryPendingCertificates()
+		}
 
 	case hub.MsgDeployService:
 		var p hub.DeployServicePayload

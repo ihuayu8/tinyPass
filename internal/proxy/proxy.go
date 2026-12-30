@@ -135,15 +135,17 @@ type Engine struct {
 
 	// issuerMu guards issuer/magic.Issuers so runtime ACME settings changes are safe-ish.
 	issuerMu sync.RWMutex
-	// manageMu guards managed (hosts handed to certmagic) and the long-lived
-	// management context used for ManageAsync.
-	manageMu     sync.Mutex
-	managed      map[string]struct{}
-	manageCtx    context.Context
-	manageCancel context.CancelFunc
+	// manageMu guards managed (hosts handed to certmagic) and per-host cancelable
+	// contexts so a stuck backoff retry can be canceled and re-issued immediately
+	// without disrupting other hosts.
+	manageMu    sync.Mutex
+	managed     map[string]struct{}
+	hostCancels map[string]context.CancelFunc
 	// certMu guards certStates, the last known issuance outcome per host.
 	certMu     sync.Mutex
 	certStates map[string]certHostState
+	// acmeSig tracks the last applied ACME settings to avoid resetting issuers unnecessarily.
+	acmeSig string
 
 	statsMu    sync.Mutex
 	stats      map[string]*domainStats // domainID -> accumulator
@@ -197,6 +199,7 @@ func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir 
 		magic:       magic,
 		issuer:      issuer,
 		managed:     make(map[string]struct{}),
+		hostCancels: make(map[string]context.CancelFunc),
 		certStates:  make(map[string]certHostState),
 		stats:       make(map[string]*domainStats),
 	}
@@ -325,11 +328,15 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 	e.table.Store(&routeTable{byHost: byHost, hosts: httpsHosts})
 
 	// Reconcile the set of hosts handed to certmagic. Hosts removed from the
-	// routing table are forgotten so re-adding them triggers a fresh attempt.
+	// routing table are canceled and forgotten so re-adding them triggers a fresh attempt.
 	e.manageMu.Lock()
 	for host := range e.managed {
 		if _, ok := seenHTTPS[host]; !ok {
 			delete(e.managed, host)
+			if cancel, ok := e.hostCancels[host]; ok {
+				cancel()
+				delete(e.hostCancels, host)
+			}
 		}
 	}
 	toManage := make([]string, 0, len(httpsHosts))
@@ -341,34 +348,78 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 	}
 	e.manageMu.Unlock()
 
-	e.submitCertManagement(toManage)
+	e.submitCertManagement(toManage, false)
 }
 
-// submitCertManagement hands hosts to certmagic in the background. ManageAsync
-// keeps acquiring/renewing certificates (and retrying failures) until its
-// context is canceled, so the context must outlive this call. The previous
-// implementation canceled it immediately after ManageAsync returned, which
-// aborted every ACME order and left automatic HTTPS stuck in "pending".
-func (e *Engine) submitCertManagement(hosts []string) {
+// submitCertManagement hands each host to certmagic with its own cancelable context.
+// When replaceExisting is true, any prior in-flight backoff loop for that host is canceled
+// first so CertMagic releases its storage issue lock and retries immediately.
+func (e *Engine) submitCertManagement(hosts []string, replaceExisting bool) {
 	if len(hosts) == 0 || e.magic == nil {
 		return
 	}
-	e.manageMu.Lock()
-	if e.manageCtx == nil {
-		e.manageCtx, e.manageCancel = context.WithCancel(context.Background())
-	}
-	ctx := e.manageCtx
-	e.manageMu.Unlock()
-	go func() {
-		if err := e.magic.ManageAsync(ctx, hosts); err != nil {
-			e.logger.Warn("certmagic manage async failed", "hosts", hosts, "err", err)
+	for _, rawHost := range hosts {
+		host := strings.ToLower(strings.TrimSpace(rawHost))
+		if host == "" || isLocalOrIPHost(host) {
+			continue
 		}
-	}()
+		var prevCancel context.CancelFunc
+		e.manageMu.Lock()
+		if replaceExisting {
+			prevCancel = e.hostCancels[host]
+		} else if _, exists := e.hostCancels[host]; exists {
+			e.manageMu.Unlock()
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		e.hostCancels[host] = cancel
+		e.managed[host] = struct{}{}
+		e.manageMu.Unlock()
+
+		if replaceExisting {
+			e.setCertState(host, "")
+		}
+
+		go func(h string, c context.Context, oldCancel context.CancelFunc) {
+			if oldCancel != nil {
+				oldCancel()
+				// Give the previous doWithRetry goroutine a brief moment to release CertMagic's lock.
+				select {
+				case <-c.Done():
+					return
+				case <-time.After(350 * time.Millisecond):
+				}
+			}
+			if err := e.magic.ManageAsync(c, []string{h}); err != nil {
+				e.logger.Warn("certmagic manage async failed", "host", h, "err", err)
+			}
+		}(host, ctx, prevCancel)
+	}
 }
 
-// RetryPendingCertificates re-arms certificate acquisition for HTTPS hosts that are
-// not yet active (e.g. after DNS propagation or a Swarm member edge forwarder comes online),
-// resetting CertMagic retry backoff without disrupting already-active certificates.
+// RetryHostCertificates cancels any sleeping CertMagic retry backoff for the specified hosts
+// and immediately starts fresh certificate acquisition attempts.
+func (e *Engine) RetryHostCertificates(hosts []string) {
+	if e.magic == nil || len(hosts) == 0 {
+		return
+	}
+	targets := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" || isLocalOrIPHost(h) {
+			continue
+		}
+		targets = append(targets, h)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	e.submitCertManagement(targets, true)
+}
+
+// RetryPendingCertificates cancels sleeping backoff loops for HTTPS hosts that are
+// not yet active (e.g. after DNS propagation or a Swarm member edge forwarder comes online)
+// and immediately retries them without disrupting already-active certificates.
 func (e *Engine) RetryPendingCertificates() {
 	rt := e.table.Load()
 	if rt == nil || e.magic == nil || len(rt.hosts) == 0 {
@@ -384,7 +435,7 @@ func (e *Engine) RetryPendingCertificates() {
 	if len(pending) == 0 {
 		return
 	}
-	e.submitCertManagement(pending)
+	e.submitCertManagement(pending, true)
 }
 
 // RetryCertificateManagement re-arms certificate acquisition for every HTTPS
@@ -395,18 +446,27 @@ func (e *Engine) RetryCertificateManagement() {
 		return
 	}
 	hosts := append([]string(nil), rt.hosts...)
-	e.manageMu.Lock()
-	if e.manageCancel != nil {
-		e.manageCancel()
-		e.manageCancel = nil
-		e.manageCtx = nil
+	e.submitCertManagement(hosts, true)
+}
+
+// AllCertificateStatuses returns the current TLS status (including any error message)
+// for every HTTPS host in the live routing table.
+func (e *Engine) AllCertificateStatuses() []hub.DomainTLSReport {
+	rt := e.table.Load()
+	if rt == nil || len(rt.hosts) == 0 {
+		return nil
 	}
-	e.managed = make(map[string]struct{}, len(hosts))
-	for _, h := range hosts {
-		e.managed[h] = struct{}{}
+	out := make([]hub.DomainTLSReport, 0, len(rt.hosts))
+	for _, h := range rt.hosts {
+		status, exp, lastErr := e.CertificateStatus(h)
+		out = append(out, hub.DomainTLSReport{
+			Host:      h,
+			Status:    status,
+			ExpiresAt: exp,
+			Error:     lastErr,
+		})
 	}
-	e.manageMu.Unlock()
-	e.submitCertManagement(hosts)
+	return out
 }
 
 type retryingTransport struct {

@@ -519,6 +519,7 @@ export interface Domain {
   force_https: boolean
   tls_status: string
   tls_expires_at: number
+  tls_error?: string
   custom_headers: Record<string, string>
   created_at: number
 }
@@ -1189,6 +1190,8 @@ export const api = {
     request<Domain>(`/api/v1/services/${serviceId}/domains`, { method: 'POST', body: JSON.stringify(body) }),
   checkDomainDNS: (id: string) =>
     request<{ status: 'matched'; host: string; matched_ip?: string; expected_ips?: string[] }>(`/api/v1/domains/${id}/dns`),
+  retryDomainTLS: (id: string) =>
+    request<{ status: string; host: string }>(`/api/v1/domains/${id}/tls/retry`, { method: 'POST' }),
   deleteDomain: (id: string) => request<{ status: string }>(`/api/v1/domains/${id}`, { method: 'DELETE' }),
 
   // Monitoring

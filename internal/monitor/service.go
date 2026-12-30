@@ -64,6 +64,7 @@ type Service struct {
 	contRing       map[string][]store.ContainerMetric // containerID -> recent points
 	appRing        map[string][]store.AppMetric       // domainID -> recent points
 	latestApp      map[string]store.AppMetric         // domainID -> latest point
+	latestTLS      map[string]map[string]hub.DomainTLSReport // nodeID -> host -> latest cert status
 	requestSamples []store.RequestSample
 
 	subMu       sync.RWMutex
@@ -99,6 +100,7 @@ func NewService(st *store.Store, localNodeID string, collector *NodeCollector, p
 		contRing:     make(map[string][]store.ContainerMetric),
 		appRing:      make(map[string][]store.AppMetric),
 		latestApp:    make(map[string]store.AppMetric),
+		latestTLS:    make(map[string]map[string]hub.DomainTLSReport),
 		subscribers:  make(map[chan LiveSnapshot]struct{}),
 	}
 }
@@ -315,6 +317,27 @@ func (s *Service) RefreshDomainCertificates(ctx context.Context) {
 	s.checkDomainCertificates(ctx)
 }
 
+func (s *Service) reportedDomainTLS(nodeID, host string) (hub.DomainTLSReport, bool) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if byHost, ok := s.latestTLS[nodeID]; ok {
+		if rep, exists := byHost[host]; exists {
+			return rep, true
+		}
+	}
+	// If another peer node in the cluster holds an active/expiring cert for this host, prefer it.
+	for nid, byHost := range s.latestTLS {
+		if nid == nodeID {
+			continue
+		}
+		if rep, exists := byHost[host]; exists && (rep.Status == "active" || rep.Status == "expiring") {
+			return rep, true
+		}
+	}
+	return hub.DomainTLSReport{}, false
+}
+
 func (s *Service) checkDomainCertificates(ctx context.Context) {
 	domains, err := s.store.ListDomainsByNode(ctx, "")
 	if err != nil {
@@ -322,53 +345,80 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 	}
 	certSrc, _ := s.proxySrc.(CertificateStatusSource)
 
+	persistIfChanged := func(d store.Domain, status string, exp int64, errMsg string) {
+		if status == "" {
+			status = "pending"
+		}
+		if status == "active" || status == "expiring" {
+			errMsg = ""
+		}
+		if status != d.TLSStatus || exp != d.TLSExpiresAt || errMsg != d.TLSLastError {
+			_ = s.store.UpdateDomainTLSWithError(ctx, d.ID, status, exp, errMsg)
+		}
+	}
+
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	for _, d := range domains {
 		if !d.HTTPSEnabled {
 			continue
 		}
-		// Local domains: read certmagic state directly first. If certmagic already has an active
-		// or expiring cert, update immediately without external dial. Otherwise (e.g. domain
-		// resolves to a peer node in the cluster), also fall back to probing the public TLS endpoint.
+
+		// Local domains: read certmagic state directly first.
 		if certSrc != nil && d.NodeID == s.localNodeID {
-			status, exp, _ := certSrc.CertificateStatus(d.Host)
+			status, exp, lastErr := certSrc.CertificateStatus(d.Host)
 			if status == "active" || status == "expiring" {
-				if status != d.TLSStatus || exp != d.TLSExpiresAt {
-					_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
-				}
+				persistIfChanged(d, status, exp, "")
 				continue
 			}
-			localStatus := status
-			if localStatus == "" {
-				localStatus = "pending"
+			// Check if a peer cluster node already reports an active cert for this host.
+			if rep, ok := s.reportedDomainTLS(d.NodeID, d.Host); ok && (rep.Status == "active" || rep.Status == "expiring") {
+				persistIfChanged(d, rep.Status, rep.ExpiresAt, "")
+				continue
 			}
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(d store.Domain, fallbackStatus string) {
+			go func(d store.Domain, fallbackStatus, fallbackErr string) {
 				defer wg.Done()
 				defer func() { <-sem }()
 				if pStatus, pExp, ok := probeDomainTLS(d.Host); ok {
-					if pStatus != d.TLSStatus || pExp != d.TLSExpiresAt {
-						_ = s.store.UpdateDomainTLS(ctx, d.ID, pStatus, pExp)
-					}
+					persistIfChanged(d, pStatus, pExp, "")
 					return
 				}
-				if fallbackStatus != d.TLSStatus || d.TLSExpiresAt != 0 {
-					_ = s.store.UpdateDomainTLS(ctx, d.ID, fallbackStatus, 0)
-				}
-			}(d, localStatus)
+				persistIfChanged(d, fallbackStatus, 0, fallbackErr)
+			}(d, status, lastErr)
 			continue
 		}
-		// Remote node: probe the public TLS endpoint.
+
+		// Remote node: prefer live CertMagic status reported by the remote node agent (instant active/error + reason),
+		// falling back to probing the public TLS endpoint when not yet active.
+		if rep, ok := s.reportedDomainTLS(d.NodeID, d.Host); ok {
+			if rep.Status == "active" || rep.Status == "expiring" {
+				persistIfChanged(d, rep.Status, rep.ExpiresAt, "")
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(d store.Domain, r hub.DomainTLSReport) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if pStatus, pExp, ok := probeDomainTLS(d.Host); ok {
+					persistIfChanged(d, pStatus, pExp, "")
+					return
+				}
+				persistIfChanged(d, r.Status, r.ExpiresAt, r.Error)
+			}(d, rep)
+			continue
+		}
+
+		// Legacy remote node without DomainTLS reporting: probe the public TLS endpoint.
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(d store.Domain) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			status, exp, ok := probeDomainTLS(d.Host)
-			if ok && (status != d.TLSStatus || exp != d.TLSExpiresAt) {
-				_ = s.store.UpdateDomainTLS(ctx, d.ID, status, exp)
+			if status, exp, ok := probeDomainTLS(d.Host); ok {
+				persistIfChanged(d, status, exp, "")
 			}
 		}(d)
 	}
@@ -581,6 +631,17 @@ func (s *Service) IngestNodeBatch(nodeID string, batch hub.MetricsBatchPayload) 
 		if len(s.requestSamples) > maxSamples {
 			s.requestSamples = s.requestSamples[len(s.requestSamples)-maxSamples:]
 		}
+	}
+	if len(batch.DomainTLS) > 0 {
+		byHost := make(map[string]hub.DomainTLSReport, len(batch.DomainTLS))
+		for _, rep := range batch.DomainTLS {
+			h := strings.ToLower(strings.TrimSpace(rep.Host))
+			if h != "" {
+				rep.Host = h
+				byHost[h] = rep
+			}
+		}
+		s.latestTLS[nodeID] = byHost
 	}
 	s.mu.Unlock()
 

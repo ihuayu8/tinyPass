@@ -3,6 +3,7 @@ package api
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -604,6 +605,13 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		s.proxyEngine.ConfigureACME(all["acme_email"], all["dns01_provider"], all["cf_api_token"])
 		// Re-attempt issuance for existing HTTPS domains with the new ACME config.
 		s.proxyEngine.RetryCertificateManagement()
+	}
+	if s.hub != nil {
+		go func() {
+			sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			s.hub.SyncAllOnlineNodeRoutes(sCtx, true)
+		}()
 	}
 	s.audit(r, "system.settings.update", "system", "global", map[string]any{
 		"dns01_provider":         all["dns01_provider"],

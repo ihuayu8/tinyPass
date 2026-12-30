@@ -490,9 +490,9 @@ func (s *Store) CreateDomain(ctx context.Context, d *Domain) error {
 	d.UpdatedAt = now
 	headersJSON, _ := json.Marshal(d.CustomHeaders)
 	_, err := s.exec(ctx,
-		`INSERT INTO domains (id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, custom_headers_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ServiceID, d.NodeID, d.TargetService, d.TargetPort, d.Host, d.PathPrefix, d.HTTPSEnabled, d.ForceHTTPS, d.TLSStatus, d.TLSExpiresAt, string(headersJSON), d.CreatedAt, d.UpdatedAt,
+		`INSERT INTO domains (id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ServiceID, d.NodeID, d.TargetService, d.TargetPort, d.Host, d.PathPrefix, d.HTTPSEnabled, d.ForceHTTPS, d.TLSStatus, d.TLSExpiresAt, d.TLSLastError, string(headersJSON), d.CreatedAt, d.UpdatedAt,
 	)
 	return err
 }
@@ -502,7 +502,7 @@ func (s *Store) scanDomains(rows *sql.Rows) ([]Domain, error) {
 	for rows.Next() {
 		var d Domain
 		var hdrJSON string
-		if err := rows.Scan(&d.ID, &d.ServiceID, &d.NodeID, &d.TargetService, &d.TargetPort, &d.Host, &d.PathPrefix, &d.HTTPSEnabled, &d.ForceHTTPS, &d.TLSStatus, &d.TLSExpiresAt, &hdrJSON, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.ServiceID, &d.NodeID, &d.TargetService, &d.TargetPort, &d.Host, &d.PathPrefix, &d.HTTPSEnabled, &d.ForceHTTPS, &d.TLSStatus, &d.TLSExpiresAt, &d.TLSLastError, &hdrJSON, &d.CreatedAt, &d.UpdatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(hdrJSON), &d.CustomHeaders)
@@ -516,7 +516,7 @@ func (s *Store) scanDomains(rows *sql.Rows) ([]Domain, error) {
 
 func (s *Store) ListDomainsByService(ctx context.Context, serviceID string) ([]Domain, error) {
 	rows, err := s.query(ctx,
-		`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, custom_headers_json, created_at, updated_at
+		`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
 		   FROM domains WHERE service_id = ? ORDER BY created_at ASC`, serviceID,
 	)
 	if err != nil {
@@ -533,12 +533,12 @@ func (s *Store) ListDomainsByNode(ctx context.Context, nodeID string) ([]Domain,
 	)
 	if nodeID != "" {
 		rows, err = s.query(ctx,
-			`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, custom_headers_json, created_at, updated_at
+			`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
 			   FROM domains WHERE node_id = ? ORDER BY created_at ASC`, nodeID,
 		)
 	} else {
 		rows, err = s.query(ctx,
-			`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, custom_headers_json, created_at, updated_at
+			`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
 			   FROM domains ORDER BY created_at ASC`,
 		)
 	}
@@ -551,7 +551,7 @@ func (s *Store) ListDomainsByNode(ctx context.Context, nodeID string) ([]Domain,
 
 func (s *Store) GetDomainByID(ctx context.Context, id string) (*Domain, error) {
 	rows, err := s.query(ctx,
-		`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, custom_headers_json, created_at, updated_at
+		`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
 		   FROM domains WHERE id = ?`, id,
 	)
 	if err != nil {
@@ -569,8 +569,12 @@ func (s *Store) GetDomainByID(ctx context.Context, id string) (*Domain, error) {
 }
 
 func (s *Store) UpdateDomainTLS(ctx context.Context, id, tlsStatus string, expiresAt int64) error {
-	_, err := s.exec(ctx, `UPDATE domains SET tls_status = ?, tls_expires_at = ?, updated_at = ? WHERE id = ?`,
-		tlsStatus, expiresAt, time.Now().Unix(), id)
+	return s.UpdateDomainTLSWithError(ctx, id, tlsStatus, expiresAt, "")
+}
+
+func (s *Store) UpdateDomainTLSWithError(ctx context.Context, id, tlsStatus string, expiresAt int64, tlsError string) error {
+	_, err := s.exec(ctx, `UPDATE domains SET tls_status = ?, tls_expires_at = ?, tls_error = ?, updated_at = ? WHERE id = ?`,
+		tlsStatus, expiresAt, tlsError, time.Now().Unix(), id)
 	return err
 }
 

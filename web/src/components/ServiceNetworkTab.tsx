@@ -40,6 +40,7 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
   const [forceHttps, setForceHttps] = useState(true)
   const [binding, setBinding] = useState(false)
   const [checkingId, setCheckingId] = useState('')
+  const [retryingTlsId, setRetryingTlsId] = useState('')
   const [dnsHelp, setDNSHelp] = useState<{ check: DomainDNSCheck; domainId?: string } | null>(null)
 
   // Port mapping state
@@ -132,6 +133,24 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
     }
   }
 
+  const handleRetryTLS = async (domainId: string, domainHost: string) => {
+    if (retryingTlsId || binding) return
+    setRetryingTlsId(domainId)
+    try {
+      await api.retryDomainTLS(domainId)
+      toast.success(
+        lang === 'zh'
+          ? `已触发 ${domainHost} 立即重新签发 HTTPS 证书`
+          : `Triggered immediate HTTPS certificate retry for ${domainHost}`,
+      )
+      await onReload()
+    } catch (err: any) {
+      toast.error(err?.message || 'Retry failed')
+    } finally {
+      setRetryingTlsId('')
+    }
+  }
+
   const handleDeleteDomain = async (domainId: string) => {
     try {
       await api.deleteDomain(domainId)
@@ -220,9 +239,9 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                         {d.target_service ? `${d.target_service}:` : ':'}
                         {d.target_port}
                       </TableCell>
-                      <TableCell className="whitespace-nowrap">
+                      <TableCell>
                         {d.https_enabled ? (
-                          <div className="space-y-0.5">
+                          <div className="space-y-1">
                             <Badge
                               variant={
                                 d.tls_status === 'active'
@@ -242,17 +261,37 @@ export function ServiceNetworkTab({ svc, portHost, onReload, onDeploy }: Service
                                 {formatDateTime(d.tls_expires_at, lang)}
                               </div>
                             )}
+                            {d.tls_error && d.tls_status !== 'active' && (
+                              <div
+                                className="max-w-[260px] truncate text-[10px] font-mono text-rose-400"
+                                title={d.tls_error}
+                              >
+                                {d.tls_error}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <Badge variant="outline">{t('svc.httpOnly')}</Badge>
                         )}
                       </TableCell>
                       <TableCell className="whitespace-nowrap text-right">
+                        {d.https_enabled && (d.tls_status === 'pending' || d.tls_status === 'error') && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-sky-400 hover:text-sky-300"
+                            disabled={!!retryingTlsId || binding}
+                            onClick={() => handleRetryTLS(d.id, d.host)}
+                          >
+                            <Lock className={retryingTlsId === d.id ? 'h-3 w-3 animate-pulse' : 'h-3 w-3'} />
+                            {lang === 'zh' ? '重试签发' : 'Retry TLS'}
+                          </Button>
+                        )}
                         <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={!!checkingId || binding} onClick={() => handleCheckDomain(d.id)}>
                           <RefreshCw className={checkingId === d.id ? 'animate-spin' : ''} />
                           {lang === 'zh' ? '检测解析' : 'Check DNS'}
                         </Button>
-                        <Button variant="ghost" size="icon" disabled={checkingId === d.id} className="h-7 w-7 text-rose-400" onClick={() => handleDeleteDomain(d.id)}>
+                        <Button variant="ghost" size="icon" disabled={checkingId === d.id || retryingTlsId === d.id} className="h-7 w-7 text-rose-400" onClick={() => handleDeleteDomain(d.id)}>
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
                       </TableCell>

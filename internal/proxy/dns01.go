@@ -147,9 +147,19 @@ func (s *CloudflareDNS01Solver) findZoneID(ctx context.Context, fqdn string) (st
 }
 
 // ConfigureACME dynamically updates the ACME contact email and optional DNS-01 solver (e.g. Cloudflare for *.wildcard certs).
-func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) {
+// Returns true if the effective ACME configuration actually changed.
+func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) bool {
+	email = strings.TrimSpace(email)
+	dnsProvider = strings.TrimSpace(dnsProvider)
+	cfToken = strings.TrimSpace(cfToken)
+	sig := email + "|" + dnsProvider + "|" + cfToken
+
 	e.issuerMu.Lock()
 	defer e.issuerMu.Unlock()
+	if e.acmeSig != "" && e.acmeSig == sig {
+		return false
+	}
+	e.acmeSig = sig
 
 	if email != "" {
 		e.acmeEmail = email
@@ -166,7 +176,7 @@ func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) {
 		template.Email = e.acmeEmail
 	}
 
-	if dnsProvider == "cloudflare" && strings.TrimSpace(cfToken) != "" {
+	if dnsProvider == "cloudflare" && cfToken != "" {
 		template.DNS01Solver = NewCloudflareDNS01Solver(cfToken)
 		e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "cloudflare")
 	} else {
@@ -181,4 +191,5 @@ func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) {
 	newIssuer := certmagic.NewACMEIssuer(e.magic, template)
 	e.magic.Issuers = []certmagic.Issuer{newIssuer}
 	e.issuer = newIssuer
+	return true
 }

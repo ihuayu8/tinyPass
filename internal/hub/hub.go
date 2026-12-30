@@ -1230,20 +1230,46 @@ func (h *Hub) PruneNode(ctx context.Context, nodeID string) (*docker.PruneResult
 	return &pr, nil
 }
 
+type localTLSRetrier interface {
+	RetryHostCertificates(hosts []string)
+	RetryPendingCertificates()
+}
+
 // SyncNodeRoutes resolves and pushes all domain routing specs to the target node's Go Reverse Proxy,
 // and also propagates cluster-shared peer routes to any other registered nodes in the same Swarm cluster.
 func (h *Hub) SyncNodeRoutes(ctx context.Context, nodeID string) error {
+	return h.SyncNodeRoutesWithTLSRetry(ctx, nodeID, nil, false)
+}
+
+// SyncNodeRoutesWithTLSRetry syncs routes (and current ACME settings for remote nodes) and optionally
+// triggers immediate certificate retry for specific hosts or all pending/failed HTTPS hosts.
+func (h *Hub) SyncNodeRoutesWithTLSRetry(ctx context.Context, nodeID string, retryHosts []string, retryPending bool) error {
 	if nodeID == "" {
 		nodeID = h.localNodeID
 	}
-	err := h.syncSingleNodeRoutes(ctx, nodeID)
+	err := h.syncSingleNodeRoutes(ctx, nodeID, retryHosts, retryPending)
 
-	// Propagate updated routes to peer registered nodes sharing the same Swarm cluster
-	// so resolving a domain to any registered node in the Swarm cluster serves traffic seamlessly.
+	// Propagate updated routes (and any TLS retry) to peer registered nodes sharing the same Swarm cluster.
 	for _, peerID := range h.sameSwarmClusterPeerNodeIDs(ctx, nodeID) {
-		_ = h.syncSingleNodeRoutes(ctx, peerID)
+		_ = h.syncSingleNodeRoutes(ctx, peerID, retryHosts, retryPending)
 	}
 	return err
+}
+
+// SyncAllOnlineNodeRoutes pushes routes & ACME configuration to the local node and all online remote nodes.
+func (h *Hub) SyncAllOnlineNodeRoutes(ctx context.Context, retryPending bool) {
+	if h.store == nil {
+		return
+	}
+	nodes, err := h.store.ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	for _, n := range nodes {
+		if n.ID == h.localNodeID || h.IsNodeOnline(n.ID) {
+			_ = h.syncSingleNodeRoutes(ctx, n.ID, nil, retryPending)
+		}
+	}
 }
 
 func (h *Hub) sameSwarmClusterPeerNodeIDs(ctx context.Context, nodeID string) []string {
@@ -1289,7 +1315,7 @@ func nodeHTTPPeerURL(n store.Node) string {
 	return ""
 }
 
-func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string) error {
+func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string, retryHosts []string, retryPending bool) error {
 	domains, err := h.store.ListDomainsByNode(ctx, nodeID)
 	if err != nil {
 		return err
@@ -1396,6 +1422,13 @@ func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string) error {
 	if nodeID == h.localNodeID {
 		if h.localProxy != nil {
 			h.localProxy.UpdateRoutes(routes)
+			if retrier, ok := h.localProxy.(localTLSRetrier); ok {
+				if len(retryHosts) > 0 {
+					retrier.RetryHostCertificates(retryHosts)
+				} else if retryPending {
+					retrier.RetryPendingCertificates()
+				}
+			}
 		}
 		return nil
 	}
@@ -1406,7 +1439,22 @@ func (h *Hub) syncSingleNodeRoutes(ctx context.Context, nodeID string) error {
 	if !ok {
 		return nil
 	}
-	raw, _ := json.Marshal(SyncRoutesPayload{Routes: routes})
+	payload := SyncRoutesPayload{
+		Routes:       routes,
+		RetryHosts:   retryHosts,
+		RetryPending: retryPending,
+	}
+	if h.store != nil {
+		settings := h.store.GetAllSettings(ctx)
+		if settings["acme_email"] != "" || settings["dns01_provider"] != "" || settings["cf_api_token"] != "" {
+			payload.ACME = &ACMEConfigPayload{
+				Email:         settings["acme_email"],
+				DNS01Provider: settings["dns01_provider"],
+				CFAPIToken:    settings["cf_api_token"],
+			}
+		}
+	}
+	raw, _ := json.Marshal(payload)
 	return ac.send(ctx, Envelope{
 		Type:    MsgSyncRoutes,
 		Payload: raw,

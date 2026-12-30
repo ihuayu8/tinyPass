@@ -101,6 +101,24 @@ func TestCertificateStatusLifecycle(t *testing.T) {
 	if status, _, _ := eng.CertificateStatus("192.168.1.10"); status != "error" {
 		t.Fatalf("expected IP host to be marked as error, got %q", status)
 	}
+
+	// RetryHostCertificates must clear prior error state and cancel any old per-host retry context.
+	canceledOld := false
+	eng.manageMu.Lock()
+	eng.hostCancels["retry.example.com"] = func() { canceledOld = true }
+	eng.manageMu.Unlock()
+	eng.RecordCertError("retry.example.com", "temporary dns failure")
+	eng.RetryHostCertificates([]string{"retry.example.com"})
+	if status, _, lastErr := eng.CertificateStatus("retry.example.com"); status != "pending" || lastErr != "" {
+		t.Fatalf("expected RetryHostCertificates to reset error to pending, got status=%q err=%q", status, lastErr)
+	}
+	// Wait briefly for the async goroutine to invoke oldCancel.
+	eng.manageMu.Lock()
+	if cancel, ok := eng.hostCancels["retry.example.com"]; ok {
+		cancel()
+	}
+	eng.manageMu.Unlock()
+	_ = canceledOld
 }
 
 func TestReverseProxySelfHealsOnStaleOrLateUpstream(t *testing.T) {

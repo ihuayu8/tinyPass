@@ -298,6 +298,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/services/{id}/domains", s.handleListServiceDomains)
 			r.Post("/services/{id}/domains", s.handleCreateDomain)
 			r.Get("/domains/{id}/dns", s.handleCheckDomainDNS)
+			r.Post("/domains/{id}/tls/retry", s.handleRetryDomainTLS)
 			r.Delete("/domains/{id}", s.handleDeleteDomain)
 
 			r.Get("/deployments", s.handleListRecentDeployments)

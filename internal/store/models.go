@@ -302,8 +302,9 @@ type Domain struct {
 	PathPrefix    string            `json:"path_prefix"`
 	HTTPSEnabled  bool              `json:"https_enabled"`
 	ForceHTTPS    bool              `json:"force_https"`
-	TLSStatus     string            `json:"tls_status"` // none | pending | active | error
+	TLSStatus     string            `json:"tls_status"` // none | pending | active | expiring | error
 	TLSExpiresAt  int64             `json:"tls_expires_at"`
+	TLSLastError  string            `json:"tls_error,omitempty"`
 	CustomHeaders map[string]string `json:"custom_headers"`
 	CreatedAt     int64             `json:"created_at"`
 	UpdatedAt     int64             `json:"updated_at"`
