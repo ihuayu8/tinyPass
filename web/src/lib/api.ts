@@ -493,6 +493,9 @@ export interface WireGuardClusterSummary {
   listen_port?: number
   peer_count?: number
   swarm_using_wg?: boolean
+  needs_repair?: boolean
+  repair_reason?: string
+  down_online_agents?: number
 }
 
 export interface SwarmClusterInfo {
@@ -536,6 +539,7 @@ export interface WireGuardPeerStatus {
 export interface WireGuardNodeStatus {
   active: boolean
   container_running: boolean
+  boot_persistent?: boolean
   interface_name: string
   address_cidr?: string
   ip?: string
@@ -572,6 +576,8 @@ export interface WireGuardMeshPlan {
   cluster_name: string
   configured: boolean
   swarm_using_wg: boolean
+  needs_repair?: boolean
+  repair_reason?: string
   current_swarm_mode: string
   interface_name: string
   subnet_cidr: string

@@ -83,13 +83,21 @@ func buildSwarmRejoinScript(req docker.SwarmActionRequest) (string, error) {
 	if adv := strings.TrimSpace(req.AdvertiseAddr); adv != "" {
 		args = append(args, "--advertise-addr", shQuote(adv))
 	}
+	if dp := strings.TrimSpace(req.DataPathAddr); dp != "" {
+		args = append(args, "--data-path-addr", shQuote(dp))
+	}
 	args = append(args, shQuote(remote))
+	joinCmd := strings.Join(args, " ")
 
 	return strings.Join([]string{
 		"sleep 1",
 		"docker swarm leave --force >/dev/null 2>&1 || true",
 		"sleep 1",
-		strings.Join(args, " "),
+		"for i in 1 2 3; do",
+		"  " + joinCmd + " && exit 0",
+		"  sleep 2",
+		"done",
+		"exit 1",
 	}, "\n"), nil
 }
 

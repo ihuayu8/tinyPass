@@ -252,9 +252,15 @@ func diagnosticMembers(sw *docker.SwarmClusterInfo, members []ServerMonitorItem,
 		if privIP == "" {
 			privIP = netutil.PrivateIP(item.SystemInfo.PrivateIP)
 		}
+		nodeIP := netutil.ReachableIP(sn.Addr)
+		if nodeIP == "" && sn.ManagerAddr != "" {
+			if host, _, err := net.SplitHostPort(sn.ManagerAddr); err == nil {
+				nodeIP = netutil.ReachableIP(host)
+			}
+		}
 		nodes = append(nodes, diagnosticNode{
 			ID: sn.ID, Name: item.NodeName, Role: sn.Role, State: sn.State, rpcID: item.ID,
-			IP: netutil.ReachableIP(sn.Addr), PublicIP: netutil.PreferPublicIPv4(item.PublicIP), PrivateIP: privIP, managerAddr: sn.ManagerAddr,
+			IP: nodeIP, PublicIP: netutil.PreferPublicIPv4(item.PublicIP), PrivateIP: privIP, managerAddr: sn.ManagerAddr,
 		})
 	}
 	return nodes

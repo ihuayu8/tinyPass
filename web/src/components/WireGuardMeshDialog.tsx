@@ -417,6 +417,23 @@ export function WireGuardMeshDialog({
               </div>
             ) : plan ? (
               <>
+                {plan.needs_repair && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+                    <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                    <div className="space-y-1">
+                      <div className="font-medium">
+                        {zh ? '检测到 WireGuard / Swarm 异常，可直接一键修复' : 'WireGuard / Swarm Desync Detected'}
+                      </div>
+                      <div className="leading-relaxed opacity-90">
+                        {plan.repair_reason ||
+                          (zh
+                            ? '将同步各节点最新公网 Endpoint、安装开机先于 Docker 启动的 systemd 持久化服务，并自动重建/重连所有离线 Swarm 节点。'
+                            : 'Will refresh peer endpoints, install pre-Docker systemd boot persistence, and automatically rejoin offline Swarm members.')}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {plan.nat_vxlan_warning && (
                   <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
@@ -580,22 +597,40 @@ export function WireGuardMeshDialog({
                         {plan.members.map((m) => (
                           <tr key={m.swarm_node_id}>
                             <td className="px-3 py-2">
-                              <div className="flex items-center gap-1.5 font-medium">
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium">
                                 <span>{m.hostname}</span>
                                 {m.is_self && (
                                   <Badge variant="outline" className="text-[9px] px-1 py-0">
                                     Manager
                                   </Badge>
                                 )}
+                                {m.state && m.state !== 'ready' && (
+                                  <Badge variant="warning" className="text-[9px] px-1 py-0">
+                                    Swarm {m.state}
+                                  </Badge>
+                                )}
                               </div>
                               {m.live_status?.active && (
                                 <div className="font-mono text-[10px] text-emerald-500">
                                   {m.live_status.interface_name}: {m.live_status.ip}
+                                  {m.live_status.boot_persistent && (
+                                    <span className="ml-1 text-muted-foreground">
+                                      · {zh ? '开机先于Docker' : 'pre-Docker boot'}
+                                    </span>
+                                  )}
                                 </div>
                               )}
                             </td>
-                            <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">
-                              {m.current_swarm_addr || '—'}
+                            <td className="px-3 py-2 font-mono text-[11px]">
+                              <span
+                                className={
+                                  m.current_swarm_addr === '127.0.0.1' || !m.current_swarm_addr
+                                    ? 'font-semibold text-rose-400'
+                                    : 'text-muted-foreground'
+                                }
+                              >
+                                {m.current_swarm_addr || '—'}
+                              </span>
                             </td>
                             <td className="px-3 py-2">
                               <Input
@@ -705,13 +740,17 @@ export function WireGuardMeshDialog({
               </Button>
               <Button type="submit" disabled={starting || loadingPlan || !plan || plan.members.length < 2}>
                 {starting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                {plan?.configured
+                {plan?.needs_repair || plan?.current_swarm_mode === 'loopback' || plan?.members.some((m) => m.state !== 'ready')
                   ? zh
-                    ? '同步 WireGuard 节点并校验'
-                    : 'Sync WireGuard Mesh'
-                  : zh
-                    ? '一键启动 WireGuard 组网'
-                    : 'Start WireGuard Mesh'}
+                    ? '一键修复 WireGuard 并重连 Swarm'
+                    : 'Repair WireGuard & Rejoin Swarm'
+                  : plan?.configured
+                    ? zh
+                      ? '同步 WireGuard 节点并校验'
+                      : 'Sync WireGuard Mesh'
+                    : zh
+                      ? '一键启动 WireGuard 组网'
+                      : 'Start WireGuard Mesh'}
               </Button>
             </DialogFooter>
           </form>

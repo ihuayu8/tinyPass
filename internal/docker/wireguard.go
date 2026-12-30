@@ -24,6 +24,9 @@ const (
 	DefaultWireGuardMTU           = 1420
 	DefaultWireGuardSubnet        = "10.200.0.0/24"
 	wgReadyMarker                 = "TINYPASS_WG_READY"
+	wgBootOKMarker                = "TINYPASS_WG_BOOT_OK"
+	wgBootUnitName                = "tinypass-wg-mesh.service"
+	wgBootLabelKey                = "tinypass.wg.boot_persistent"
 )
 
 var (
@@ -73,6 +76,7 @@ type WireGuardPeerStatus struct {
 type WireGuardNodeStatus struct {
 	Active           bool                  `json:"active"`
 	ContainerRunning bool                  `json:"container_running"`
+	BootPersistent   bool                  `json:"boot_persistent,omitempty"`
 	InterfaceName    string                `json:"interface_name"`
 	AddressCIDR      string                `json:"address_cidr,omitempty"`
 	IP               string                `json:"ip,omitempty"`
@@ -312,12 +316,180 @@ echo "` + wgReadyMarker + `"
 	b.WriteString(`while true; do
   sleep 30 &
   wait $! || true
-  if ! ip link show dev "$IFACE" >/dev/null 2>&1; then
+  CUR_LINK=$(ip -o link show dev "$IFACE" 2>/dev/null || true)
+  CUR_IP=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+  CUR_PORT=$(wg show "$IFACE" listen-port 2>/dev/null || true)
+  case "$CUR_LINK" in
+    *UP*) LINK_UP=1 ;;
+    *) LINK_UP=0 ;;
+  esac
+  if [ "$LINK_UP" != "1" ] || [ "$CUR_IP" != "$ADDR" ] || [ -z "$CUR_PORT" ] || [ "$CUR_PORT" = "0" ]; then
     apply_wg || true
   fi
 done
 `)
 	return b.String(), nil
+}
+
+// BuildWireGuardBootUnitFiles renders the host-side WireGuard config, pre-Docker interface setup script,
+// and systemd oneshot unit ordered strictly Before=docker.service so that on host reboot the WireGuard
+// interface and mesh IP already exist before dockerd initializes Docker Swarm.
+func BuildWireGuardBootUnitFiles(req WireGuardSetupRequest) (confContent, upScript, unitContent string, err error) {
+	iface, err := NormalizeWireGuardInterface(req.InterfaceName)
+	if err != nil {
+		return "", "", "", err
+	}
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(req.AddressCIDR))
+	if err != nil || !pfx.Addr().Is4() {
+		return "", "", "", fmt.Errorf("invalid IPv4 address_cidr %q", req.AddressCIDR)
+	}
+	mtu := req.MTU
+	if mtu == 0 {
+		mtu = DefaultWireGuardMTU
+	}
+	if mtu < 1280 || mtu > 1500 {
+		return "", "", "", fmt.Errorf("invalid mtu %d (expected 1280-1500)", mtu)
+	}
+	confContent, err = RenderWireGuardConf(req)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	var up strings.Builder
+	up.WriteString("#!/bin/sh\n")
+	up.WriteString("set -eu\n")
+	up.WriteString(fmt.Sprintf("IFACE='%s'\n", iface))
+	up.WriteString(fmt.Sprintf("ADDR='%s'\n", pfx.String()))
+	up.WriteString(fmt.Sprintf("MTU='%d'\n", mtu))
+	up.WriteString(fmt.Sprintf("CFG='/etc/tinypass/wg/%s.conf'\n", iface))
+	up.WriteString("modprobe wireguard >/dev/null 2>&1 || true\n")
+	up.WriteString(`if ! ip link show dev "$IFACE" >/dev/null 2>&1; then
+  ip link add dev "$IFACE" type wireguard
+fi
+CUR_IPS=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+if [ "$CUR_IPS" != "$ADDR" ]; then
+  ip -4 addr flush dev "$IFACE" 2>/dev/null || true
+  ip addr add "$ADDR" dev "$IFACE"
+fi
+ip link set dev "$IFACE" mtu "$MTU" up
+if command -v wg >/dev/null 2>&1 && [ -f "$CFG" ]; then
+  wg syncconf "$IFACE" "$CFG" || true
+fi
+`)
+
+	unitContent = fmt.Sprintf(`[Unit]
+Description=tinyPass WireGuard Mesh Pre-Docker Interface Setup (%s)
+After=network-online.target
+Wants=network-online.target
+Before=docker.service containerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/etc/tinypass/wg/%s-up.sh
+
+[Install]
+WantedBy=multi-user.target docker.service
+`, iface, iface)
+
+	return confContent, up.String(), unitContent, nil
+}
+
+// installWireGuardBootUnit best-effort writes and enables tinypass-wg-mesh.service on systemd Linux hosts
+// so the WireGuard interface and mesh IP are brought up before dockerd starts on reboot.
+func (c *Client) installWireGuardBootUnit(ctx context.Context, img string, req WireGuardSetupRequest) bool {
+	iface, err := NormalizeWireGuardInterface(req.InterfaceName)
+	if err != nil {
+		return false
+	}
+	confContent, upScript, unitContent, err := BuildWireGuardBootUnitFiles(req)
+	if err != nil {
+		return false
+	}
+	confB64 := base64.StdEncoding.EncodeToString([]byte(confContent))
+	upB64 := base64.StdEncoding.EncodeToString([]byte(upScript))
+	unitB64 := base64.StdEncoding.EncodeToString([]byte(unitContent))
+
+	installScript := fmt.Sprintf(`set -eu
+umask 077
+if [ ! -d /host-etc/systemd/system ]; then
+  exit 0
+fi
+mkdir -p /host-etc/tinypass/wg
+chmod 700 /host-etc/tinypass/wg
+printf '%%s' '%s' | base64 -d > '/host-etc/tinypass/wg/%s.conf'
+chmod 600 '/host-etc/tinypass/wg/%s.conf'
+printf '%%s' '%s' | base64 -d > '/host-etc/tinypass/wg/%s-up.sh'
+chmod 700 '/host-etc/tinypass/wg/%s-up.sh'
+umask 022
+printf '%%s' '%s' | base64 -d > '/host-etc/systemd/system/%s'
+chmod 644 '/host-etc/systemd/system/%s'
+mkdir -p /host-etc/systemd/system/multi-user.target.wants /host-etc/systemd/system/docker.service.wants
+ln -sf '/etc/systemd/system/%s' '/host-etc/systemd/system/multi-user.target.wants/%s'
+ln -sf '/etc/systemd/system/%s' '/host-etc/systemd/system/docker.service.wants/%s'
+echo '%s'
+`, confB64, iface, iface, upB64, iface, iface, unitB64, wgBootUnitName, wgBootUnitName, wgBootUnitName, wgBootUnitName, wgBootUnitName, wgBootUnitName, wgBootOKMarker)
+
+	bCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cid, err := c.CreateAndStartContainer(bCtx, RunSpec{
+		Name:          fmt.Sprintf("tinypass-wg-boot-%d", time.Now().UnixNano()),
+		Image:         img,
+		Entrypoint:    []string{"/bin/sh"},
+		Cmd:           []string{"-c", installScript},
+		Binds:         []string{"/etc:/host-etc"},
+		RestartPolicy: "no",
+	})
+	if err != nil {
+		return false
+	}
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = c.RemoveContainer(rmCtx, cid, true)
+		rmCancel()
+	}()
+	_, _ = c.WaitContainer(bCtx, cid)
+	ok := false
+	_ = c.StreamContainerLogs(bCtx, cid, 20, false, func(line string) {
+		if strings.Contains(line, wgBootOKMarker) {
+			ok = true
+		}
+	})
+	return ok
+}
+
+func (c *Client) removeWireGuardBootUnit(ctx context.Context, img, iface string) {
+	iface, err := NormalizeWireGuardInterface(iface)
+	if err != nil {
+		return
+	}
+	cleanupScript := fmt.Sprintf(`set -eu
+rm -f '/host-etc/systemd/system/multi-user.target.wants/%s' \
+      '/host-etc/systemd/system/docker.service.wants/%s' \
+      '/host-etc/systemd/system/%s' \
+      '/host-etc/tinypass/wg/%s.conf' \
+      '/host-etc/tinypass/wg/%s-up.sh' 2>/dev/null || true
+`, wgBootUnitName, wgBootUnitName, wgBootUnitName, iface, iface)
+
+	bCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	cid, err := c.CreateAndStartContainer(bCtx, RunSpec{
+		Name:          fmt.Sprintf("tinypass-wg-boot-rm-%d", time.Now().UnixNano()),
+		Image:         img,
+		Entrypoint:    []string{"/bin/sh"},
+		Cmd:           []string{"-c", cleanupScript},
+		Binds:         []string{"/etc:/host-etc"},
+		RestartPolicy: "no",
+	})
+	if err != nil {
+		return
+	}
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = c.RemoveContainer(rmCtx, cid, true)
+		rmCancel()
+	}()
+	_, _ = c.WaitContainer(bCtx, cid)
 }
 
 // BuildManualWireGuardCommand produces a single copy-pasteable `docker run` fallback command for
@@ -370,9 +542,23 @@ func (c *Client) ApplyWireGuardMesh(ctx context.Context, fallbackImage string, r
 	}
 	img := c.resolveWireGuardImage(ctx, fallbackImage)
 
+	// Best-effort install a host systemd pre-Docker oneshot unit so on reboot tpwg0 and its IPv4
+	// address are created strictly Before=docker.service (preventing Docker Swarm from booting before
+	// the WireGuard interface exists and falling back to 127.0.0.1 / dropping workers).
+	bootPersistent := c.installWireGuardBootUnit(ctx, img, req)
+
 	// Recreate container cleanly without tearing down tpwg0 so active Swarm/VXLAN links stay uninterrupted.
 	_ = c.StopContainer(ctx, DefaultWireGuardContainerName, 2)
 	_ = c.RemoveContainer(ctx, DefaultWireGuardContainerName, true)
+
+	labels := map[string]string{
+		"tinypass.managed":      "true",
+		"tinypass.internal":     "wg-mesh",
+		"tinypass.wg.interface": iface,
+	}
+	if bootPersistent {
+		labels[wgBootLabelKey] = "true"
+	}
 
 	spec := RunSpec{
 		Name:          DefaultWireGuardContainerName,
@@ -382,11 +568,7 @@ func (c *Client) ApplyWireGuardMesh(ctx context.Context, fallbackImage string, r
 		NetworkMode:   "host",
 		CapAdd:        []string{"NET_ADMIN", "SYS_MODULE"},
 		RestartPolicy: "unless-stopped",
-		Labels: map[string]string{
-			"tinypass.managed":      "true",
-			"tinypass.internal":     "wg-mesh",
-			"tinypass.wg.interface": iface,
-		},
+		Labels:        labels,
 	}
 	cid, err := c.CreateAndStartContainer(ctx, spec)
 	if err != nil {
@@ -456,12 +638,16 @@ func formatWireGuardStartupError(raw string) error {
 	}
 }
 
-// TeardownWireGuardMesh deletes the host WireGuard interface and removes the `tinypass-wg-mesh` container.
+// TeardownWireGuardMesh deletes the host WireGuard interface, removes the `tinypass-wg-mesh` container,
+// and cleans up any host systemd pre-Docker boot unit installed for it.
 func (c *Client) TeardownWireGuardMesh(ctx context.Context, fallbackImage, ifaceName string) error {
 	iface, err := NormalizeWireGuardInterface(ifaceName)
 	if err != nil {
 		return err
 	}
+	img := c.resolveWireGuardImage(ctx, fallbackImage)
+	c.removeWireGuardBootUnit(ctx, img, iface)
+
 	deleted := false
 	if info, ierr := c.InspectContainer(ctx, DefaultWireGuardContainerName); ierr == nil && info != nil && info.State.Running {
 		if _, _, eerr := c.ExecCommandOutput(ctx, info.ID, []string{"/bin/sh", "-c", fmt.Sprintf("ip link del dev '%s' 2>/dev/null || true", iface)}); eerr == nil {
@@ -472,7 +658,6 @@ func (c *Client) TeardownWireGuardMesh(ctx context.Context, fallbackImage, iface
 	_ = c.RemoveContainer(ctx, DefaultWireGuardContainerName, true)
 
 	if !deleted {
-		img := c.resolveWireGuardImage(ctx, fallbackImage)
 		pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		cid, cerr := c.CreateAndStartContainer(pCtx, RunSpec{
@@ -505,6 +690,9 @@ func (c *Client) InspectWireGuardStatus(ctx context.Context, ifaceName string, v
 		return status, nil
 	}
 	status.ContainerRunning = true
+	if info.Config.Labels != nil && info.Config.Labels[wgBootLabelKey] == "true" {
+		status.BootPersistent = true
+	}
 
 	// Filter verifyPeers strictly to valid IPv4 addresses to keep shell command completely safe.
 	var cleanPeers []string

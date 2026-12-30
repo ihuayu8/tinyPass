@@ -267,3 +267,38 @@ func TestSwarmNetworkModeDetectionAndAutomatedSwitch(t *testing.T) {
 	}
 	t.Fatal("timed out waiting for swarm switch job to complete")
 }
+
+func TestSelectActiveSwarmMembersIncludesDownNodesWithOnlineAgentsAndDeduplicates(t *testing.T) {
+	nodes := []docker.SwarmNodeInfo{
+		{ID: "mgr-1", Hostname: "ip-172-26-5-22", Role: "manager", State: "ready", Addr: "127.0.0.1", IsSelf: true},
+		{ID: "wrk-down-online", Hostname: "ip-172-26-5-187", Role: "worker", State: "down", Addr: "10.200.0.2"},
+		{ID: "wrk-down-offline", Hostname: "ghost-worker", Role: "worker", State: "down", Addr: "10.200.0.99"},
+		{ID: "wrk-dup-down", Hostname: "ip-172-26-9-71", Role: "worker", State: "down", Addr: "10.200.0.3"},
+		{ID: "wrk-dup-ready", Hostname: "ip-172-26-9-71", Role: "worker", State: "ready", Addr: "10.200.0.3"},
+	}
+	bySwarmID := map[string]ServerMonitorItem{
+		"mgr-1":            {ID: "node-mgr", SwarmNodeID: "mgr-1"},
+		"wrk-down-online":  {ID: "swarm__node-mgr__wrk-down-online", SwarmNodeID: "wrk-down-online"},
+		"wrk-down-offline": {ID: "swarm__node-mgr__wrk-down-offline", SwarmNodeID: "wrk-down-offline"},
+		"wrk-dup-down":     {ID: "swarm__node-mgr__wrk-dup-down", SwarmNodeID: "wrk-dup-down"},
+		"wrk-dup-ready":    {ID: "swarm__node-mgr__wrk-dup-ready", SwarmNodeID: "wrk-dup-ready"},
+	}
+	online := map[string]bool{
+		"node-mgr":                          true,
+		"swarm__node-mgr__wrk-down-online":  true,
+		"swarm__node-mgr__wrk-dup-down":     true,
+		"swarm__node-mgr__wrk-dup-ready":    true,
+		"swarm__node-mgr__wrk-down-offline": false,
+	}
+
+	got := selectActiveSwarmMembers(nodes, bySwarmID, func(id string) bool { return online[id] })
+	if len(got) != 3 {
+		t.Fatalf("expected 3 active/recoverable members, got %d: %+v", len(got), got)
+	}
+	wantIDs := []string{"mgr-1", "wrk-down-online", "wrk-dup-ready"}
+	for i, want := range wantIDs {
+		if got[i].ID != want {
+			t.Fatalf("member[%d] = %q, want %q (all=%+v)", i, got[i].ID, want, got)
+		}
+	}
+}

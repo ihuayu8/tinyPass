@@ -39,13 +39,16 @@ type SwarmNodeInfo struct {
 
 // WireGuardClusterSummary exposes a lightweight overview of a cluster's WireGuard mesh in Swarm status responses.
 type WireGuardClusterSummary struct {
-	Configured    bool   `json:"configured"`
-	Active        bool   `json:"active"`
-	InterfaceName string `json:"interface_name,omitempty"`
-	SubnetCIDR    string `json:"subnet_cidr,omitempty"`
-	ListenPort    int    `json:"listen_port,omitempty"`
-	PeerCount     int    `json:"peer_count,omitempty"`
-	SwarmUsingWG  bool   `json:"swarm_using_wg,omitempty"`
+	Configured       bool   `json:"configured"`
+	Active           bool   `json:"active"`
+	InterfaceName    string `json:"interface_name,omitempty"`
+	SubnetCIDR       string `json:"subnet_cidr,omitempty"`
+	ListenPort       int    `json:"listen_port,omitempty"`
+	PeerCount        int    `json:"peer_count,omitempty"`
+	SwarmUsingWG     bool   `json:"swarm_using_wg,omitempty"`
+	NeedsRepair      bool   `json:"needs_repair,omitempty"`
+	RepairReason     string `json:"repair_reason,omitempty"`
+	DownOnlineAgents int    `json:"down_online_agents,omitempty"`
 }
 
 // SwarmClusterInfo captures Docker Swarm membership, join tokens, and member nodes for a host.
@@ -79,6 +82,7 @@ type SwarmActionRequest struct {
 	Action          string            `json:"action"` // init | join | rejoin | leave | update_node | remove_node
 	AdvertiseAddr   string            `json:"advertise_addr,omitempty"`
 	ListenAddr      string            `json:"listen_addr,omitempty"`
+	DataPathAddr    string            `json:"data_path_addr,omitempty"`
 	RemoteAddrs     []string          `json:"remote_addrs,omitempty"`
 	JoinToken       string            `json:"join_token,omitempty"`
 	Force           bool              `json:"force,omitempty"`
@@ -396,6 +400,12 @@ func (c *Client) InitSwarm(ctx context.Context, advertiseAddr, listenAddr string
 
 // InitSwarmWithOptions initializes or force-rebuilds a Docker Swarm cluster on this host.
 func (c *Client) InitSwarmWithOptions(ctx context.Context, advertiseAddr, listenAddr string, forceNewCluster bool) error {
+	return c.InitSwarmWithDataPath(ctx, advertiseAddr, listenAddr, "", forceNewCluster)
+}
+
+// InitSwarmWithDataPath initializes or force-rebuilds a Docker Swarm cluster with an optional explicit DataPathAddr
+// (e.g. a WireGuard interface IPv4 address so VXLAN overlay traffic stays pinned to the tunnel NIC).
+func (c *Client) InitSwarmWithDataPath(ctx context.Context, advertiseAddr, listenAddr, dataPathAddr string, forceNewCluster bool) error {
 	listenAddr = strings.TrimSpace(listenAddr)
 	if listenAddr == "" {
 		listenAddr = "0.0.0.0:2377"
@@ -413,11 +423,19 @@ func (c *Client) InitSwarmWithOptions(ctx context.Context, advertiseAddr, listen
 	if adv != "" {
 		payload["AdvertiseAddr"] = adv
 	}
+	if dp := strings.TrimSpace(dataPathAddr); dp != "" {
+		payload["DataPathAddr"] = dp
+	}
 	return c.doJSON(ctx, http.MethodPost, "/swarm/init", payload, nil)
 }
 
 // JoinSwarm joins this host to an existing Docker Swarm cluster.
 func (c *Client) JoinSwarm(ctx context.Context, remoteAddrs []string, joinToken, advertiseAddr, listenAddr string) error {
+	return c.JoinSwarmWithDataPath(ctx, remoteAddrs, joinToken, advertiseAddr, listenAddr, "")
+}
+
+// JoinSwarmWithDataPath joins this host to an existing Docker Swarm cluster with an optional explicit DataPathAddr.
+func (c *Client) JoinSwarmWithDataPath(ctx context.Context, remoteAddrs []string, joinToken, advertiseAddr, listenAddr, dataPathAddr string) error {
 	addrs := make([]string, 0, len(remoteAddrs))
 	for _, a := range remoteAddrs {
 		if s := strings.TrimSpace(a); s != "" {
@@ -439,6 +457,9 @@ func (c *Client) JoinSwarm(ctx context.Context, remoteAddrs []string, joinToken,
 	}
 	if adv := strings.TrimSpace(advertiseAddr); adv != "" {
 		payload["AdvertiseAddr"] = adv
+	}
+	if dp := strings.TrimSpace(dataPathAddr); dp != "" {
+		payload["DataPathAddr"] = dp
 	}
 	return c.doJSON(ctx, http.MethodPost, "/swarm/join", payload, nil)
 }
@@ -513,9 +534,9 @@ func (c *Client) RemoveSwarmNode(ctx context.Context, nodeID string, force bool)
 func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionRequest) error {
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "init":
-		return e.client.InitSwarmWithOptions(ctx, req.AdvertiseAddr, req.ListenAddr, req.ForceNewCluster)
+		return e.client.InitSwarmWithDataPath(ctx, req.AdvertiseAddr, req.ListenAddr, req.DataPathAddr, req.ForceNewCluster)
 	case "join":
-		return e.client.JoinSwarm(ctx, req.RemoteAddrs, req.JoinToken, req.AdvertiseAddr, req.ListenAddr)
+		return e.client.JoinSwarmWithDataPath(ctx, req.RemoteAddrs, req.JoinToken, req.AdvertiseAddr, req.ListenAddr, req.DataPathAddr)
 	case "rejoin":
 		if err := e.client.LeaveSwarm(ctx, true); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not part of a swarm") {
 			return fmt.Errorf("leave previous swarm: %w", err)
@@ -525,7 +546,7 @@ func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionReques
 			return ctx.Err()
 		case <-time.After(600 * time.Millisecond):
 		}
-		return e.client.JoinSwarm(ctx, req.RemoteAddrs, req.JoinToken, req.AdvertiseAddr, req.ListenAddr)
+		return e.client.JoinSwarmWithDataPath(ctx, req.RemoteAddrs, req.JoinToken, req.AdvertiseAddr, req.ListenAddr, req.DataPathAddr)
 	case "leave":
 		return e.client.LeaveSwarm(ctx, req.Force)
 	case "update_node":

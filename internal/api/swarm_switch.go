@@ -30,6 +30,7 @@ type SwarmSwitchMemberPlan struct {
 	PublicIP       string `json:"public_ip,omitempty"`
 	PrivateIP      string `json:"private_ip,omitempty"`
 	TargetAddr     string `json:"target_addr"`
+	DataPathAddr   string `json:"data_path_addr,omitempty"`
 	AgentRPCID     string `json:"agent_rpc_id,omitempty"`
 	AgentOnline    bool   `json:"agent_online"`
 	CanAutoRejoin  bool   `json:"can_auto_rejoin"`
@@ -135,6 +136,63 @@ func (t *swarmSwitchTracker) getByID(id string) *SwarmSwitchJob {
 	return t.cloneJob(t.jobs[id])
 }
 
+// selectActiveSwarmMembers returns the Swarm cluster members eligible for WireGuard setup or
+// Swarm network reconfiguration: always includes self and ready nodes, plus any down/unknown/disconnected
+// member whose tinyPass Agent is currently online (so broken WireGuard/Swarm links can be repaired
+// automatically instead of skipping or deleting live hosts). Duplicate entries sharing the same
+// hostname are deduplicated by preferring self > ready+online > ready > down+online.
+func selectActiveSwarmMembers(nodes []docker.SwarmNodeInfo, bySwarmID map[string]ServerMonitorItem, isOnline func(string) bool) []docker.SwarmNodeInfo {
+	rankOf := func(sn docker.SwarmNodeInfo) (include bool, rank int) {
+		item, hasItem := bySwarmID[sn.ID]
+		agentOnline := hasItem && item.ID != "" && isOnline != nil && isOnline(item.ID)
+		if sn.IsSelf {
+			return true, 4
+		}
+		if sn.State == "ready" {
+			if agentOnline {
+				return true, 3
+			}
+			return true, 2
+		}
+		if agentOnline {
+			return true, 1
+		}
+		return false, 0
+	}
+
+	type candidate struct {
+		node docker.SwarmNodeInfo
+		rank int
+		idx  int
+	}
+	chosenByKey := make(map[string]candidate, len(nodes))
+	order := make([]string, 0, len(nodes))
+	for i, sn := range nodes {
+		ok, rank := rankOf(sn)
+		if !ok {
+			continue
+		}
+		key := "id:" + sn.ID
+		if h := strings.ToLower(strings.TrimSpace(sn.Hostname)); h != "" {
+			key = "host:" + h
+		}
+		if prev, exists := chosenByKey[key]; exists {
+			if rank > prev.rank {
+				chosenByKey[key] = candidate{node: sn, rank: rank, idx: prev.idx}
+			}
+		} else {
+			chosenByKey[key] = candidate{node: sn, rank: rank, idx: i}
+			order = append(order, key)
+		}
+	}
+
+	out := make([]docker.SwarmNodeInfo, 0, len(order))
+	for _, k := range order {
+		out = append(out, chosenByKey[k].node)
+	}
+	return out
+}
+
 func (s *Server) buildSwarmSwitchPlan(ctx context.Context, node *store.Node, sw *docker.SwarmClusterInfo, mode string) *SwarmSwitchPlan {
 	allNodes, _ := s.store.ListNodes(ctx)
 	allNodes = store.FilterVisibleNodes(allNodes)
@@ -166,11 +224,8 @@ func (s *Server) buildSwarmSwitchPlan(ctx context.Context, node *store.Node, sw 
 		}
 	}
 
-	for _, sn := range sw.SwarmNodes {
-		// Skip already-dead/ghost nodes (down / unknown / disconnected); they will be cleaned up after switch.
-		if !sn.IsSelf && sn.State != "ready" {
-			continue
-		}
+	selected := selectActiveSwarmMembers(sw.SwarmNodes, bySwarmID, s.hub.IsNodeOnline)
+	for _, sn := range selected {
 		item, hasItem := bySwarmID[sn.ID]
 		pubIP := netutil.PreferPublicIPv4(item.PublicIP, sn.Addr)
 		privIP := netutil.PrivateIP(item.PrivateIP)
@@ -452,7 +507,7 @@ func modeLabelZh(mode string) string {
 	return "公网集群"
 }
 
-func buildManualRejoinCommand(token, memberAddr, managerAddr string) string {
+func buildManualRejoinCommand(token, memberAddr, dataPathAddr, managerAddr string) string {
 	parts := []string{
 		"docker swarm leave --force && docker swarm join",
 		"--token", token,
@@ -460,6 +515,9 @@ func buildManualRejoinCommand(token, memberAddr, managerAddr string) string {
 	}
 	if memberAddr != "" {
 		parts = append(parts, "--advertise-addr", memberAddr)
+	}
+	if dp := strings.TrimSpace(dataPathAddr); dp != "" {
+		parts = append(parts, "--data-path-addr", dp)
 	}
 	parts = append(parts, managerAddr)
 	return strings.Join(parts, " ")
@@ -522,6 +580,7 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 		Action:          "init",
 		ListenAddr:      "0.0.0.0:2377",
 		AdvertiseAddr:   mgrIP,
+		DataPathAddr:    mgrPlan.DataPathAddr,
 		ForceNewCluster: true,
 	})
 	initCancel()
@@ -609,7 +668,7 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 				if strings.EqualFold(m.Role, "manager") && rebuilt.ManagerToken != "" {
 					tok = rebuilt.ManagerToken
 				}
-				manualCmd := buildManualRejoinCommand(tok, m.TargetAddr, mgrEndpoint)
+				manualCmd := buildManualRejoinCommand(tok, m.TargetAddr, m.DataPathAddr, mgrEndpoint)
 
 				if m.TargetAddr == "" || netutil.IsLoopbackOrUnspecified(m.TargetAddr) {
 					update(func(j *SwarmSwitchJob) {
@@ -648,6 +707,7 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 					JoinToken:     tok,
 					ListenAddr:    "0.0.0.0:2377",
 					AdvertiseAddr: m.TargetAddr,
+					DataPathAddr:  m.DataPathAddr,
 				})
 				rCancel()
 				if rerr != nil {

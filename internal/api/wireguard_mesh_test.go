@@ -459,3 +459,302 @@ func TestWireGuardSafetyGateBlocksSwarmSwitchWhenTunnelFails(t *testing.T) {
 		t.Fatalf("expected partial unverified job without Swarm switch, got status=%s verified=%v switched=%v", job.Status, job.TunnelVerified, job.SwarmSwitched)
 	}
 }
+
+func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T) {
+	s, st, _, _, owner := setupNodeVisibilityServer(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	mgrNode := &store.Node{
+		Name:            "aws-rebooted",
+		Mode:            "remote",
+		HostIP:          "3.106.114.51",
+		TokenHash:       crypto.HashToken("wg-repair-mgr"),
+		Status:          "online",
+		DockerAvailable: true,
+		SystemInfo: store.NodeSystemInfo{
+			PublicIP:  "3.106.114.51",
+			PrivateIP: "172.26.5.22",
+			Hostname:  "ip-172-26-5-22",
+		},
+	}
+	if err := st.CreateNode(ctx, mgrNode); err != nil {
+		t.Fatal(err)
+	}
+	workerToken, err := s.getOrCreateSwarmAgentToken(ctx, mgrNode.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed an existing WireGuard mesh configuration with stale endpoints from before reboot.
+	privM, pubM, _ := docker.GenerateWireGuardKeyPair()
+	privW1, pubW1, _ := docker.GenerateWireGuardKeyPair()
+	privW2, pubW2, _ := docker.GenerateWireGuardKeyPair()
+	psk, _ := docker.GenerateWireGuardPresharedKey()
+	if err := s.saveWireGuardMeshState(ctx, mgrNode.ID, &wireGuardMeshState{
+		InterfaceName: "tpwg0",
+		SubnetCIDR:    "10.200.0.0/24",
+		ListenPort:    51820,
+		MTU:           1420,
+		PresharedKey:  psk,
+		Peers: map[string]*wireGuardMeshPeerRecord{
+			"host:ip-172-26-5-22":  {Key: "host:ip-172-26-5-22", Hostname: "ip-172-26-5-22", SwarmNodeID: "q1qex68wgmbc", MeshIP: "10.200.0.1", EndpointIP: "3.106.114.51", PrivateKey: privM, PublicKey: pubM},
+			"host:ip-172-26-5-187": {Key: "host:ip-172-26-5-187", Hostname: "ip-172-26-5-187", SwarmNodeID: "cleuaozytflv", MeshIP: "10.200.0.2", EndpointIP: "13.239.97.100", PrivateKey: privW1, PublicKey: pubW1},
+			"host:ip-172-26-9-71":  {Key: "host:ip-172-26-9-71", Hostname: "ip-172-26-9-71", SwarmNodeID: "w73omnqqx4hr", MeshIP: "10.200.0.3", EndpointIP: "54.252.10.10", PrivateKey: privW2, PublicKey: pubW2},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	router := s.Router()
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	// Simulate exact post-reboot broken cluster: Manager fell back to 127.0.0.1 and both workers are down in Swarm
+	// even though their Agents are online (and Worker 1's public IP changed to 13.239.97.149).
+	var mu sync.Mutex
+	sw := docker.SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "q1qex68wgmbc",
+		NodeAddr:         "127.0.0.1",
+		ClusterID:        "cluster-reboot",
+		Managers:         1,
+		NodesCount:       4,
+		WorkerToken:      "SWMTKN-1-worker-repair",
+		ManagerToken:     "SWMTKN-1-mgr-repair",
+		RemoteManagers:   []string{"127.0.0.1:2377"},
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "q1qex68wgmbc", Hostname: "ip-172-26-5-22", Role: "manager", State: "ready", Availability: "active", Addr: "127.0.0.1", ManagerAddr: "127.0.0.1:2377", IsSelf: true, Leader: true, Reachability: "reachable"},
+			{ID: "cleuaozytflv", Hostname: "ip-172-26-5-187", Role: "worker", State: "down", Availability: "active", Addr: "10.200.0.2"},
+			{ID: "w73omnqqx4hr", Hostname: "ip-172-26-9-71", Role: "worker", State: "down", Availability: "active", Addr: "10.200.0.3"},
+			{ID: "dead-ghost-1", Hostname: "old-decommissioned", Role: "worker", State: "down", Availability: "active", Addr: "10.200.0.9"},
+		},
+	}
+
+	wgApplied := map[string]docker.WireGuardSetupRequest{}
+	dataPathSeen := map[string]string{}
+	var wg sync.WaitGroup
+	agentCtx, stopAgents := context.WithCancel(ctx)
+	defer wg.Wait()
+	defer stopAgents()
+
+	connectNode := func(swarmID, hostname, pubIP, privIP string, isMgr bool) {
+		headers := http.Header{}
+		headers.Set(hub.HeaderAgentCapabilities, strings.Join(hub.AgentCapabilities(), ","))
+		headers.Set(hub.HeaderAgentVersion, "0.5.0")
+		id := mgrNode.ID
+		if !isMgr {
+			headers.Set("Authorization", "Bearer "+workerToken)
+			headers.Set(hub.HeaderAgentRole, "swarm-member")
+			headers.Set(hub.HeaderClusterNodeID, mgrNode.ID)
+			headers.Set(hub.HeaderSwarmNodeID, swarmID)
+			headers.Set(hub.HeaderSwarmHostname, hostname)
+			id = hub.SwarmMemberKey(mgrNode.ID, swarmID)
+		} else {
+			headers.Set("Authorization", "Bearer wg-repair-mgr")
+		}
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/agent/ws", &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() {
+			defer ws.CloseNow()
+			for {
+				var env hub.Envelope
+				if wsjson.Read(agentCtx, ws, &env) != nil {
+					return
+				}
+				var data any
+				switch env.Type {
+				case hub.MsgSwarmInspect:
+					mu.Lock()
+					cp := sw
+					cp.SwarmNodes = append([]docker.SwarmNodeInfo(nil), sw.SwarmNodes...)
+					mu.Unlock()
+					data = cp
+				case hub.MsgWireGuardMesh:
+					var req docker.WireGuardSetupRequest
+					_ = json.Unmarshal(env.Payload, &req)
+					mu.Lock()
+					if req.Action == "up" {
+						wgApplied[hostname] = req
+					}
+					savedReq := wgApplied[hostname]
+					mu.Unlock()
+					var peers []docker.WireGuardPeerStatus
+					for _, p := range savedReq.Peers {
+						pip := strings.TrimSuffix(p.AllowedIPs, "/32")
+						peers = append(peers, docker.WireGuardPeerStatus{
+							PublicKey:       p.PublicKey,
+							Endpoint:        p.Endpoint,
+							AllowedIPs:      p.AllowedIPs,
+							PeerIP:          pip,
+							LatestHandshake: time.Now().Unix(),
+							HandshakeRecent: true,
+							PingOK:          true,
+							PingLatencyMS:   0.6,
+						})
+					}
+					ipOnly := strings.Split(savedReq.AddressCIDR, "/")[0]
+					data = docker.WireGuardNodeStatus{
+						Active:           req.Action != "down",
+						ContainerRunning: req.Action != "down",
+						BootPersistent:   true,
+						InterfaceName:    "tpwg0",
+						AddressCIDR:      savedReq.AddressCIDR,
+						IP:               ipOnly,
+						ListenPort:       savedReq.ListenPort,
+						MTU:              savedReq.MTU,
+						Peers:            peers,
+					}
+				case hub.MsgSwarmAction:
+					var req docker.SwarmActionRequest
+					_ = json.Unmarshal(env.Payload, &req)
+					mu.Lock()
+					switch req.Action {
+					case "init":
+						dataPathSeen[hostname] = req.DataPathAddr
+						sw.NodeAddr = req.AdvertiseAddr
+						sw.RemoteManagers = []string{req.AdvertiseAddr + ":2377"}
+						sw.SwarmNodes[0].Addr = req.AdvertiseAddr
+						sw.SwarmNodes[0].ManagerAddr = req.AdvertiseAddr + ":2377"
+					case "rejoin":
+						dataPathSeen[hostname] = req.DataPathAddr
+						sw.SwarmNodes = append(sw.SwarmNodes, docker.SwarmNodeInfo{
+							ID: "new-" + swarmID, Hostname: hostname, Role: "worker", State: "ready", Availability: "active", Addr: req.AdvertiseAddr,
+						})
+					case "remove_node":
+						var kept []docker.SwarmNodeInfo
+						for _, sn := range sw.SwarmNodes {
+							if sn.ID != req.SwarmNodeID {
+								kept = append(kept, sn)
+							}
+						}
+						sw.SwarmNodes = kept
+					}
+					mu.Unlock()
+					data = map[string]any{"ok": true}
+				case hub.MsgEnsureSwarmAgent:
+					data = map[string]any{"changed": false}
+				default:
+					continue
+				}
+				raw, _ := json.Marshal(data)
+				resp, _ := json.Marshal(hub.CommandResultPayload{OK: true, Data: raw})
+				if wsjson.Write(ctx, ws, hub.Envelope{Type: hub.MsgCommandResult, RequestID: env.RequestID, Payload: resp}) != nil {
+					return
+				}
+			}
+		})
+		for !s.hub.IsNodeOnline(id) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !isMgr {
+			hbRaw, _ := json.Marshal(hub.HeartbeatPayload{
+				AgentVersion:    "0.5.0",
+				HostIP:          pubIP,
+				DockerAvailable: true,
+				SystemInfo:      store.NodeSystemInfo{PublicIP: pubIP, PrivateIP: privIP, Hostname: hostname},
+				Capabilities:    hub.AgentCapabilities(),
+			})
+			_ = wsjson.Write(ctx, ws, hub.Envelope{Type: hub.MsgHeartbeat, Payload: hbRaw})
+		}
+	}
+
+	connectNode("q1qex68wgmbc", "ip-172-26-5-22", "3.106.114.51", "172.26.5.22", true)
+	connectNode("cleuaozytflv", "ip-172-26-5-187", "13.239.97.149", "172.26.5.187", false)
+	connectNode("w73omnqqx4hr", "ip-172-26-9-71", "54.252.10.20", "172.26.9.71", false)
+	time.Sleep(100 * time.Millisecond)
+
+	// 1. Inspect Swarm: must flag NeedsRepair=true, Active=false, DownOnlineAgents=2.
+	swReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+mgrNode.ID+"/swarm", nil)
+	swReq.Header.Set("Authorization", "Bearer "+owner)
+	swRec := httptest.NewRecorder()
+	router.ServeHTTP(swRec, swReq)
+	if swRec.Code != http.StatusOK {
+		t.Fatalf("inspect swarm failed (%d): %s", swRec.Code, swRec.Body.String())
+	}
+	var swInfo docker.SwarmClusterInfo
+	if err := json.Unmarshal(swRec.Body.Bytes(), &swInfo); err != nil {
+		t.Fatal(err)
+	}
+	if swInfo.WireGuardMesh == nil || !swInfo.WireGuardMesh.NeedsRepair || swInfo.WireGuardMesh.Active || swInfo.WireGuardMesh.DownOnlineAgents != 2 {
+		t.Fatalf("expected wireguard needs_repair=true, active=false, down_online_agents=2; got %+v", swInfo.WireGuardMesh)
+	}
+
+	// 2. WireGuard plan must include Manager + both down-but-online workers (3 members, excluding dead-ghost-1)
+	// and automatically pick up Worker 1's new live public IP 13.239.97.149.
+	planReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/plan", nil)
+	planReq.Header.Set("Authorization", "Bearer "+owner)
+	planRec := httptest.NewRecorder()
+	router.ServeHTTP(planRec, planReq)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("plan failed (%d): %s", planRec.Code, planRec.Body.String())
+	}
+	var plan WireGuardMeshPlan
+	if err := json.Unmarshal(planRec.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if !plan.NeedsRepair || len(plan.Members) != 3 {
+		t.Fatalf("expected needs_repair=true and 3 recoverable members, got needs_repair=%v len=%d members=%+v", plan.NeedsRepair, len(plan.Members), plan.Members)
+	}
+	byHost := map[string]WireGuardMeshMemberPlan{}
+	for _, m := range plan.Members {
+		byHost[m.Hostname] = m
+	}
+	if byHost["ip-172-26-5-187"].EndpointIP != "13.239.97.149" || byHost["ip-172-26-5-187"].MeshIP != "10.200.0.2" || byHost["ip-172-26-5-187"].State != "down" {
+		t.Fatalf("unexpected worker1 plan: %+v", byHost["ip-172-26-5-187"])
+	}
+	if byHost["ip-172-26-9-71"].EndpointIP != "54.252.10.20" || byHost["ip-172-26-9-71"].MeshIP != "10.200.0.3" || byHost["ip-172-26-9-71"].State != "down" {
+		t.Fatalf("unexpected worker2 plan: %+v", byHost["ip-172-26-9-71"])
+	}
+
+	// 3. Apply WireGuard repair: rebuilds Manager on 10.200.0.1, rejoins both down workers with DataPathAddr,
+	// removes old down/ghost entries, and clears NeedsRepair!
+	body := `{"interface_name":"tpwg0","subnet_cidr":"10.200.0.0/24","listen_port":51820,"mtu":1420,"auto_switch_swarm":true}`
+	applyReq := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/apply", strings.NewReader(body))
+	applyReq.Header.Set("Authorization", "Bearer "+owner)
+	applyRec := httptest.NewRecorder()
+	router.ServeHTTP(applyRec, applyReq)
+	if applyRec.Code != http.StatusAccepted {
+		t.Fatalf("apply repair failed (%d): %s", applyRec.Code, applyRec.Body.String())
+	}
+	var job WireGuardMeshJob
+	_ = json.Unmarshal(applyRec.Body.Bytes(), &job)
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		stReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/status?job_id="+job.ID, nil)
+		stReq.Header.Set("Authorization", "Bearer "+owner)
+		stRec := httptest.NewRecorder()
+		router.ServeHTTP(stRec, stReq)
+		var resp struct {
+			Job *WireGuardMeshJob `json:"job"`
+		}
+		_ = json.Unmarshal(stRec.Body.Bytes(), &resp)
+		if resp.Job != nil && resp.Job.Status != "running" {
+			job = *resp.Job
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if job.Status != "completed" || !job.TunnelVerified || !job.SwarmSwitched {
+		t.Fatalf("expected completed repair job, got status=%s verified=%v switched=%v err=%q logs=%v", job.Status, job.TunnelVerified, job.SwarmSwitched, job.Error, job.Logs)
+	}
+	mu.Lock()
+	dpMgr := dataPathSeen["ip-172-26-5-22"]
+	dpW1 := dataPathSeen["ip-172-26-5-187"]
+	dpW2 := dataPathSeen["ip-172-26-9-71"]
+	mu.Unlock()
+	if dpMgr != "10.200.0.1" || dpW1 != "10.200.0.2" || dpW2 != "10.200.0.3" {
+		t.Fatalf("expected explicit DataPathAddr for all nodes, got mgr=%q w1=%q w2=%q", dpMgr, dpW1, dpW2)
+	}
+	if job.Swarm == nil || job.Swarm.WireGuardMesh == nil || !job.Swarm.WireGuardMesh.SwarmUsingWG || job.Swarm.WireGuardMesh.NeedsRepair {
+		t.Fatalf("expected healed Swarm WireGuard status with needs_repair=false, got %+v", job.Swarm)
+	}
+	if len(job.Swarm.SwarmNodes) != 3 {
+		t.Fatalf("expected 3 healthy nodes after cleanup of old down/ghost entries, got %+v", job.Swarm.SwarmNodes)
+	}
+}

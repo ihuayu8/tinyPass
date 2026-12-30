@@ -506,17 +506,27 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
               )}
               {isActive && info.wireguard_mesh?.configured && (
                 <Badge
-                  variant={info.wireguard_mesh.swarm_using_wg ? 'success' : 'info'}
+                  variant={
+                    info.wireguard_mesh.needs_repair
+                      ? 'warning'
+                      : info.wireguard_mesh.swarm_using_wg
+                        ? 'success'
+                        : 'info'
+                  }
                   className="text-[10px]"
                 >
                   <ShieldCheck className="h-2.5 w-2.5" />
-                  {info.wireguard_mesh.swarm_using_wg
+                  {info.wireguard_mesh.needs_repair
                     ? lang === 'zh'
-                      ? `WireGuard 内网 (${info.wireguard_mesh.subnet_cidr})`
-                      : `WireGuard (${info.wireguard_mesh.subnet_cidr})`
-                    : lang === 'zh'
-                      ? 'WireGuard 已配置'
-                      : 'WireGuard Ready'}
+                      ? `WireGuard 待修复 (${info.wireguard_mesh.subnet_cidr})`
+                      : `WireGuard Needs Repair (${info.wireguard_mesh.subnet_cidr})`
+                    : info.wireguard_mesh.swarm_using_wg
+                      ? lang === 'zh'
+                        ? `WireGuard 内网 (${info.wireguard_mesh.subnet_cidr})`
+                        : `WireGuard (${info.wireguard_mesh.subnet_cidr})`
+                      : lang === 'zh'
+                        ? 'WireGuard 已配置'
+                        : 'WireGuard Ready'}
                 </Badge>
               )}
             </div>
@@ -578,17 +588,21 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
               {info.control_available && info.swarm_nodes.length > 1 && (
                 <Button
                   size="sm"
-                  variant={info.nat_vxlan_warning ? 'default' : 'outline'}
+                  variant={info.nat_vxlan_warning || info.wireguard_mesh?.needs_repair ? 'default' : 'outline'}
                   onClick={() => setWgOpen(true)}
                 >
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  {info.wireguard_mesh?.configured
+                  {info.wireguard_mesh?.needs_repair
                     ? lang === 'zh'
-                      ? 'WireGuard 内网'
-                      : 'WireGuard Mesh'
-                    : lang === 'zh'
-                      ? '一键 WireGuard 组网'
-                      : 'WireGuard Mesh'}
+                      ? '一键修复 WireGuard'
+                      : 'Repair WireGuard'
+                    : info.wireguard_mesh?.configured
+                      ? lang === 'zh'
+                        ? 'WireGuard 内网'
+                        : 'WireGuard Mesh'
+                      : lang === 'zh'
+                        ? '一键 WireGuard 组网'
+                        : 'WireGuard Mesh'}
                 </Button>
               )}
               {info.control_available && (
@@ -640,6 +654,32 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
           )}
         </div>
       </div>
+
+      {/* WireGuard / Swarm Desync Repair Banner */}
+      {isActive && info.control_available && info.wireguard_mesh?.needs_repair && (
+        <div className="flex flex-col gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+            <div className="space-y-1">
+              <div className="font-semibold text-amber-700 dark:text-amber-300">
+                {lang === 'zh'
+                  ? '检测到 WireGuard 虚拟内网或 Swarm 节点通信异常'
+                  : 'WireGuard Mesh / Swarm Node Desync Detected'}
+              </div>
+              <div className="leading-relaxed text-muted-foreground">
+                {info.wireguard_mesh.repair_reason ||
+                  (lang === 'zh'
+                    ? '部分成员节点 Agent 在线但 Swarm 状态离线，或 Manager 地址回退为 127.0.0.1（常见于宿主机重启导致 Docker 早于 WireGuard 网卡启动）。点击右侧按钮可自动修复隧道、安装开机持久化并重连全部离线节点。'
+                    : 'Some Swarm nodes are down while their Agents are online, or Manager fell back to 127.0.0.1 (commonly after reboot if Docker started before WireGuard). Click to repair tunnels, install pre-Docker boot persistence, and rejoin nodes.')}
+              </div>
+            </div>
+          </div>
+          <Button size="sm" className="shrink-0" onClick={() => setWgOpen(true)}>
+            <ShieldCheck className="h-3.5 w-3.5" />
+            {lang === 'zh' ? '一键修复 WireGuard 与离线节点' : 'Repair WireGuard & Rejoin'}
+          </Button>
+        </div>
+      )}
 
       {/* Proactive 1:1 NAT VXLAN Warning Banner */}
       {isActive && info.control_available && info.nat_vxlan_warning && (
@@ -825,7 +865,12 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-[11px]">
-                        <div>{sn.addr || '—'}</div>
+                        <div className={sn.addr === '127.0.0.1' ? 'font-semibold text-rose-400' : undefined}>
+                          {sn.addr || '—'}
+                        </div>
+                        {sn.manager_addr && sn.manager_addr.replace(/:2377$/, '') !== sn.addr && (
+                          <div className="text-[10px] text-amber-500">Mgr: {sn.manager_addr}</div>
+                        )}
                         <div className="text-[10px] text-muted-foreground">
                           {sn.cpu_cores ? `${sn.cpu_cores}c` : '—'} · {formatBytes(sn.mem_bytes)} · {sn.arch || 'linux'}
                         </div>
@@ -1125,11 +1170,16 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
                         {switchPlan.members.map((m) => (
                           <TableRow key={m.swarm_node_id}>
                             <TableCell className="text-xs">
-                              <div className="flex items-center gap-1.5 font-medium">
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium">
                                 <span>{m.hostname || m.swarm_node_id.slice(0, 12)}</span>
                                 <Badge variant={m.is_self ? 'info' : 'secondary'} className="text-[9px] px-1.5 py-0">
                                   {m.is_self ? 'Manager' : m.role}
                                 </Badge>
+                                {m.state && m.state !== 'ready' && (
+                                  <Badge variant="warning" className="text-[9px] px-1.5 py-0">
+                                    {m.state}
+                                  </Badge>
+                                )}
                               </div>
                             </TableCell>
                             <TableCell className="font-mono text-[11px]">

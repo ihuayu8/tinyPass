@@ -78,8 +78,28 @@ func TestRenderWireGuardConfAndScriptValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildWireGuardContainerScript failed: %v", err)
 	}
-	if !strings.Contains(script, "wg syncconf") || !strings.Contains(script, wgReadyMarker) {
-		t.Fatalf("unexpected container script:\n%s", script)
+	for _, want := range []string{"wg syncconf", wgReadyMarker, "wg show \"$IFACE\" listen-port", "CUR_LINK"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected container script to contain %q:\n%s", want, script)
+		}
+	}
+
+	confBoot, upScript, unitContent, err := BuildWireGuardBootUnitFiles(req)
+	if err != nil {
+		t.Fatalf("BuildWireGuardBootUnitFiles failed: %v", err)
+	}
+	if confBoot != conf {
+		t.Fatalf("boot conf mismatch")
+	}
+	for _, want := range []string{"IFACE='tpwg0'", "ADDR='10.200.0.1/24'", "ip link add dev \"$IFACE\" type wireguard", "wg syncconf"} {
+		if !strings.Contains(upScript, want) {
+			t.Fatalf("expected boot upScript to contain %q:\n%s", want, upScript)
+		}
+	}
+	for _, want := range []string{"Before=docker.service containerd.service", "After=network-online.target", "Type=oneshot", "ExecStart=/etc/tinypass/wg/tpwg0-up.sh"} {
+		if !strings.Contains(unitContent, want) {
+			t.Fatalf("expected systemd unit to contain %q:\n%s", want, unitContent)
+		}
 	}
 
 	// Reject shell injection via interface name.

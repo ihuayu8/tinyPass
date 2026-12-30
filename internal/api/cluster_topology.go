@@ -869,7 +869,7 @@ func (s *Server) aggregateSwarm(node store.Node, allNodes []store.Node, snap mon
 					PublicIP:          pubIP,
 					PrivateIP:         privIP,
 					SystemInfo:        sysInfo,
-					DockerAvailable:   sn.State == "ready",
+					DockerAvailable:   sn.State == "ready" || (hasMem && memSnap.Online && memSnap.DockerAvailable),
 					LastSeenAt:        lastSeen,
 				}
 			}
