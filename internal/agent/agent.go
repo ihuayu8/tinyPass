@@ -34,7 +34,7 @@ type Runner struct {
 }
 
 func NewRunner(cfg *config.Config, version string, exec *docker.Executor, p *proxy.Engine, logger *slog.Logger) *Runner {
-	return &Runner{
+	r := &Runner{
 		cfg:       cfg,
 		version:   version,
 		exec:      exec,
@@ -43,6 +43,15 @@ func NewRunner(cfg *config.Config, version string, exec *docker.Executor, p *pro
 		logger:    logger,
 		ptys:      make(map[string]*docker.PTYSession),
 	}
+	if p != nil && exec != nil {
+		p.SetUpstreamResolver(func(rCtx context.Context, spec hub.ProxyRouteSpec) (string, error) {
+			if spec.Service == nil {
+				return "", fmt.Errorf("missing service metadata")
+			}
+			return exec.ResolveServiceUpstream(rCtx, spec.Service, spec.TargetService, spec.TargetPort)
+		})
+	}
+	return r
 }
 
 // Run maintains a resilient encrypted WebSocket connection to the Control Plane.
@@ -50,6 +59,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.cfg.ServerURL == "" || r.cfg.NodeToken == "" {
 		return fmt.Errorf("agent mode requires TINYPASS_SERVER_URL and TINYPASS_NODE_TOKEN")
 	}
+
+	// Proactively attach the agent container to any existing managed Swarm overlay network
+	// so the built-in edge reverse proxy can immediately dial Swarm service containers.
+	go func() {
+		nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		r.exec.Client().EnsureSelfConnectedToManagedNetworks(nCtx, r.cfg.NetworkName)
+	}()
 
 	if r.cfg.EnableProxy && r.proxy != nil {
 		go func() {

@@ -739,6 +739,28 @@ func (e *Executor) ResolveServiceUpstream(ctx context.Context, svc *store.Servic
 				}
 			}
 		}
+		// Multi-node Swarm fallback: task container may be scheduled on a different worker node,
+		// so InspectContainer on this host returns 404 while task NetworksAttachments has its overlay IP.
+		for _, t := range tasks {
+			if t.DesiredState != "running" || t.State != "running" || len(t.NetworkIPs) == 0 {
+				continue
+			}
+			for _, preferred := range []string{e.networkName, e.networkName + "-overlay"} {
+				if ip := strings.TrimSpace(t.NetworkIPs[preferred]); ip != "" {
+					if e.client.EnsureSelfConnectedToNetwork(ctx, preferred) == nil {
+						return fmt.Sprintf("http://%s:%d", ip, targetPort), nil
+					}
+				}
+			}
+			for netName, ip := range t.NetworkIPs {
+				if isNonAttachableDockerNetwork(netName) || strings.TrimSpace(ip) == "" {
+					continue
+				}
+				if e.client.EnsureSelfConnectedToNetwork(ctx, netName) == nil {
+					return fmt.Sprintf("http://%s:%d", strings.TrimSpace(ip), targetPort), nil
+				}
+			}
+		}
 	}
 
 	// Fallback for legacy container

@@ -882,13 +882,12 @@ func (h *Hub) SyncNodeRoutes(ctx context.Context, nodeID string) error {
 			ForceHTTPS:    d.ForceHTTPS,
 			CustomHeaders: d.CustomHeaders,
 		}
+		svCopy := sv
+		spec.Service = &svCopy
 		if nodeID == h.localNodeID {
 			if upstream, uerr := h.localExec.ResolveServiceUpstream(ctx, &sv, d.TargetService, d.TargetPort); uerr == nil {
 				spec.UpstreamURL = upstream
 			}
-		} else {
-			svCopy := sv
-			spec.Service = &svCopy
 		}
 		routes = append(routes, spec)
 	}

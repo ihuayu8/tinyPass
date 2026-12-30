@@ -107,11 +107,18 @@ func main() {
 			if err := dockerClient.EnsureSwarm(swCtx); err != nil {
 				logger.Warn("docker swarm auto-init skipped", "err", err)
 			}
+			dockerClient.EnsureSelfConnectedToManagedNetworks(swCtx, cfg.NetworkName)
 		}()
 	}
 
 	// Start built-in Go reverse proxy, apply saved ACME/DNS-01 settings & hydrate existing routes
 	if proxyEngine != nil {
+		proxyEngine.SetUpstreamResolver(func(rCtx context.Context, spec hub.ProxyRouteSpec) (string, error) {
+			if spec.Service == nil {
+				return "", errors.New("missing service metadata")
+			}
+			return dockerExec.ResolveServiceUpstream(rCtx, spec.Service, spec.TargetService, spec.TargetPort)
+		})
 		savedSettings := st.GetAllSettings(ctx)
 		if savedSettings["acme_email"] != "" || savedSettings["dns01_provider"] != "" {
 			proxyEngine.ConfigureACME(savedSettings["acme_email"], savedSettings["dns01_provider"], savedSettings["cf_api_token"])

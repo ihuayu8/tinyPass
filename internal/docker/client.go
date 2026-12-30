@@ -13,18 +13,33 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const apiVersion = "v1.45"
 
+var (
+	detectRunningInContainer = func() bool {
+		_, err := os.Stat("/.dockerenv")
+		return err == nil
+	}
+	detectHostname = os.Hostname
+	readProcFile   = os.ReadFile
+	hexContainerID = regexp.MustCompile(`(?:/containers/|docker-)([0-9a-f]{64})`)
+)
+
 // Client talks directly to the Docker Engine API over Unix socket with zero heavy SDK bloat.
 type Client struct {
-	socketPath string
-	httpClient *http.Client
+	socketPath      string
+	httpClient      *http.Client
+	selfMu          sync.Mutex
+	selfContainerID string
 }
 
 // NewClient initializes a lightweight Docker Engine REST client.
@@ -185,6 +200,9 @@ type ContainerInspect struct {
 		Image  string            `json:"Image"`
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
+	HostConfig struct {
+		NetworkMode string `json:"NetworkMode"`
+	} `json:"HostConfig"`
 	NetworkSettings struct {
 		IPAddress string `json:"IPAddress"`
 		Networks  map[string]struct {
@@ -199,6 +217,130 @@ func (c *Client) InspectContainer(ctx context.Context, idOrName string) (*Contai
 		return nil, err
 	}
 	return &out, nil
+}
+
+func isNonAttachableDockerNetwork(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "none", "host", "ingress", "docker_gwbridge":
+		return true
+	default:
+		return false
+	}
+}
+
+// ConnectContainerToNetwork attaches containerID to an existing bridge or attachable overlay network.
+func (c *Client) ConnectContainerToNetwork(ctx context.Context, networkIDOrName, containerID string) error {
+	networkIDOrName = strings.TrimSpace(networkIDOrName)
+	containerID = strings.TrimSpace(containerID)
+	if networkIDOrName == "" || containerID == "" {
+		return errors.New("network and container ID are required")
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/networks/"+url.PathEscape(networkIDOrName)+"/connect", map[string]any{
+		"Container": containerID,
+	}, nil)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "already exists in network") || strings.Contains(msg, "already connected") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// InspectSelfContainer inspects the Docker container currently running this tinyPass process.
+func (c *Client) InspectSelfContainer(ctx context.Context) (*ContainerInspect, error) {
+	if !detectRunningInContainer() {
+		return nil, errors.New("not running inside a container")
+	}
+
+	c.selfMu.Lock()
+	cached := c.selfContainerID
+	c.selfMu.Unlock()
+	if cached != "" {
+		if info, err := c.InspectContainer(ctx, cached); err == nil {
+			return info, nil
+		}
+	}
+
+	var candidates []string
+	seen := map[string]bool{}
+	addCandidate := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			candidates = append(candidates, id)
+		}
+	}
+	if hn, err := detectHostname(); err == nil {
+		addCandidate(hn)
+	}
+	for _, procPath := range []string{"/proc/self/mountinfo", "/proc/self/cgroup"} {
+		if raw, err := readProcFile(procPath); err == nil {
+			if m := hexContainerID.FindSubmatch(raw); len(m) == 2 {
+				addCandidate(string(m[1]))
+			}
+		}
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		info, err := c.InspectContainer(ctx, cand)
+		if err == nil && info != nil && info.ID != "" {
+			c.selfMu.Lock()
+			c.selfContainerID = info.ID
+			c.selfMu.Unlock()
+			return info, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("unable to identify self container")
+}
+
+// EnsureSelfConnectedToNetwork attaches this tinyPass container (if running in a non-host container)
+// to networkName so the built-in Go reverse proxy can reach target containers on that network.
+func (c *Client) EnsureSelfConnectedToNetwork(ctx context.Context, networkName string) error {
+	networkName = strings.TrimSpace(networkName)
+	if !detectRunningInContainer() || isNonAttachableDockerNetwork(networkName) {
+		return nil
+	}
+	self, err := c.InspectSelfContainer(ctx)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(self.HostConfig.NetworkMode, "host") {
+		return nil
+	}
+	if _, already := self.NetworkSettings.Networks[networkName]; already {
+		return nil
+	}
+	return c.ConnectContainerToNetwork(ctx, networkName, self.ID)
+}
+
+// EnsureSelfConnectedToManagedNetworks attaches this container to any existing attachable
+// managed overlay network (<baseNetwork> or <baseNetwork>-overlay) on startup.
+func (c *Client) EnsureSelfConnectedToManagedNetworks(ctx context.Context, baseNetwork string) {
+	if !detectRunningInContainer() {
+		return
+	}
+	baseNetwork = strings.TrimSpace(baseNetwork)
+	if baseNetwork == "" {
+		baseNetwork = "tinypass-net"
+	}
+	for _, cand := range []string{baseNetwork, baseNetwork + "-overlay"} {
+		var netInfo struct {
+			Driver     string `json:"Driver"`
+			Attachable bool   `json:"Attachable"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(cand), nil, &netInfo); err == nil {
+			if netInfo.Driver == "overlay" && netInfo.Attachable {
+				_ = c.EnsureSelfConnectedToNetwork(ctx, cand)
+			}
+		}
+	}
 }
 
 // ResolveContainerIP finds the container's IP on the managed network (or any attached network).

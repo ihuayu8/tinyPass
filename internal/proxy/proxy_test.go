@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/tinypass/tinypass/internal/hub"
+	"github.com/tinypass/tinypass/internal/store"
 )
 
 func TestReverseProxyRoutingAndL7Metrics(t *testing.T) {
@@ -99,5 +100,67 @@ func TestCertificateStatusLifecycle(t *testing.T) {
 	eng.RecordCertError("192.168.1.10", "automatic HTTPS requires a public domain name")
 	if status, _, _ := eng.CertificateStatus("192.168.1.10"); status != "error" {
 		t.Fatalf("expected IP host to be marked as error, got %q", status)
+	}
+}
+
+func TestReverseProxySelfHealsOnStaleOrLateUpstream(t *testing.T) {
+	// Closed server simulates a dead/restarted container IP
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	// Fresh live server simulates the newly resolved/routable container endpoint
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("recovered-ok"))
+	}))
+	defer live.Close()
+
+	eng := NewEngine(":0", ":0", "", true, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	resolveCalls := 0
+	eng.SetUpstreamResolver(func(ctx context.Context, spec hub.ProxyRouteSpec) (string, error) {
+		resolveCalls++
+		return live.URL, nil
+	})
+
+	svc := &store.Service{ID: "svc-heal", Name: "app"}
+	eng.UpdateRoutes([]hub.ProxyRouteSpec{
+		{
+			DomainID:    "dom-stale",
+			ServiceID:   svc.ID,
+			Host:        "stale.local",
+			PathPrefix:  "/",
+			UpstreamURL: deadURL,
+			Service:     svc,
+		},
+		{
+			DomainID:    "dom-late",
+			ServiceID:   svc.ID,
+			Host:        "late.local",
+			PathPrefix:  "/",
+			UpstreamURL: "", // service was not up yet during initial SyncRoutes
+			Service:     svc,
+		},
+	})
+
+	// 1. Stale upstream automatically heals and succeeds with 200
+	req1 := httptest.NewRequest(http.MethodGet, "http://stale.local/ping", nil)
+	req1.Host = "stale.local"
+	rec1 := httptest.NewRecorder()
+	eng.serveHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "recovered-ok" {
+		t.Fatalf("expected stale route to self-heal with 200, got %d %q", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Late-started service resolves lazily on first request
+	req2 := httptest.NewRequest(http.MethodGet, "http://late.local/ping", nil)
+	req2.Host = "late.local"
+	rec2 := httptest.NewRecorder()
+	eng.serveHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "recovered-ok" {
+		t.Fatalf("expected late route to resolve with 200, got %d %q", rec2.Code, rec2.Body.String())
+	}
+	if resolveCalls != 2 {
+		t.Fatalf("expected 2 resolver calls, got %d", resolveCalls)
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,17 +19,18 @@ import (
 
 // SwarmTask describes a single replica task scheduled by Docker Swarm.
 type SwarmTask struct {
-	ID           string `json:"id"`
-	Slot         int    `json:"slot"`
-	NodeID       string `json:"node_id"`
-	ContainerID  string `json:"container_id"`
-	Image        string `json:"image"`
-	DeploymentID string `json:"deployment_id,omitempty"`
-	DesiredState string `json:"desired_state"`
-	State        string `json:"state"`
-	Message      string `json:"message"`
-	Err          string `json:"err,omitempty"`
-	UpdatedAt    string `json:"updated_at"`
+	ID           string            `json:"id"`
+	Slot         int               `json:"slot"`
+	NodeID       string            `json:"node_id"`
+	ContainerID  string            `json:"container_id"`
+	Image        string            `json:"image"`
+	DeploymentID string            `json:"deployment_id,omitempty"`
+	DesiredState string            `json:"desired_state"`
+	State        string            `json:"state"`
+	Message      string            `json:"message"`
+	Err          string            `json:"err,omitempty"`
+	UpdatedAt    string            `json:"updated_at"`
+	NetworkIPs   map[string]string `json:"network_ips,omitempty"`
 }
 
 // SwarmServiceMount defines a Swarm mount (volume or bind).
@@ -103,7 +104,8 @@ func (c *Client) EnsureSwarm(ctx context.Context) error {
 	return nil
 }
 
-// EnsureOverlayNetwork guarantees an attachable Swarm overlay network exists and returns its name.
+// EnsureOverlayNetwork guarantees an attachable Swarm overlay network exists, connects
+// the local tinyPass container to it (when running in Docker), and returns its name.
 func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string) (string, error) {
 	if preferredName == "" {
 		preferredName = "tinypass-net"
@@ -111,18 +113,21 @@ func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string)
 	var existing struct {
 		ID         string         `json:"Id"`
 		Driver     string         `json:"Driver"`
+		Attachable bool           `json:"Attachable"`
 		Containers map[string]any `json:"Containers"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err == nil {
-		if existing.Driver == "overlay" {
+		if existing.Driver == "overlay" && existing.Attachable {
+			_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
 			return preferredName, nil
 		}
-		// Migrate legacy bridge network if empty; otherwise create a dedicated overlay network
+		// Migrate legacy bridge or non-attachable overlay network if empty; otherwise create a dedicated attachable overlay
 		if len(existing.Containers) == 0 {
 			_ = c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(preferredName), nil, nil)
 		} else {
 			preferredName = preferredName + "-overlay"
-			if err2 := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err2 == nil && existing.Driver == "overlay" {
+			if err2 := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(preferredName), nil, &existing); err2 == nil && existing.Driver == "overlay" && existing.Attachable {
+				_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
 				return preferredName, nil
 			}
 		}
@@ -142,6 +147,7 @@ func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string)
 			return "", fmt.Errorf("create overlay network %s: %w", preferredName, err)
 		}
 	}
+	_ = c.EnsureSelfConnectedToNetwork(ctx, preferredName)
 	return preferredName, nil
 }
 
@@ -418,12 +424,42 @@ func (c *Client) ListSwarmServiceTasks(ctx context.Context, serviceNameOrID stri
 				ContainerID string `json:"ContainerID"`
 			} `json:"ContainerStatus"`
 		} `json:"Status"`
+		NetworksAttachments []struct {
+			Network struct {
+				ID   string `json:"ID"`
+				Spec struct {
+					Name string `json:"Name"`
+				} `json:"Spec"`
+			} `json:"Network"`
+			Addresses []string `json:"Addresses"`
+		} `json:"NetworksAttachments"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
 		return nil, err
 	}
 	out := make([]SwarmTask, 0, len(raw))
 	for _, t := range raw {
+		var netIPs map[string]string
+		for _, na := range t.NetworksAttachments {
+			name := strings.TrimSpace(na.Network.Spec.Name)
+			if name == "" {
+				name = strings.TrimSpace(na.Network.ID)
+			}
+			if name == "" || len(na.Addresses) == 0 {
+				continue
+			}
+			addr := strings.TrimSpace(na.Addresses[0])
+			if slash := strings.Index(addr, "/"); slash > 0 {
+				addr = addr[:slash]
+			}
+			if addr == "" {
+				continue
+			}
+			if netIPs == nil {
+				netIPs = make(map[string]string)
+			}
+			netIPs[name] = addr
+		}
 		out = append(out, SwarmTask{
 			ID:           t.ID,
 			Slot:         t.Slot,
@@ -436,6 +472,7 @@ func (c *Client) ListSwarmServiceTasks(ctx context.Context, serviceNameOrID stri
 			Message:      t.Status.Message,
 			Err:          t.Status.Err,
 			UpdatedAt:    t.UpdatedAt,
+			NetworkIPs:   netIPs,
 		})
 	}
 	return out, nil
@@ -486,33 +523,116 @@ func (c *Client) StreamSwarmServiceLogs(ctx context.Context, idOrName string, ta
 	}
 }
 
-// ResolveRoutableContainerIP chooses a routable container IP depending on whether tinyPass runs inside Docker or on the host.
+// ResolveRoutableContainerIP chooses a routable container IP depending on whether tinyPass
+// runs inside a Docker container or directly on the host. When running inside a non-host
+// container, it automatically attaches the tinyPass container to the target's overlay/bridge
+// network if not already attached, preventing "i/o timeout" when dialing Swarm overlay IPs.
 func (c *Client) ResolveRoutableContainerIP(ctx context.Context, containerID, overlayNet string) (string, error) {
 	info, err := c.InspectContainer(ctx, containerID)
 	if err != nil {
 		return "", err
 	}
-	_, inDocker := os.Stat("/.dockerenv")
-	runningInContainer := inDocker == nil
 
-	if runningInContainer {
-		if n, ok := info.NetworkSettings.Networks[overlayNet]; ok && n.IPAddress != "" {
-			return n.IPAddress, nil
+	useContainerNet := detectRunningInContainer()
+	var self *ContainerInspect
+	if useContainerNet {
+		if s, serr := c.InspectSelfContainer(ctx); serr == nil && s != nil {
+			self = s
+			if strings.EqualFold(self.HostConfig.NetworkMode, "host") {
+				useContainerNet = false
+			}
+		}
+	}
+
+	if useContainerNet {
+		type netCand struct {
+			name string
+			ip   string
+		}
+		var candidates []netCand
+		added := map[string]bool{}
+		addNet := func(name string) {
+			name = strings.TrimSpace(name)
+			if name == "" || added[name] || isNonAttachableDockerNetwork(name) {
+				return
+			}
+			if n, ok := info.NetworkSettings.Networks[name]; ok && strings.TrimSpace(n.IPAddress) != "" {
+				added[name] = true
+				candidates = append(candidates, netCand{name: name, ip: strings.TrimSpace(n.IPAddress)})
+			}
+		}
+
+		// Priority 1 & 2: managed Swarm overlay network (<name> and <name>-overlay fallback)
+		addNet(overlayNet)
+		if overlayNet != "" {
+			addNet(overlayNet + "-overlay")
+		}
+
+		// Collect remaining attachable networks deterministically (shared with self first)
+		remaining := make([]string, 0, len(info.NetworkSettings.Networks))
+		for name, n := range info.NetworkSettings.Networks {
+			if added[name] || isNonAttachableDockerNetwork(name) || strings.TrimSpace(n.IPAddress) == "" {
+				continue
+			}
+			remaining = append(remaining, name)
+		}
+		sort.Strings(remaining)
+		if self != nil {
+			for _, name := range remaining {
+				if _, shared := self.NetworkSettings.Networks[name]; shared {
+					addNet(name)
+				}
+			}
+		}
+		for _, name := range remaining {
+			addNet(name)
+		}
+
+		if self != nil {
+			// Prefer any network we are already attached to
+			for _, cand := range candidates {
+				if _, attached := self.NetworkSettings.Networks[cand.name]; attached {
+					return cand.ip, nil
+				}
+			}
+			// Auto-attach self container to the highest-priority attachable network
+			for _, cand := range candidates {
+				if err := c.ConnectContainerToNetwork(ctx, cand.name, self.ID); err == nil {
+					return cand.ip, nil
+				}
+			}
+		}
+
+		if len(candidates) > 0 {
+			return candidates[0].ip, nil
 		}
 	} else {
-		// On Linux host, docker_gwbridge IP is directly reachable by the host process, whereas VXLAN overlay lives in a netns
-		if n, ok := info.NetworkSettings.Networks["docker_gwbridge"]; ok && n.IPAddress != "" {
-			return n.IPAddress, nil
+		// On Linux host (or --network host), docker_gwbridge and bridge IPs are directly reachable
+		// from the host routing table, whereas Swarm VXLAN overlay IPs live inside a container netns.
+		if n, ok := info.NetworkSettings.Networks["docker_gwbridge"]; ok && strings.TrimSpace(n.IPAddress) != "" {
+			return strings.TrimSpace(n.IPAddress), nil
+		}
+		if n, ok := info.NetworkSettings.Networks["bridge"]; ok && strings.TrimSpace(n.IPAddress) != "" {
+			return strings.TrimSpace(n.IPAddress), nil
 		}
 	}
 
-	for _, n := range info.NetworkSettings.Networks {
-		if n.IPAddress != "" {
-			return n.IPAddress, nil
+	// Deterministic final fallback avoiding Swarm internal ingress routing mesh IP
+	names := make([]string, 0, len(info.NetworkSettings.Networks))
+	for name := range info.NetworkSettings.Networks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if strings.EqualFold(name, "ingress") {
+			continue
+		}
+		if ip := strings.TrimSpace(info.NetworkSettings.Networks[name].IPAddress); ip != "" {
+			return ip, nil
 		}
 	}
-	if info.NetworkSettings.IPAddress != "" {
-		return info.NetworkSettings.IPAddress, nil
+	if strings.TrimSpace(info.NetworkSettings.IPAddress) != "" {
+		return strings.TrimSpace(info.NetworkSettings.IPAddress), nil
 	}
 	return "", errors.New("container has no routable IP")
 }

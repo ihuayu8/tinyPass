@@ -301,3 +301,105 @@ func TestContainerStatsUsesOneShotAndExposesCounters(t *testing.T) {
 		t.Fatalf("unexpected mem/net/pids: %+v", snap)
 	}
 }
+
+func TestResolveRoutableContainerIP_AutoConnectsSelfToOverlayNetwork(t *testing.T) {
+	origInContainer := detectRunningInContainer
+	origHostname := detectHostname
+	t.Cleanup(func() {
+		detectRunningInContainer = origInContainer
+		detectHostname = origHostname
+	})
+	detectRunningInContainer = func() bool { return true }
+	detectHostname = func() (string, error) { return "self-agent-12", nil }
+
+	var connectedNet, connectedCID string
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/"+apiVersion+"/containers/target-1/json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": "target-1",
+				"NetworkSettings": map[string]any{
+					"Networks": map[string]any{
+						"ingress":              map[string]any{"IPAddress": "10.0.0.5"},
+						"docker_gwbridge":      map[string]any{"IPAddress": "172.18.0.5"},
+						"tinypass-net-overlay": map[string]any{"IPAddress": "10.0.1.10"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/"+apiVersion+"/containers/self-agent-12/json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":         "self-agent-full-id",
+				"HostConfig": map[string]any{"NetworkMode": "bridge"},
+				"NetworkSettings": map[string]any{
+					"Networks": map[string]any{
+						"bridge": map[string]any{"IPAddress": "172.17.0.2"},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/"+apiVersion+"/networks/tinypass-net-overlay/connect":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			connectedNet = "tinypass-net-overlay"
+			connectedCID = body["Container"]
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	ip, err := c.ResolveRoutableContainerIP(context.Background(), "target-1", "tinypass-net")
+	if err != nil {
+		t.Fatalf("ResolveRoutableContainerIP failed: %v", err)
+	}
+	if ip != "10.0.1.10" {
+		t.Fatalf("expected overlay IP 10.0.1.10, got %q", ip)
+	}
+	if connectedNet != "tinypass-net-overlay" || connectedCID != "self-agent-full-id" {
+		t.Fatalf("expected self container auto-connected to tinypass-net-overlay, got net=%q cid=%q", connectedNet, connectedCID)
+	}
+}
+
+func TestResolveRoutableContainerIP_HostNetworkModePrefersGwBridge(t *testing.T) {
+	origInContainer := detectRunningInContainer
+	origHostname := detectHostname
+	t.Cleanup(func() {
+		detectRunningInContainer = origInContainer
+		detectHostname = origHostname
+	})
+	detectRunningInContainer = func() bool { return true }
+	detectHostname = func() (string, error) { return "host-agent", nil }
+
+	c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			t.Fatalf("should not call network connect in host network mode: %s", r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/" + apiVersion + "/containers/target-2/json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": "target-2",
+				"NetworkSettings": map[string]any{
+					"Networks": map[string]any{
+						"ingress":         map[string]any{"IPAddress": "10.0.0.5"},
+						"docker_gwbridge": map[string]any{"IPAddress": "172.18.0.9"},
+						"tinypass-net":    map[string]any{"IPAddress": "10.0.1.10"},
+					},
+				},
+			})
+		case "/" + apiVersion + "/containers/host-agent/json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":         "host-agent-full",
+				"HostConfig": map[string]any{"NetworkMode": "host"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	ip, err := c.ResolveRoutableContainerIP(context.Background(), "target-2", "tinypass-net")
+	if err != nil {
+		t.Fatalf("ResolveRoutableContainerIP host mode failed: %v", err)
+	}
+	if ip != "172.18.0.9" {
+		t.Fatalf("expected docker_gwbridge IP 172.18.0.9 in host mode, got %q", ip)
+	}
+}

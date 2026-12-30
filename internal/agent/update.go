@@ -225,6 +225,16 @@ func buildRecreateScript(inspect *docker.ContainerFullInspect, name, newImage, o
 	newCmd := "docker run -d " + args + " " + shQuote(newImage)
 	oldCmd := "docker run -d " + args + " " + shQuote(oldImage)
 
+	// Collect any extra user-attached networks (e.g. Swarm overlay networks attached at runtime)
+	var extraNets []string
+	for netName := range inspect.NetworkSettings.Networks {
+		if netName == "" || netName == mode || netName == "bridge" || netName == "default" || netName == "host" || netName == "none" || netName == "ingress" || netName == "docker_gwbridge" {
+			continue
+		}
+		extraNets = append(extraNets, netName)
+	}
+	sort.Strings(extraNets)
+
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString("sleep 3\n")
@@ -232,5 +242,8 @@ func buildRecreateScript(inspect *docker.ContainerFullInspect, name, newImage, o
 	b.WriteString("if ! " + newCmd + " >/dev/null 2>&1; then\n")
 	b.WriteString("  " + oldCmd + " >/dev/null 2>&1 || true\n")
 	b.WriteString("fi\n")
+	for _, netName := range extraNets {
+		b.WriteString("docker network connect " + shQuote(netName) + " " + shQuote(name) + " >/dev/null 2>&1 || true\n")
+	}
 	return b.String()
 }

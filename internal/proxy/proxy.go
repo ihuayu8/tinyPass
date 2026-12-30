@@ -23,11 +23,73 @@ import (
 	"github.com/tinypass/tinypass/internal/store"
 )
 
+// UpstreamResolver dynamically resolves the current routable upstream URL for a route
+// (used when a service container starts after route sync or changes IP on Swarm restart).
+type UpstreamResolver func(ctx context.Context, spec hub.ProxyRouteSpec) (string, error)
+
 type compiledRoute struct {
 	spec       hub.ProxyRouteSpec
-	targetURL  *url.URL
-	proxy      *httputil.ReverseProxy
 	pathPrefix string
+
+	mu          sync.RWMutex
+	targetURL   *url.URL
+	proxy       *httputil.ReverseProxy
+	lastRefresh time.Time
+}
+
+func (c *compiledRoute) getTarget() *url.URL {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.targetURL
+}
+
+func (c *compiledRoute) getProxy() *httputil.ReverseProxy {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.proxy
+}
+
+func (c *compiledRoute) setTarget(u *url.URL, getResolver func() UpstreamResolver) {
+	if u == nil {
+		return
+	}
+	rp := newReverseProxy(c, u, c.spec.CustomHeaders, getResolver)
+	c.mu.Lock()
+	c.targetURL = u
+	c.proxy = rp
+	c.mu.Unlock()
+}
+
+func (c *compiledRoute) refreshUpstream(ctx context.Context, resolver UpstreamResolver, force bool) (*url.URL, bool) {
+	if resolver == nil || c.spec.Service == nil {
+		return nil, false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if !force && !c.lastRefresh.IsZero() && now.Sub(c.lastRefresh) < 3*time.Second {
+		c.mu.Unlock()
+		return nil, false
+	}
+	c.lastRefresh = now
+	c.mu.Unlock()
+
+	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := resolver(rCtx, c.spec)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	c.targetURL = parsed
+	if c.proxy == nil {
+		c.proxy = newReverseProxy(c, parsed, c.spec.CustomHeaders, func() UpstreamResolver { return resolver })
+	}
+	c.mu.Unlock()
+	return parsed, true
 }
 
 type routeTable struct {
@@ -87,8 +149,24 @@ type Engine struct {
 	stats      map[string]*domainStats // domainID -> accumulator
 	sampleMu   sync.Mutex
 	samples    []store.RequestSample
+	resolverMu sync.RWMutex
+	resolver   UpstreamResolver
 	httpSrv    *http.Server
 	httpsSrv   *http.Server
+}
+
+// SetUpstreamResolver registers a dynamic upstream lookup callback so the reverse proxy
+// can self-heal when a container starts late, restarts with a new IP, or attaches to an overlay network.
+func (e *Engine) SetUpstreamResolver(fn UpstreamResolver) {
+	e.resolverMu.Lock()
+	e.resolver = fn
+	e.resolverMu.Unlock()
+}
+
+func (e *Engine) currentResolver() UpstreamResolver {
+	e.resolverMu.RLock()
+	defer e.resolverMu.RUnlock()
+	return e.resolver
 }
 
 func NewEngine(httpAddr, httpsAddr, acmeEmail string, acmeStaging bool, dataDir string, logger *slog.Logger) *Engine {
@@ -216,20 +294,16 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 		if prefix == "" {
 			prefix = "/"
 		}
-		var targetURL *url.URL
-		var rp *httputil.ReverseProxy
+		route := &compiledRoute{
+			spec:       sp,
+			pathPrefix: prefix,
+		}
 		if sp.UpstreamURL != "" {
 			if u, err := url.Parse(sp.UpstreamURL); err == nil {
-				targetURL = u
-				rp = newReverseProxy(u, sp.CustomHeaders)
+				route.setTarget(u, e.currentResolver)
 			}
 		}
-		byHost[host] = append(byHost[host], &compiledRoute{
-			spec:       sp,
-			targetURL:  targetURL,
-			proxy:      rp,
-			pathPrefix: prefix,
-		})
+		byHost[host] = append(byHost[host], route)
 		if sp.HTTPSEnabled {
 			if isLocalOrIPHost(host) {
 				// ACME cannot issue certificates for IP addresses or localhost.
@@ -314,12 +388,54 @@ func (e *Engine) RetryCertificateManagement() {
 	e.submitCertManagement(hosts)
 }
 
-func newReverseProxy(target *url.URL, customHeaders map[string]string) *httputil.ReverseProxy {
+type retryingTransport struct {
+	base        *http.Transport
+	route       *compiledRoute
+	getResolver func() UpstreamResolver
+}
+
+func (rt *retryingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if cur := rt.route.getTarget(); cur != nil && cur.Host != "" {
+		req.URL.Scheme = cur.Scheme
+		req.URL.Host = cur.Host
+	}
+	resp, err := rt.base.RoundTrip(req)
+	if err == nil || req.Context().Err() != nil {
+		return resp, err
+	}
+	if rt.getResolver == nil {
+		return nil, err
+	}
+	resolver := rt.getResolver()
+	if resolver == nil {
+		return nil, err
+	}
+	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
+		return nil, err
+	}
+	freshURL, refreshed := rt.route.refreshUpstream(req.Context(), resolver, false)
+	if !refreshed || freshURL == nil {
+		return nil, err
+	}
+	retryReq := req.Clone(req.Context())
+	if req.GetBody != nil {
+		bodyCopy, berr := req.GetBody()
+		if berr != nil {
+			return nil, err
+		}
+		retryReq.Body = bodyCopy
+	}
+	retryReq.URL.Scheme = freshURL.Scheme
+	retryReq.URL.Host = freshURL.Host
+	return rt.base.RoundTrip(retryReq)
+}
+
+func newReverseProxy(route *compiledRoute, target *url.URL, customHeaders map[string]string, getResolver func() UpstreamResolver) *httputil.ReverseProxy {
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.FlushInterval = -1 // immediate flush for SSE / streaming responses
-	rp.Transport = &http.Transport{
+	baseTransport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
+			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConns:          128,
@@ -327,10 +443,19 @@ func newReverseProxy(target *url.URL, customHeaders map[string]string) *httputil
 		ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	rp.Transport = &retryingTransport{
+		base:        baseTransport,
+		route:       route,
+		getResolver: getResolver,
+	}
 	origDirector := rp.Director
 	rp.Director = func(req *http.Request) {
 		origHost := req.Host
 		origDirector(req)
+		if cur := route.getTarget(); cur != nil && cur.Host != "" {
+			req.URL.Scheme = cur.Scheme
+			req.URL.Host = cur.Host
+		}
 		req.Host = origHost
 		if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
 			req.Header.Set("X-Real-IP", clientIP)
@@ -441,7 +566,14 @@ func (e *Engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if matched.proxy == nil {
+	rp := matched.getProxy()
+	if rp == nil {
+		if resolver := e.currentResolver(); resolver != nil {
+			matched.refreshUpstream(r.Context(), resolver, false)
+			rp = matched.getProxy()
+		}
+	}
+	if rp == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"error":"service container is not running"}`))
@@ -454,7 +586,7 @@ func (e *Engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	start := time.Now()
-	matched.proxy.ServeHTTP(rec, r)
+	rp.ServeHTTP(rec, r)
 	latMs := float64(time.Since(start).Microseconds()) / 1000.0
 
 	reqBytes := r.ContentLength
