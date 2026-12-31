@@ -26,10 +26,10 @@ function highlight(text: string, query: string) {
   return parts
 }
 
-const LogLine = memo(function LogLine({ row, query, timestamps }: { row: LogRow; query: string; timestamps: boolean }) {
+const LogLine = memo(function LogLine({ row, lineNumber, query, timestamps }: { row: LogRow; lineNumber: number; query: string; timestamps: boolean }) {
   return (
     <div className="flex gap-2 px-2 py-px hover:bg-white/5 sm:gap-3 sm:px-3">
-      <span aria-hidden className="w-9 shrink-0 select-none text-right text-zinc-600">{row.id}</span>
+      <span aria-hidden className="w-9 shrink-0 select-none text-right text-zinc-600">{lineNumber}</span>
       <span className={cn('w-1 shrink-0 rounded-sm', row.stream === 'stderr' && 'bg-rose-400/70', row.stream === 'stdout' && 'bg-sky-400/40')}
         title={row.stream || undefined} />
       <div className={cn('min-w-0 flex-1', colors[row.level])}>
@@ -98,10 +98,19 @@ export function ServiceLogsTab({ svc, node, initialTask }: { svc: Service; node?
   }, [copied])
 
   const search = query.trim().toLowerCase()
-  const visible = useMemo(() => rows.filter((row) =>
-    (filter === 'all' || row.level === filter || row.stream === filter) &&
-    (!search || row.text.toLowerCase().includes(search) || (timestamps && row.time.includes(search)))
-  ), [rows, search, filter, timestamps])
+  const visible = useMemo(() => {
+    const out: { row: LogRow; lineNumber: number }[] = []
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]
+      if (
+        (filter === 'all' || row.level === filter || row.stream === filter) &&
+        (!search || row.text.toLowerCase().includes(search) || (timestamps && row.time.includes(search)))
+      ) {
+        out.push({ row, lineNumber: i + 1 })
+      }
+    }
+    return out
+  }, [rows, search, filter, timestamps])
 
   useLayoutEffect(() => {
     const el = viewport.current
@@ -125,7 +134,7 @@ export function ServiceLogsTab({ svc, node, initialTask }: { svc: Service; node?
     ['info', zh ? '信息' : 'Info'], ['debug', zh ? '调试' : 'Debug'],
     ...(hasStreams || streamFilter ? [['stderr', 'stderr'], ['stdout', 'stdout']] : []),
   ]
-  const exportText = () => visible.map((row) => timestamps ? row.raw : row.text).join('\n')
+  const exportText = () => visible.map(({ row }) => timestamps ? row.raw : row.text).join('\n')
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(exportText())
@@ -231,7 +240,7 @@ export function ServiceLogsTab({ svc, node, initialTask }: { svc: Service; node?
           className={cn('overflow-auto overscroll-contain py-3 font-mono text-[12px] leading-5 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
             expanded ? 'h-full' : 'h-[clamp(320px,53dvh,760px)]',
             wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}>
-          {visible.length ? visible.map((row) => <LogLine key={row.id} row={row} query={search} timestamps={timestamps} />) : (
+          {visible.length ? visible.map(({ row, lineNumber }) => <LogLine key={row.id} row={row} lineNumber={lineNumber} query={search} timestamps={timestamps} />) : (
             <div className="grid h-full place-items-center p-4 text-center text-zinc-400">
               {rows.length ? (zh ? '没有符合筛选条件的日志' : 'No matching logs')
                 : paused ? (zh ? '显示已暂停' : 'Display paused')

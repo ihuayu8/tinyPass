@@ -1093,6 +1093,7 @@ func (h *Hub) StreamServiceLogs(ctx context.Context, svc *store.Service, tail in
 	if err != nil {
 		return err
 	}
+	docker.SortLogLines(res.Lines)
 	for _, line := range res.Lines {
 		onLine(line)
 	}

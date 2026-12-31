@@ -1966,6 +1966,7 @@ func (e *Engine) toolGetServiceLogs(ctx context.Context, u *store.User, args map
 		}
 	}
 
+	docker.SortLogLines(lines)
 	scanned := len(lines)
 	if keyword != "" {
 		kw := strings.ToLower(keyword)
