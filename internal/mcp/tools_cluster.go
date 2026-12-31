@@ -446,6 +446,15 @@ func (e *Engine) toolUpdateSwarmNode(ctx context.Context, u *store.User, args ma
 	if role == "" && availability == "" && !updateLabels {
 		return nil, errors.New("provide at least one of role, availability, or labels")
 	}
+	if (availability == "drain" || availability == "pause") && e.bridge != nil {
+		affected, err := e.bridge.CheckStatefulNodeImpact(ctx, nodeID, swarmNodeID)
+		if err != nil {
+			return nil, err
+		}
+		if len(affected) > 0 {
+			return nil, fmt.Errorf("stateful services require migration or recovery before maintenance: %s", strings.Join(affected, ", "))
+		}
+	}
 
 	opCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -473,6 +482,106 @@ func (e *Engine) toolUpdateSwarmNode(ctx context.Context, u *store.User, args ma
 		"role":          role,
 		"availability":  availability,
 		"swarm":         updatedSwarm,
+	}, nil
+}
+
+func (e *Engine) toolRemoveSwarmNode(ctx context.Context, u *store.User, args map[string]any) (any, error) {
+	if !auth.IsAdmin(u) {
+		return nil, errors.New("admin permission required to remove Swarm nodes")
+	}
+	nodeID := strings.TrimSpace(strArg(args, "node_id"))
+	swarmNodeID := strings.TrimSpace(strArg(args, "swarm_node_id"))
+	if nodeID == "" || swarmNodeID == "" {
+		return nil, errors.New("node_id and swarm_node_id are required")
+	}
+	if _, err := e.store.GetNodeByID(ctx, nodeID); err != nil {
+		return nil, err
+	}
+	if e.hub == nil {
+		return nil, errors.New("hub unavailable")
+	}
+	if e.bridge != nil {
+		affected, err := e.bridge.CheckStatefulNodeImpact(ctx, nodeID, swarmNodeID)
+		if err != nil {
+			return nil, err
+		}
+		if len(affected) > 0 {
+			return nil, fmt.Errorf("stateful services require migration or recovery before node removal: %s", strings.Join(affected, ", "))
+		}
+	}
+	force := boolArg(args, "force", false)
+	opCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if err := e.hub.ExecuteNodeSwarmAction(opCtx, nodeID, docker.SwarmActionRequest{
+		Action:      "remove_node",
+		SwarmNodeID: swarmNodeID,
+		Force:       force,
+	}); err != nil {
+		return nil, err
+	}
+	var updatedSwarm any
+	if e.bridge != nil {
+		if info, _, ierr := e.bridge.InspectSwarmCluster(opCtx, nodeID, true); ierr == nil {
+			updatedSwarm = sanitizeSwarmClusterInfo(info)
+		}
+	}
+	return map[string]any{
+		"status":        "removed",
+		"node_id":       nodeID,
+		"swarm_node_id": swarmNodeID,
+		"force":         force,
+		"swarm":         updatedSwarm,
+	}, nil
+}
+
+func (e *Engine) toolUpdateNode(ctx context.Context, u *store.User, args map[string]any) (any, error) {
+	if !auth.IsAdmin(u) {
+		return nil, errors.New("admin permission required to update nodes")
+	}
+	nodeID := strings.TrimSpace(strArg(args, "node_id"))
+	if nodeID == "" {
+		return nil, errors.New("node_id is required")
+	}
+	existing, err := e.store.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	name := existing.Name
+	if v, ok := args["name"].(string); ok && strings.TrimSpace(v) != "" {
+		name = strings.TrimSpace(v)
+	}
+	hostIP := existing.HostIP
+	if v, ok := args["host_ip"].(string); ok {
+		hostIP = strings.TrimSpace(v)
+	}
+	labels := existing.Labels
+	if rawLabels, ok := args["labels"].([]any); ok {
+		seen := map[string]bool{}
+		clean := make([]string, 0, len(rawLabels))
+		for _, item := range rawLabels {
+			if s, ok := item.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if trimmed != "" && !seen[trimmed] {
+					seen[trimmed] = true
+					clean = append(clean, trimmed)
+				}
+			}
+		}
+		labels = clean
+	}
+	if err := e.store.UpdateNode(ctx, existing.ID, name, hostIP, labels); err != nil {
+		return nil, err
+	}
+	updated, err := e.store.GetNodeByID(ctx, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"status":  "updated",
+		"node_id": updated.ID,
+		"name":    updated.Name,
+		"host_ip": updated.HostIP,
+		"labels":  updated.Labels,
 	}, nil
 }
 

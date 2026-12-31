@@ -156,33 +156,21 @@ func (t *agentUpdateTracker) recomputeLocked(job *AgentUpdateJob) {
 	}
 }
 
-func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Request) {
-	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
-		writeErr(w, http.StatusForbidden, "admin permission required")
-		return
-	}
-	var req struct {
-		NodeIDs []string `json:"node_ids"`
-		Force   bool     `json:"force"`
-	}
-	_ = decodeJSON(r, &req)
-
-	allNodes, err := s.store.ListNodes(r.Context())
+func (s *Server) startBatchAgentUpdate(ctx context.Context, nodeIDs []string, force bool) (*AgentUpdateJob, int, error) {
+	allNodes, err := s.store.ListNodes(ctx)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, 0, err
 	}
 	filterSet := map[string]bool{}
-	for _, id := range req.NodeIDs {
+	for _, id := range nodeIDs {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
 			filterSet[trimmed] = true
 		}
 	}
 
-	if len(filterSet) == 0 && !req.Force {
+	if len(filterSet) == 0 && !force {
 		if active := s.agentUpdates.getLatest(); active != nil && active.Status == "running" {
-			writeJSON(w, http.StatusOK, active)
-			return
+			return active, 0, nil
 		}
 	}
 
@@ -295,7 +283,7 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			st.ProgressPct = 100
 			st.Message = "节点当前离线，无法远程更新"
 			st.FinishedAt = now
-		case !req.Force && !outdated:
+		case !force && !outdated:
 			st.Status = "up_to_date"
 			st.ProgressPct = 100
 			st.NewVersion = n.AgentVersion
@@ -337,7 +325,7 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			st.ProgressPct = 100
 			st.Message = "Swarm 节点当前不可用，已跳过"
 			st.FinishedAt = now
-		case !req.Force && memberOnline && !outdated:
+		case !force && memberOnline && !outdated:
 			st.Status = "up_to_date"
 			st.ProgressPct = 100
 			st.NewVersion = ms.AgentVersion
@@ -356,7 +344,6 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 	s.agentUpdates.recomputeLocked(job)
 	s.agentUpdates.jobs[job.ID] = job
 	s.agentUpdates.latestID = job.ID
-	// Keep memory bounded to last 10 jobs
 	if len(s.agentUpdates.jobs) > 10 {
 		for k, v := range s.agentUpdates.jobs {
 			if k != job.ID && v.Status != "running" {
@@ -375,15 +362,35 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 		totalToRun += len(idxs)
 	}
 	if totalToRun > 0 {
-		s.audit(r, "node.batch_agent_update", "cluster", job.ID, map[string]any{
+		go s.runBatchAgentUpdate(job, toRunRemote, swarmByCluster)
+	}
+	return snapshot, totalToRun, nil
+}
+
+func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	var req struct {
+		NodeIDs []string `json:"node_ids"`
+		Force   bool     `json:"force"`
+	}
+	_ = decodeJSON(r, &req)
+
+	snapshot, totalToRun, err := s.startBatchAgentUpdate(r.Context(), req.NodeIDs, req.Force)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if totalToRun > 0 {
+		s.audit(r, "node.batch_agent_update", "cluster", snapshot.ID, map[string]any{
 			"target_version": s.version,
 			"image":          s.cfg.AgentImage,
 			"updating_count": totalToRun,
 			"force":          req.Force,
 		})
-		go s.runBatchAgentUpdate(job, toRunRemote, swarmByCluster)
 	}
-
 	writeJSON(w, http.StatusOK, snapshot)
 }
 

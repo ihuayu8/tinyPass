@@ -141,16 +141,78 @@ type DomainTLSRetryResult struct {
 	AgentVersion     string `json:"agent_version,omitempty"`
 }
 
+// CreateEnvironmentInput requests creating or cloning a project environment.
+type CreateEnvironmentInput struct {
+	Name                string `json:"name"`
+	SharedEnv           string `json:"shared_env,omitempty"`
+	CloneFromEnvID      string `json:"clone_from_env_id,omitempty"`
+	CloneServices       bool   `json:"clone_services,omitempty"`
+	ConfirmHostBinds    bool   `json:"confirm_host_binds,omitempty"`
+	ConfirmSharedConfig bool   `json:"confirm_shared_config,omitempty"`
+}
+
+// ClusterAutoPruneInput configures or overrides cluster-wide Docker auto-prune.
+type ClusterAutoPruneInput struct {
+	Enabled             *bool    `json:"enabled,omitempty"`
+	IntervalHours       *int     `json:"interval_hours,omitempty"`
+	PruneContainers     *bool    `json:"prune_containers,omitempty"`
+	PruneImages         *bool    `json:"prune_images,omitempty"`
+	IncludeUnusedImages *bool    `json:"include_unused_images,omitempty"`
+	PruneBuildCache     *bool    `json:"prune_build_cache,omitempty"`
+	UntilHours          *int     `json:"until_hours,omitempty"`
+	IncludeSwarmMembers *bool    `json:"include_swarm_members,omitempty"`
+	Scope               *string  `json:"scope,omitempty"`
+	NodeIDs             []string `json:"node_ids,omitempty"`
+	HasNodeIDs          bool     `json:"-"`
+}
+
 // PlatformBridge connects the MCP Engine to live cluster topology, diagnostics, DNS/TLS,
-// and Swarm agent reconciliation owned by the API server without creating import cycles.
+// backups, cron, agent updates, and Swarm orchestration owned by the API server without creating import cycles.
 type PlatformBridge interface {
 	ListClusterNodes(ctx context.Context) ([]ClusterNodeSummary, error)
 	ListServerInventory(ctx context.Context) ([]ServerInventoryItem, error)
 	InspectSwarmCluster(ctx context.Context, nodeID string, refresh bool) (*docker.SwarmClusterInfo, string, error)
 	SyncSwarmAgents(ctx context.Context, nodeID string, force bool) (*docker.SwarmClusterInfo, error)
+	CheckStatefulNodeImpact(ctx context.Context, managerNodeID, swarmNodeID string) ([]string, error)
 	RunNetworkDiagnostics(ctx context.Context, input NetworkDiagnosticsInput) (*NetworkDiagnosticReport, error)
+	NormalizeDomainHost(raw string) string
 	CheckDomainDNS(ctx context.Context, nodeID, host string) (DomainDNSResult, error)
 	RetryDomainTLS(ctx context.Context, domainID string) (*DomainTLSRetryResult, error)
 	ClusterHostSeries(ctx context.Context, nodeID, rangeStr string) ([]store.HostMetric, error)
 	PopulateServiceTaskDetails(ctx context.Context, svc *store.Service, tasks []docker.SwarmTask)
+
+	// Environments
+	CreateProjectEnvironment(ctx context.Context, u *store.User, projectID string, req CreateEnvironmentInput) (map[string]any, error)
+
+	// Cron Jobs
+	NextCronRunUnix(expr string) (int64, error)
+	TriggerCronJobNow(ctx context.Context, job *store.CronJob) (*store.CronRun, error)
+
+	// Backups (service & platform)
+	RunServiceBackup(ctx context.Context, svc *store.Service, storageID string) (*store.BackupRecord, error)
+	RestoreServiceBackup(ctx context.Context, recordID, targetServiceID string) error
+	DeleteBackupRecord(ctx context.Context, recordID string) error
+	TestBackupStorage(ctx context.Context, storageID string) (string, error)
+	GetPlatformBackups(ctx context.Context) (map[string]any, error)
+	RunPlatformBackupNow(ctx context.Context, storageID *string, includeCerts *bool, note string) (*store.PlatformBackupRecord, error)
+
+	// Notifications
+	TestNotificationChannel(ctx context.Context, channelID string) error
+
+	// Agent updates & Cluster Auto-Prune
+	StartBatchAgentUpdate(ctx context.Context, nodeIDs []string, force bool) (any, error)
+	GetAgentUpdateStatus(ctx context.Context, jobID string) (map[string]any, error)
+	GetClusterAutoPrune(ctx context.Context) (any, error)
+	UpdateClusterAutoPrune(ctx context.Context, input ClusterAutoPruneInput) (any, error)
+	RunClusterAutoPruneNow(ctx context.Context, override *ClusterAutoPruneInput) (map[string]any, error)
+
+	// Advanced read-only diagnostics, monitoring & migration discovery
+	GetSystemSettingsSummary(ctx context.Context) map[string]any
+	GetServiceMonitoringSummary(ctx context.Context, u *store.User, nodeID string) map[string]any
+	GetWireGuardMeshPlan(ctx context.Context, nodeID, subnetCIDR string, inspectLive bool) (any, error)
+	GetWireGuardMeshStatus(ctx context.Context, nodeID, jobID string) (map[string]any, error)
+	VerifyWireGuardMesh(ctx context.Context, nodeID string) (map[string]any, error)
+	GetSwarmSwitchPlan(ctx context.Context, nodeID, targetMode string) (any, error)
+	GetSwarmSwitchStatus(ctx context.Context, nodeID, jobID string) (map[string]any, error)
+	ScanMigrateApps(ctx context.Context, nodeID string) (map[string]any, error)
 }

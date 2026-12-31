@@ -313,7 +313,7 @@ func (s *HTTPServer) dispatchRPC(ctx context.Context, u *store.User, req rpcRequ
 					"name":    "tinyPass",
 					"version": s.engine.version,
 				},
-				"instructions": "tinyPass PaaS & Docker Swarm MCP Server. Use tools to inspect clusters, Swarm member servers, live containers, projects, services, logs, and metrics; run platform health checks, bidirectional Swarm network & port diagnostics, deep service troubleshooting, DNS/TLS checks; and trigger deployments, rollbacks, scaling, or cluster recovery actions.",
+				"instructions": "tinyPass PaaS & Docker Swarm MCP Server. Use tools to inspect clusters, Swarm member servers, live containers, projects, environments, services, ConfigMaps, cron jobs, backups, container files, Docker resources, logs, and metrics; run platform health checks, bidirectional Swarm network & port diagnostics, WireGuard/Swarm-switch plans, unmanaged app scans, deep service troubleshooting, and DNS/TLS checks; and execute confirmed (confirm_change=true) deployments, promotions, rollbacks, scaling, env patches, ConfigMap rollouts, backups, cron jobs, alert rules, agent updates, or cluster recovery actions.",
 			},
 		}, true
 
@@ -321,7 +321,7 @@ func (s *HTTPServer) dispatchRPC(ctx context.Context, u *store.User, req rpcRequ
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}, true
 
 	case "tools/list":
-		tools := s.engine.Tools()
+		tools := s.engine.ToolsForUser(u)
 		list := make([]map[string]any, 0, len(tools))
 		for _, td := range tools {
 			if !scopedToolVisible(ctx, td.Name) {

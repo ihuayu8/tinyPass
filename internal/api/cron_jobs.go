@@ -311,6 +311,23 @@ func (s *Server) handleDeleteCronJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+func (s *Server) triggerCronJobNow(ctx context.Context, job *store.CronJob) (*store.CronRun, error) {
+	if !s.cronSched.tryStart(job.ID) {
+		return nil, errors.New("该定时任务正在执行中，请稍后再试")
+	}
+	run := &store.CronRun{
+		JobID:     job.ID,
+		Status:    "running",
+		StartedAt: time.Now().Unix(),
+	}
+	if err := s.store.CreateCronRun(ctx, run); err != nil {
+		s.cronSched.finish(job.ID)
+		return nil, err
+	}
+	go s.executeCronRun(*job, *run, false)
+	return run, nil
+}
+
 func (s *Server) handleRunCronJobNow(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := chi.URLParam(r, "id")
@@ -327,24 +344,16 @@ func (s *Server) handleRunCronJobNow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "write permission required")
 		return
 	}
-	if !s.cronSched.tryStart(job.ID) {
-		writeErr(w, http.StatusConflict, "该定时任务正在执行中，请稍后再试")
-		return
-	}
-
-	run := &store.CronRun{
-		JobID:     job.ID,
-		Status:    "running",
-		StartedAt: time.Now().Unix(),
-	}
-	if err := s.store.CreateCronRun(r.Context(), run); err != nil {
-		s.cronSched.finish(job.ID)
+	run, err := s.triggerCronJobNow(r.Context(), job)
+	if err != nil {
+		if strings.Contains(err.Error(), "正在执行中") {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.audit(r, "cron_job.run", "cron_job", job.ID, map[string]any{"name": job.Name, "run_id": run.ID})
-
-	go s.executeCronRun(*job, *run, false)
 	writeJSON(w, http.StatusAccepted, run)
 }
 

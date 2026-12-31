@@ -41,6 +41,7 @@ type ToolDef struct {
 	Description string                                                                     `json:"description"`
 	InputSchema map[string]any                                                             `json:"inputSchema"`
 	Mutating    bool                                                                       `json:"mutating"`
+	AdminOnly   bool                                                                       `json:"admin_only,omitempty"`
 	Handler     func(ctx context.Context, u *store.User, args map[string]any) (any, error) `json:"-"`
 }
 
@@ -125,12 +126,39 @@ func NewEngine(
 			Description: "Configured alert rules and recent alert events.",
 			MimeType:    "application/json",
 		},
+		{
+			URI:         "tinypass://configmaps",
+			Name:        "ConfigMaps & Secrets Inventory",
+			Description: "Accessible ConfigMaps and Secrets metadata across global, project, and environment scopes (secret values redacted).",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "tinypass://cron_jobs",
+			Name:        "Scheduled Cron Jobs",
+			Description: "Configured business cron jobs accessible to the user with latest status and next run timestamps.",
+			MimeType:    "application/json",
+		},
 	}
 	return e
 }
 
 func (e *Engine) Tools() []ToolDef {
 	return e.tools
+}
+
+// ToolsForUser filters tools by global role so non-admin users do not see admin-only tools in the built-in AI Assistant.
+func (e *Engine) ToolsForUser(u *store.User) []ToolDef {
+	if auth.IsAdmin(u) {
+		return e.tools
+	}
+	out := make([]ToolDef, 0, len(e.tools))
+	for _, td := range e.tools {
+		if td.AdminOnly {
+			continue
+		}
+		out = append(out, td)
+	}
+	return out
 }
 
 func (e *Engine) Resources() []ResourceDef {
@@ -181,10 +209,13 @@ func (e *Engine) CallTool(ctx context.Context, u *store.User, name string, args 
 			auditDetail["token_name"] = meta.TokenName
 		}
 		if result, ok := res.(map[string]any); ok {
-			for _, k := range []string{"service_id", "deployment_id", "environment_id", "node_id", "template_revision", "template_source", "target_deployment_id", "status", "image", "image_tag", "commit_sha"} {
+			for _, k := range []string{"service_id", "deployment_id", "environment_id", "node_id", "configmap_id", "cron_job_id", "policy_id", "record_id", "rule_id", "template_revision", "template_source", "target_deployment_id", "status", "image", "image_tag", "commit_sha"} {
 				if v, ok := result[k].(string); ok && v != "" {
 					auditDetail[k] = v
 				}
+			}
+			if keys, ok := result["changed_env_keys"]; ok {
+				auditDetail["changed_env_keys"] = keys
 			}
 		}
 		detail, _ := json.Marshal(auditDetail)
@@ -254,6 +285,10 @@ func (e *Engine) ReadResource(ctx context.Context, u *store.User, uri string) (s
 		data = map[string]any{"projects": projects, "services": summarizeServices(visible)}
 	case "tinypass://alerts":
 		data, err = e.toolListAlerts(ctx, u, nil)
+	case "tinypass://configmaps":
+		data, err = e.toolListConfigMaps(ctx, u, nil)
+	case "tinypass://cron_jobs":
+		data, err = e.toolListCronJobs(ctx, u, nil)
 	default:
 		return "", fmt.Errorf("resource not found: %s", uri)
 	}
@@ -306,6 +341,7 @@ func (e *Engine) registerTools() {
 	e.addTool(ToolDef{
 		Name:        "inspect_swarm_cluster",
 		Description: "Inspect live Docker Swarm cluster topology for a cluster node (admin only): Swarm state, managers/nodes count, advertise/public/private addresses, loopback advertise warnings, all Swarm member nodes (ID, hostname, role, leader, state, availability, addr, labels, resources), and connected Swarm member agents.",
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id": strProp("Cluster/Swarm manager node ID (optional if only one active Swarm cluster exists)"),
 		}, nil),
@@ -315,6 +351,7 @@ func (e *Engine) registerTools() {
 	e.addTool(ToolDef{
 		Name:        "ping_node",
 		Description: "Measure real-time connectivity and round-trip latency (ms) to a registered local or remote node (admin only).",
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id": strProp("Registered node ID (required)"),
 		}, []string{"node_id"}),
@@ -323,7 +360,7 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "run_health_check",
-		Description: "Run a comprehensive fault & health patrol across clusters, Swarm member servers, agents, resource pressure (CPU/RAM/Disk), services, containers, recent failed deployments, domain TLS certificates, alerts, and control plane health. Returns prioritized critical/warning/info issues and remediation suggestions.",
+		Description: "Run a comprehensive fault & health patrol across clusters, Swarm member servers, agents, resource pressure (CPU/RAM/Disk), services, containers, recent failed deployments, domain TLS certificates, failed cron jobs, failed backups, alerts, and control plane health. Returns prioritized critical/warning/info issues and remediation suggestions.",
 		InputSchema: objSchema(map[string]any{
 			"node_id":        strProp("Optional cluster/node ID to scope the health check"),
 			"project_id":     strProp("Optional project ID to scope service and domain checks"),
@@ -337,6 +374,7 @@ func (e *Engine) registerTools() {
 	e.addTool(ToolDef{
 		Name:        "diagnose_cluster_network",
 		Description: "Run bidirectional Docker Swarm node connectivity and service port diagnostics (admin only): probes Swarm manager port (TCP 2377), bidirectional gossip (TCP 7946), and optionally a Swarm service's saved vs live Docker published TCP port across public ingress, local/cross-node published routing mesh, and container overlay task IP. Returns structured root-cause advice (VXLAN UDP 4789, asymmetric 7946, loopback advertise IP, NAT/security group, host vs ingress mode, container bind address).",
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id":        strProp("Swarm manager cluster node ID (optional if service_id is given or only one Swarm cluster exists)"),
 			"service_id":     strProp("Optional Swarm service ID to run end-to-end published port and overlay diagnostics"),
@@ -378,8 +416,9 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "update_swarm_node",
-		Description: "Update a Docker Swarm member node's availability (active/pause/drain), role (manager/worker), or placement labels (admin only).",
+		Description: "Update a Docker Swarm member node's availability (active/pause/drain), role (manager/worker), or placement labels (admin only). Automatically checks stateful service impact before pausing or draining.",
 		Mutating:    true,
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id":       strProp("Cluster/Swarm manager node ID (required)"),
 			"swarm_node_id": strProp("Target Swarm member node ID from inspect_swarm_cluster or list_nodes (required)"),
@@ -399,6 +438,7 @@ func (e *Engine) registerTools() {
 		Name:        "sync_swarm_agents",
 		Description: "Reconcile or force-redeploy the automatic Swarm global member agent service (tinypass-node-agent) and worker 80/443 edge ingress forwarding on a Swarm manager cluster (admin only).",
 		Mutating:    true,
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id": strProp("Swarm manager cluster node ID (optional if only one Swarm cluster exists)"),
 			"force":   boolProp("Force rolling update of member agent containers (default true)"),
@@ -410,6 +450,7 @@ func (e *Engine) registerTools() {
 		Name:        "sync_node_routes",
 		Description: "Force-sync reverse proxy routes and ACME configuration to a node and its Swarm cluster peers, optionally retrying pending HTTPS certificates (admin only).",
 		Mutating:    true,
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id":           strProp("Registered node ID (required)"),
 			"retry_pending_tls": boolProp("Also cancel ACME backoff and retry pending/failed HTTPS certificates on this node (default false)"),
@@ -421,6 +462,7 @@ func (e *Engine) registerTools() {
 		Name:        "prune_node",
 		Description: "Prune unused Docker images, stopped containers, dangling networks, and build cache on a node to reclaim disk space (admin only).",
 		Mutating:    true,
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"node_id": strProp("Registered node ID (required)"),
 		}, []string{"node_id"}),
@@ -429,15 +471,16 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "list_projects",
-		Description: "List all projects accessible to the authenticated user.",
+		Description: "List all projects accessible to the authenticated user, including each project's environments (with environment_id and name).",
 		InputSchema: objSchema(nil, nil),
 		Handler:     e.toolListProjects,
 	})
 
 	e.addTool(ToolDef{
 		Name:        "create_project",
-		Description: "Create a new tinyPass project to organize applications and databases.",
+		Description: "Create a new tinyPass project (admin only) and its default 'production' environment.",
 		Mutating:    true,
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"name":        strProp("Project name (required)"),
 			"description": strProp("Optional project description"),
@@ -447,18 +490,19 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "list_services",
-		Description: "List services across all projects or filtered by project_id, node_id, or status, including type, image, Swarm replicas, status, domains with TLS statuses, and published ports.",
+		Description: "List services across all projects or filtered by project_id, environment_id, node_id, or status, including type, image, environment_id, Swarm replicas, status, domains with TLS statuses, and published ports.",
 		InputSchema: objSchema(map[string]any{
-			"project_id": strProp("Optional project ID to filter services"),
-			"node_id":    strProp("Optional cluster/node ID to filter services"),
-			"status":     enumProp("Optional runtime status filter", []string{"running", "stopped", "error", "deploying", "idle"}),
+			"project_id":     strProp("Optional project ID to filter services"),
+			"environment_id": strProp("Optional environment ID to filter services"),
+			"node_id":        strProp("Optional cluster/node ID to filter services"),
+			"status":         enumProp("Optional runtime status filter", []string{"running", "stopped", "error", "deploying", "idle"}),
 		}, nil),
 		Handler: e.toolListServices,
 	})
 
 	e.addTool(ToolDef{
 		Name:        "get_service_detail",
-		Description: "Inspect detailed configuration of a service: source/image, Swarm replicas, update order, CPU/memory quotas, mounts, published ports, domains, env variable keys (values redacted), live Swarm tasks, and recent deployments.",
+		Description: "Inspect detailed configuration of a service: environment_id, source/image/git/compose_yaml, registry_id, Swarm replicas, update order, CPU/memory quotas, mounts, published ports, domains, bound ConfigMap references, env variable keys (values redacted), live Swarm tasks, and recent deployments.",
 		InputSchema: objSchema(map[string]any{
 			"service_id": strProp("Service ID (required)"),
 		}, []string{"service_id"}),
@@ -467,18 +511,41 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "create_service",
-		Description: "Create a new Docker Swarm application service or managed database (postgres, mysql, mariadb, redis, mongo) in a project, with optional immediate deployment.",
+		Description: "Create a new Docker Swarm application service (image or Git build), Compose stack (raw YAML or Git), or managed database (postgres, mysql, mariadb, redis, mongo) in a project/environment, with optional immediate deployment.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
-			"project_id": strProp("Target project ID (required)"),
-			"name":       strProp("Service name, e.g. 'web-api' or 'app-redis' (required)"),
-			"node_id":    strProp("Target server node ID (defaults to first Docker-enabled online node)"),
-			"type":       enumProp("Service type", []string{"app", "database", "compose"}),
-			"image":      strProp("Docker image for app services, e.g. 'nginx:alpine'"),
-			"db_engine":  enumProp("Database engine when type='database'", []string{"postgres", "mysql", "mariadb", "redis", "mongo"}),
-			"replicas":   intProp("Docker Swarm replica count (default 1)"),
-			"env_vars":   strProp("Newline-separated KEY=VALUE environment variables"),
-			"command":    strProp("Optional custom container command"),
+			"project_id":          strProp("Target project ID (required)"),
+			"environment_id":      strProp("Optional target environment ID (defaults to project's default environment)"),
+			"name":                strProp("Service name, e.g. 'web-api' or 'app-redis' (required)"),
+			"node_id":             strProp("Target server node ID (defaults to first Docker-enabled online node)"),
+			"type":                enumProp("Service type", []string{"app", "database", "compose"}),
+			"source_type":         enumProp("Deployment source type (defaults to 'image' for app/database or 'raw_compose' for compose)", []string{"image", "git", "raw_compose"}),
+			"image":               strProp("Docker image for image-based app services, e.g. 'nginx:alpine'"),
+			"registry_id":         strProp("Optional private container registry ID from list_registries"),
+			"git_url":             strProp("Git repository URL when source_type='git'"),
+			"git_branch":          strProp("Git branch (defaults to 'main' when source_type='git')"),
+			"build_pack":          enumProp("Git build strategy", []string{"dockerfile", "auto", "nixpacks"}),
+			"dockerfile_path":     strProp("Relative Dockerfile path when source_type='git' (e.g. Dockerfile)"),
+			"build_context":       strProp("Relative build context directory (default '.')"),
+			"build_args":          strProp("Newline-separated KEY=VALUE Docker build args"),
+			"compose_yaml":        strProp("Raw docker-compose.yml content when type='compose' and source_type='raw_compose'"),
+			"compose_path":        strProp("Relative compose file path when type='compose' and source_type='git'"),
+			"db_engine":           enumProp("Database engine when type='database'", []string{"postgres", "mysql", "mariadb", "redis", "mongo"}),
+			"db_name":             strProp("Optional database name override for managed database"),
+			"db_user":             strProp("Optional database username override for managed database"),
+			"expose_port":         intProp("Optional host port to expose for managed database"),
+			"replicas":            intProp("Docker Swarm replica count (default 1)"),
+			"update_order":        enumProp("Swarm rolling update order", []string{"start-first", "stop-first"}),
+			"restart_policy":      strProp("Container restart policy (default 'unless-stopped')"),
+			"cpu_limit":           numProp("Optional CPU core limit, e.g. 1.0"),
+			"mem_limit_mb":        intProp("Optional memory limit in MB, e.g. 512"),
+			"healthcheck_path":    strProp("Optional HTTP healthcheck path, e.g. /health"),
+			"healthcheck_port":    intProp("Optional HTTP healthcheck port"),
+			"env_vars":            strProp("Newline-separated KEY=VALUE environment variables"),
+			"command":             strProp("Optional custom container command"),
+			"workdir":             strProp("Optional working directory inside container"),
+			"zero_downtime":       boolProp("Enable zero-downtime rolling update (default true for stateless apps)"),
+			"auto_deploy_webhook": boolProp("Enable Git webhook auto-deploy on push"),
 			"ports": map[string]any{
 				"type":        "array",
 				"description": "Optional published port mappings",
@@ -507,6 +574,23 @@ func (e *Engine) registerTools() {
 					"required": []string{"source", "target"},
 				},
 			},
+			"file_mounts": map[string]any{
+				"type":        "array",
+				"description": "Optional inline config file mounts",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"mount_path": strProp("Absolute container file path"),
+						"content":    strProp("File content"),
+					},
+					"required": []string{"mount_path", "content"},
+				},
+			},
+			"custom_labels": map[string]any{
+				"type":                 "object",
+				"description":          "Optional custom Docker labels map",
+				"additionalProperties": map[string]any{"type": "string"},
+			},
 			"auto_deploy": boolProp("If true, immediately queue a deployment after creation (default true)"),
 		}, []string{"project_id", "name"}),
 		Handler: e.toolCreateService,
@@ -514,20 +598,39 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "update_service",
-		Description: "Update an existing service's configuration (image, replicas, env_vars, command, workdir, CPU/memory limits, update_order, ports, volumes, or healthcheck). Only provided fields are modified.",
+		Description: "Update an existing service's configuration (name, node_id, environment_id, registry_id, source/image/git/compose_yaml, replicas, command, workdir, CPU/memory limits & reservations, restart/update policies, ports, volumes, file_mounts, labels, or healthcheck). For safely modifying individual environment variables without overwriting existing ones, prefer patch_service_env instead of env_vars.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
-			"service_id":       strProp("Service ID to update (required)"),
-			"image":            strProp("New Docker image tag"),
-			"replicas":         intProp("Desired Swarm replica count"),
-			"env_vars":         strProp("Full newline-separated KEY=VALUE environment variables"),
-			"command":          strProp("Custom container startup command"),
-			"workdir":          strProp("Working directory inside container"),
-			"cpu_limit":        numProp("CPU core limit, e.g. 1.0"),
-			"mem_limit_mb":     intProp("Memory limit in MB, e.g. 512"),
-			"update_order":     enumProp("Swarm rolling update order", []string{"start-first", "stop-first"}),
-			"healthcheck_path": strProp("Optional HTTP healthcheck path, e.g. /health"),
-			"healthcheck_port": intProp("Optional HTTP healthcheck port"),
+			"service_id":           strProp("Service ID to update (required)"),
+			"name":                 strProp("Optional new service name"),
+			"node_id":              strProp("Optional target node ID (rejected for deployed stateful services with volumes)"),
+			"environment_id":       strProp("Optional target environment ID within the same project"),
+			"registry_id":          strProp("Optional private container registry ID (pass empty string to clear)"),
+			"source_type":          enumProp("Optional source type override", []string{"image", "git", "raw_compose"}),
+			"image":                strProp("New Docker image tag"),
+			"git_url":              strProp("Git repository URL"),
+			"git_branch":           strProp("Git branch"),
+			"build_pack":           enumProp("Git build strategy", []string{"dockerfile", "auto", "nixpacks"}),
+			"dockerfile_path":      strProp("Dockerfile path"),
+			"build_context":        strProp("Build context directory"),
+			"build_args":           strProp("Full newline-separated KEY=VALUE build args"),
+			"compose_yaml":         strProp("Raw docker-compose.yml content"),
+			"compose_path":         strProp("Relative compose file path"),
+			"replicas":             intProp("Desired Swarm replica count"),
+			"env_vars":             strProp("Full replacement newline-separated KEY=VALUE environment variables (WARNING: replaces all existing vars; use patch_service_env for incremental edits)"),
+			"command":              strProp("Custom container startup command"),
+			"workdir":              strProp("Working directory inside container"),
+			"cpu_limit":            numProp("CPU core limit, e.g. 1.0"),
+			"cpu_reservation":      numProp("CPU core reservation, e.g. 0.25"),
+			"mem_limit_mb":         intProp("Memory limit in MB, e.g. 512"),
+			"mem_reservation_mb":   intProp("Memory reservation in MB, e.g. 256"),
+			"restart_policy":       strProp("Container restart policy"),
+			"update_order":         enumProp("Swarm rolling update order", []string{"start-first", "stop-first"}),
+			"healthcheck_path":     strProp("Optional HTTP healthcheck path, e.g. /health"),
+			"healthcheck_port":     intProp("Optional HTTP healthcheck port"),
+			"healthcheck_interval": intProp("Optional healthcheck interval in seconds"),
+			"auto_deploy":          boolProp("Enable/disable Git webhook auto-deploy"),
+			"zero_downtime":        boolProp("Enable/disable zero-downtime deployment"),
 			"ports": map[string]any{
 				"type":        "array",
 				"description": "Optional full replacement list of published port mappings",
@@ -556,6 +659,23 @@ func (e *Engine) registerTools() {
 					"required": []string{"source", "target"},
 				},
 			},
+			"file_mounts": map[string]any{
+				"type":        "array",
+				"description": "Optional full replacement list of inline config file mounts",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"mount_path": strProp("Absolute container file path"),
+						"content":    strProp("File content"),
+					},
+					"required": []string{"mount_path", "content"},
+				},
+			},
+			"custom_labels": map[string]any{
+				"type":                 "object",
+				"description":          "Optional full replacement map of custom Docker labels",
+				"additionalProperties": map[string]any{"type": "string"},
+			},
 			"deploy_now": boolProp("If true, trigger a rolling deployment right after saving"),
 		}, []string{"service_id"}),
 		Handler: e.toolUpdateService,
@@ -563,17 +683,18 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "deploy_service",
-		Description: "Trigger a Docker Swarm rolling deployment (or Compose up) for a service.",
+		Description: "Trigger a Docker Swarm rolling deployment (or Compose up) for a service, or promote a verified registry-digest release from another environment of the same project via promote_deployment_id.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
-			"service_id": strProp("Service ID to deploy (required)"),
+			"service_id":            strProp("Service ID to deploy (required)"),
+			"promote_deployment_id": strProp("Optional source deployment ID from another environment of the same project to promote its verified registry digest"),
 		}, []string{"service_id"}),
 		Handler: e.toolDeployService,
 	})
 
 	e.addTool(ToolDef{
 		Name:        "rollback_service",
-		Description: "Roll back a service to a previous successful deployment using its historical configuration snapshot.",
+		Description: "Roll back a service to a previous successful deployment using its historical configuration snapshot. Call preview_service_rollback first to review changed fields before confirming.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
 			"service_id":    strProp("Service ID to roll back (required)"),
@@ -637,7 +758,7 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "add_domain",
-		Description: "Bind a custom domain name (with optional automatic Let's Encrypt HTTPS) to a service and hot-reload the Go reverse proxy.",
+		Description: "Bind a custom domain name (with optional automatic Let's Encrypt HTTPS, headers, IP ACL, rate limit, or redirect) to a service and hot-reload the Go reverse proxy.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
 			"service_id":     strProp("Service ID (required)"),
@@ -646,6 +767,18 @@ func (e *Engine) registerTools() {
 			"target_service": strProp("Optional Compose sub-service name"),
 			"path_prefix":    strProp("Optional URL path prefix (default '/')"),
 			"https_enabled":  boolProp("Enable automatic HTTPS TLS certificate (default true)"),
+			"force_https":    boolProp("Redirect HTTP to HTTPS (defaults to https_enabled)"),
+			"custom_headers": map[string]any{
+				"type":                 "object",
+				"description":          "Optional custom response headers map",
+				"additionalProperties": map[string]any{"type": "string"},
+			},
+			"ip_allowlist":   strProp("Optional comma/newline-separated allowed client IPs or CIDRs"),
+			"ip_denylist":    strProp("Optional comma/newline-separated denied client IPs or CIDRs"),
+			"rate_limit_rps": intProp("Optional per-IP request rate limit (requests/sec, 0=unlimited)"),
+			"redirect_url":   strProp("Optional redirect destination URL"),
+			"redirect_code":  intProp("Optional HTTP redirect status code (e.g. 301 or 302)"),
+			"skip_dns_check": boolProp("Skip strict DNS preflight check before binding (default true; set false to reject unresolved/mismatched DNS)"),
 		}, []string{"service_id", "host"}),
 		Handler: e.toolAddDomain,
 	})
@@ -710,15 +843,21 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "deploy_template",
-		Description: "Deploy a curated one-click application template into a project on a target server node.",
+		Description: "Deploy a curated one-click application template into an explicit project environment on a target server node. Call list_environments (or list_projects) first to obtain environment_id.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
 			"template_id":    strProp("Template ID from list_templates (required)"),
-			"environment_id": strProp("Target environment ID (required)"),
+			"environment_id": strProp("Target environment ID from list_environments or list_projects (required)"),
 			"project_id":     strProp("Target project ID (required)"),
 			"node_id":        strProp("Target server node ID (required)"),
 			"name":           strProp("Optional custom service name"),
 			"domain":         strProp("Optional domain hostname to bind automatically"),
+			"https_enabled":  boolProp("Enable automatic HTTPS when domain is provided (default true)"),
+			"env_values": map[string]any{
+				"type":                 "object",
+				"description":          "Optional map of template env_fields key->value overrides",
+				"additionalProperties": map[string]any{"type": "string"},
+			},
 		}, []string{"template_id", "project_id", "environment_id", "node_id"}),
 		Handler: e.toolDeployTemplate,
 	})
@@ -726,6 +865,7 @@ func (e *Engine) registerTools() {
 	e.addTool(ToolDef{
 		Name:        "list_audit_logs",
 		Description: "Query platform audit logs (admin/owner only) with optional filters for keyword, category, status, source, action, or resource.",
+		AdminOnly:   true,
 		InputSchema: objSchema(map[string]any{
 			"query":         strProp("Free-text keyword matching user email, action, resource name/ID, IP, or detail"),
 			"category":      enumProp("Optional audit category", []string{"auth", "user", "node", "project", "service", "domain", "backup", "alert", "registry", "mcp", "system"}),
@@ -758,6 +898,11 @@ func (e *Engine) registerTools() {
 		}, []string{"configmap_id"}),
 		Handler: e.toolInspectConfigMap,
 	})
+
+	e.registerProjectEnvAndServiceTools()
+	e.registerConfigMapTools()
+	e.registerBackupAndCronTools()
+	e.registerOpsAndDiagnosticTools()
 }
 
 // ---- Tool Implementations ----
@@ -931,10 +1076,38 @@ func (e *Engine) toolListNodes(ctx context.Context, _ *store.User, _ map[string]
 }
 
 func (e *Engine) toolListProjects(ctx context.Context, u *store.User, _ map[string]any) (any, error) {
-	return e.store.ListProjectsForUser(ctx, u.ID, u.GlobalRole)
+	projects, err := e.store.ListProjectsForUser(ctx, u.ID, u.GlobalRole)
+	if err != nil {
+		return nil, err
+	}
+	type envBrief struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	type projectWithEnvs struct {
+		store.Project
+		Environments []envBrief `json:"environments"`
+	}
+	out := make([]projectWithEnvs, 0, len(projects))
+	for _, p := range projects {
+		item := projectWithEnvs{
+			Project:      p,
+			Environments: []envBrief{},
+		}
+		if envs, eerr := e.store.ListEnvironments(ctx, p.ID); eerr == nil {
+			for _, env := range envs {
+				item.Environments = append(item.Environments, envBrief{ID: env.ID, Name: env.Name})
+			}
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 func (e *Engine) toolCreateProject(ctx context.Context, u *store.User, args map[string]any) (any, error) {
+	if !auth.IsAdmin(u) {
+		return nil, errors.New("admin permission required to create projects")
+	}
 	name := strings.TrimSpace(strArg(args, "name"))
 	if name == "" {
 		return nil, errors.New("name is required")
@@ -945,14 +1118,27 @@ func (e *Engine) toolCreateProject(ctx context.Context, u *store.User, args map[
 		Description: strings.TrimSpace(strArg(args, "description")),
 		CreatedBy:   u.ID,
 	}
-	if _, err := e.store.CreateProject(ctx, p); err != nil {
+	env, err := e.store.CreateProject(ctx, p)
+	if err != nil {
 		return nil, err
 	}
-	return p, nil
+	resp := map[string]any{
+		"id":          p.ID,
+		"name":        p.Name,
+		"slug":        p.Slug,
+		"description": p.Description,
+		"project":     p,
+	}
+	if env != nil {
+		resp["environment_id"] = env.ID
+		resp["environment"] = map[string]any{"id": env.ID, "name": env.Name, "project_id": env.ProjectID}
+	}
+	return resp, nil
 }
 
 func (e *Engine) toolListServices(ctx context.Context, u *store.User, args map[string]any) (any, error) {
 	projectID := strings.TrimSpace(strArg(args, "project_id"))
+	environmentID := strings.TrimSpace(strArg(args, "environment_id"))
 	nodeID := strings.TrimSpace(strArg(args, "node_id"))
 	statusFilter := strings.ToLower(strings.TrimSpace(strArg(args, "status")))
 
@@ -987,10 +1173,13 @@ func (e *Engine) toolListServices(ctx context.Context, u *store.User, args map[s
 		}
 	}
 
-	if nodeID != "" || statusFilter != "" {
+	if nodeID != "" || statusFilter != "" || environmentID != "" {
 		filtered := make([]store.Service, 0, len(list))
 		for _, sv := range list {
 			if nodeID != "" && sv.NodeID != nodeID {
+				continue
+			}
+			if environmentID != "" && sv.EnvironmentID != environmentID {
 				continue
 			}
 			if statusFilter != "" && !strings.EqualFold(sv.Status, statusFilter) {
@@ -1047,43 +1236,84 @@ func (e *Engine) toolGetServiceDetail(ctx context.Context, u *store.User, args m
 	for _, fm := range sv.FileMounts {
 		fileMountPaths = append(fileMountPaths, fm.MountPath)
 	}
+	configRefs := make([]map[string]any, 0)
+	if refs, rerr := e.store.ListServiceConfigRefs(ctx, sv.ID); rerr == nil {
+		for _, ref := range refs {
+			needsRollout := ref.AppliedVersion < ref.CurrentVersion
+			if ref.PinnedVersion > 0 {
+				needsRollout = ref.AppliedVersion != ref.PinnedVersion
+			}
+			configRefs = append(configRefs, map[string]any{
+				"id":                 ref.ID,
+				"config_map_id":      ref.ConfigMapID,
+				"config_map_name":    ref.ConfigMapName,
+				"config_map_kind":    ref.ConfigMapKind,
+				"config_map_scope":   ref.ConfigMapScope,
+				"mount_type":         ref.MountType,
+				"sub_key":            ref.SubKey,
+				"mount_path":         ref.MountPath,
+				"env_prefix":         ref.EnvPrefix,
+				"target_sub_service": ref.TargetSubService,
+				"current_version":    ref.CurrentVersion,
+				"pinned_version":     ref.PinnedVersion,
+				"applied_version":    ref.AppliedVersion,
+				"auto_reload":        ref.AutoReload,
+				"needs_rollout":      needsRollout,
+			})
+		}
+	}
 
-	return map[string]any{
-		"id":                   sv.ID,
-		"project_id":           sv.ProjectID,
-		"node_id":              sv.NodeID,
-		"node_name":            sv.NodeName,
-		"name":                 sv.Name,
-		"type":                 sv.Type,
-		"db_engine":            sv.DBEngine,
-		"source_type":          sv.SourceType,
-		"image":                sv.Image,
-		"git_url":              sv.GitURL,
-		"git_branch":           sv.GitBranch,
-		"status":               sv.Status,
-		"replicas":             sv.Replicas,
-		"update_order":         sv.UpdateOrder,
-		"swarm_service_name":   docker.ContainerNameForService(sv),
-		"internal_dns_aliases": docker.InternalDNSAliasesForService(sv),
-		"command":              sv.Command,
-		"workdir":              sv.Workdir,
-		"cpu_limit":            sv.CPULimit,
-		"cpu_reservation":      sv.CPUReservation,
-		"mem_limit_mb":         sv.MemLimitMB,
-		"mem_reservation_mb":   sv.MemReservationMB,
-		"restart_policy":       sv.RestartPolicy,
-		"healthcheck_path":     sv.HealthcheckPath,
-		"healthcheck_port":     sv.HealthcheckPort,
-		"domains":              sv.Domains,
-		"ports":                sv.Ports,
-		"volumes":              sv.Volumes,
-		"file_mount_paths":     fileMountPaths,
-		"env_keys":             envKeys,
-		"custom_labels":        sv.CustomLabels,
-		"swarm_tasks":          tasks,
-		"live_containers":      liveContainers,
-		"recent_deployments":   deps,
-	}, nil
+	resp := map[string]any{
+		"id":                    sv.ID,
+		"project_id":            sv.ProjectID,
+		"environment_id":        sv.EnvironmentID,
+		"node_id":               sv.NodeID,
+		"node_name":             sv.NodeName,
+		"registry_id":           sv.RegistryID,
+		"name":                  sv.Name,
+		"type":                  sv.Type,
+		"db_engine":             sv.DBEngine,
+		"source_type":           sv.SourceType,
+		"image":                 sv.Image,
+		"git_url":               sv.GitURL,
+		"git_branch":            sv.GitBranch,
+		"build_pack":            sv.BuildPack,
+		"dockerfile_path":       sv.DockerfilePath,
+		"build_context":         sv.BuildContext,
+		"compose_path":          sv.ComposePath,
+		"status":                sv.Status,
+		"current_deployment_id": sv.CurrentDeploymentID,
+		"replicas":              sv.Replicas,
+		"update_order":          sv.UpdateOrder,
+		"auto_deploy":           sv.AutoDeploy,
+		"zero_downtime":         sv.ZeroDowntime,
+		"swarm_service_name":    docker.ContainerNameForService(sv),
+		"internal_dns_aliases":  docker.InternalDNSAliasesForService(sv),
+		"command":               sv.Command,
+		"workdir":               sv.Workdir,
+		"cpu_limit":             sv.CPULimit,
+		"cpu_reservation":       sv.CPUReservation,
+		"mem_limit_mb":          sv.MemLimitMB,
+		"mem_reservation_mb":    sv.MemReservationMB,
+		"restart_policy":        sv.RestartPolicy,
+		"healthcheck_path":      sv.HealthcheckPath,
+		"healthcheck_port":      sv.HealthcheckPort,
+		"healthcheck_interval":  sv.HealthcheckInterval,
+		"domains":               sv.Domains,
+		"ports":                 sv.Ports,
+		"volumes":               sv.Volumes,
+		"file_mount_paths":      fileMountPaths,
+		"configmap_refs":        configRefs,
+		"env_keys":              envKeys,
+		"custom_labels":         sv.CustomLabels,
+		"swarm_tasks":           tasks,
+		"live_containers":       liveContainers,
+		"recent_deployments":    deps,
+	}
+	if sv.Type == "compose" && sv.ComposeYAML != "" {
+		resp["compose_yaml"] = sv.ComposeYAML
+	}
+	return resp, nil
 }
 
 func (e *Engine) toolCreateService(ctx context.Context, u *store.User, args map[string]any) (any, error) {
@@ -1100,40 +1330,91 @@ func (e *Engine) toolCreateService(ctx context.Context, u *store.User, args map[
 		return nil, err
 	}
 
-	svcType := strArg(args, "type")
+	envID := strings.TrimSpace(strArg(args, "environment_id"))
+	if envID != "" {
+		env, eerr := e.store.GetEnvironmentByID(ctx, envID)
+		if eerr != nil || env == nil || env.ProjectID != projectID {
+			return nil, errors.New("project environment not found")
+		}
+		envID = env.ID
+	} else if env, eerr := e.store.GetDefaultEnvironment(ctx, projectID); eerr == nil && env != nil {
+		envID = env.ID
+	}
+
+	svcType := strings.ToLower(strings.TrimSpace(strArg(args, "type")))
 	if svcType == "" {
 		if strArg(args, "db_engine") != "" {
 			svcType = "database"
+		} else if strings.TrimSpace(strArg(args, "compose_yaml")) != "" {
+			svcType = "compose"
 		} else {
 			svcType = "app"
 		}
 	}
+	sourceType := strings.ToLower(strings.TrimSpace(strArg(args, "source_type")))
+	if sourceType == "" {
+		switch {
+		case svcType == "compose" && strings.TrimSpace(strArg(args, "git_url")) != "" && strings.TrimSpace(strArg(args, "compose_yaml")) == "":
+			sourceType = "git"
+		case svcType == "compose":
+			sourceType = "raw_compose"
+		case strings.TrimSpace(strArg(args, "git_url")) != "" && strings.TrimSpace(strArg(args, "image")) == "":
+			sourceType = "git"
+		default:
+			sourceType = "image"
+		}
+	}
+
 	replicas := intArg(args, "replicas", 1)
 	if replicas < 1 {
 		replicas = 1
 	}
+	if replicas > 50 {
+		return nil, errors.New("replicas must be between 1 and 50")
+	}
 
-	envID := ""
-	if env, eerr := e.store.GetDefaultEnvironment(ctx, projectID); eerr == nil && env != nil {
-		envID = env.ID
+	updateOrder := strings.TrimSpace(strArg(args, "update_order"))
+	if updateOrder != "stop-first" {
+		updateOrder = "start-first"
+	}
+	restartPolicy := strings.TrimSpace(strArg(args, "restart_policy"))
+	if restartPolicy == "" {
+		restartPolicy = "unless-stopped"
 	}
 
 	sv := &store.Service{
-		ProjectID:     projectID,
-		EnvironmentID: envID,
-		NodeID:        nodeID,
-		Name:          name,
-		Type:          svcType,
-		DBEngine:      strArg(args, "db_engine"),
-		SourceType:    "image",
-		Image:         strings.TrimSpace(strArg(args, "image")),
-		EnvVars:       strArg(args, "env_vars"),
-		Command:       strings.TrimSpace(strArg(args, "command")),
-		Replicas:      replicas,
-		UpdateOrder:   "start-first",
-		RestartPolicy: "unless-stopped",
-		ZeroDowntime:  true,
-		Status:        "stopped",
+		ProjectID:       projectID,
+		EnvironmentID:   envID,
+		NodeID:          nodeID,
+		RegistryID:      strings.TrimSpace(strArg(args, "registry_id")),
+		Name:            name,
+		Type:            svcType,
+		DBEngine:        strings.TrimSpace(strArg(args, "db_engine")),
+		DBName:          strings.TrimSpace(strArg(args, "db_name")),
+		DBUser:          strings.TrimSpace(strArg(args, "db_user")),
+		SourceType:      sourceType,
+		Image:           strings.TrimSpace(strArg(args, "image")),
+		GitURL:          strings.TrimSpace(strArg(args, "git_url")),
+		GitBranch:       strings.TrimSpace(strArg(args, "git_branch")),
+		BuildPack:       strings.TrimSpace(strArg(args, "build_pack")),
+		DockerfilePath:  strings.TrimSpace(strArg(args, "dockerfile_path")),
+		BuildContext:    strings.TrimSpace(strArg(args, "build_context")),
+		BuildArgs:       strArg(args, "build_args"),
+		ComposeYAML:     strArg(args, "compose_yaml"),
+		ComposePath:     strings.TrimSpace(strArg(args, "compose_path")),
+		EnvVars:         strArg(args, "env_vars"),
+		Command:         strings.TrimSpace(strArg(args, "command")),
+		Workdir:         strings.TrimSpace(strArg(args, "workdir")),
+		CPULimit:        floatArg(args, "cpu_limit", 0),
+		MemLimitMB:      int64(intArg(args, "mem_limit_mb", 0)),
+		HealthcheckPath: strings.TrimSpace(strArg(args, "healthcheck_path")),
+		HealthcheckPort: intArg(args, "healthcheck_port", 0),
+		Replicas:        replicas,
+		UpdateOrder:     updateOrder,
+		RestartPolicy:   restartPolicy,
+		AutoDeploy:      boolArg(args, "auto_deploy_webhook", false),
+		ZeroDowntime:    boolArg(args, "zero_downtime", svcType == "app"),
+		Status:          "stopped",
 	}
 
 	if rawPorts, ok := args["ports"]; ok && rawPorts != nil {
@@ -1144,16 +1425,50 @@ func (e *Engine) toolCreateService(ctx context.Context, u *store.User, args map[
 		b, _ := json.Marshal(rawVols)
 		_ = json.Unmarshal(b, &sv.Volumes)
 	}
+	if rawFiles, ok := args["file_mounts"]; ok && rawFiles != nil {
+		b, _ := json.Marshal(rawFiles)
+		_ = json.Unmarshal(b, &sv.FileMounts)
+	}
+	if rawLabels, ok := args["custom_labels"].(map[string]any); ok {
+		sv.CustomLabels = make(map[string]string, len(rawLabels))
+		for k, v := range rawLabels {
+			if s, ok := v.(string); ok {
+				sv.CustomLabels[k] = s
+			}
+		}
+	}
 
-	if sv.Type == "database" {
+	switch sv.Type {
+	case "database":
 		if sv.DBEngine == "" {
 			return nil, errors.New("db_engine is required for database services")
 		}
-		if err := backup.ApplyDatabasePreset(sv, 0); err != nil {
+		sv.ID = store.NewID()
+		if err := backup.ApplyDatabasePreset(sv, intArg(args, "expose_port", 0)); err != nil {
 			return nil, err
 		}
-	} else if sv.Type == "app" && sv.Image == "" {
-		return nil, errors.New("image is required for app services")
+	case "compose":
+		if sv.SourceType == "raw_compose" && strings.TrimSpace(sv.ComposeYAML) == "" {
+			return nil, errors.New("compose_yaml is required when type='compose' and source_type='raw_compose'")
+		}
+		if sv.SourceType == "git" && sv.GitURL == "" {
+			return nil, errors.New("git_url is required when type='compose' and source_type='git'")
+		}
+	default:
+		if sv.SourceType == "git" {
+			if sv.GitURL == "" {
+				return nil, errors.New("git_url is required when source_type='git'")
+			}
+			if sv.GitBranch == "" {
+				sv.GitBranch = "main"
+			}
+		} else if sv.Image == "" {
+			return nil, errors.New("image is required for image-based app services")
+		}
+	}
+
+	if (sv.Type == "database" || len(sv.Volumes) > 0) && sv.Replicas > 1 {
+		return nil, errors.New("stateful services must use a single replica (replicas=1)")
 	}
 
 	if err := e.store.CreateService(ctx, sv); err != nil {
@@ -1162,19 +1477,21 @@ func (e *Engine) toolCreateService(ctx context.Context, u *store.User, args map[
 
 	autoDeploy := boolArg(args, "auto_deploy", true)
 	var dep *store.Deployment
-	if autoDeploy {
+	if autoDeploy && e.queue != nil {
 		dep, _ = e.queue.Enqueue(ctx, sv, "mcp", u.Email)
 	}
 
 	return map[string]any{
-		"service_id":    sv.ID,
-		"name":          sv.Name,
-		"type":          sv.Type,
-		"image":         sv.Image,
-		"node_id":       sv.NodeID,
-		"replicas":      sv.Replicas,
-		"deployment_id": deploymentIDOrEmpty(dep),
-		"status":        sv.Status,
+		"service_id":     sv.ID,
+		"environment_id": sv.EnvironmentID,
+		"name":           sv.Name,
+		"type":           sv.Type,
+		"source_type":    sv.SourceType,
+		"image":          sv.Image,
+		"node_id":        sv.NodeID,
+		"replicas":       sv.Replicas,
+		"deployment_id":  deploymentIDOrEmpty(dep),
+		"status":         sv.Status,
 	}, nil
 }
 
@@ -1186,15 +1503,73 @@ func (e *Engine) toolUpdateService(ctx context.Context, u *store.User, args map[
 	if err := e.ensureProjectWrite(ctx, u, sv.ProjectID); err != nil {
 		return nil, err
 	}
+	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
+		return nil, errors.New("service operation pending; wait for active deployment or reconciliation to finish")
+	}
 
+	prevNodeID := sv.NodeID
+	if v, ok := args["name"].(string); ok && strings.TrimSpace(v) != "" {
+		sv.Name = strings.TrimSpace(v)
+	}
+	if v, ok := args["node_id"].(string); ok && strings.TrimSpace(v) != "" && strings.TrimSpace(v) != sv.NodeID {
+		targetNodeID := strings.TrimSpace(v)
+		if len(sv.Volumes) > 0 && sv.ContainerID != "" {
+			return nil, errors.New("stateful service is bound to its original node; migrate or restore its data first")
+		}
+		if _, nerr := e.store.GetNodeByID(ctx, targetNodeID); nerr != nil {
+			return nil, errors.New("target node not found")
+		}
+		sv.NodeID = targetNodeID
+	}
+	if v, ok := args["environment_id"].(string); ok && strings.TrimSpace(v) != "" && strings.TrimSpace(v) != sv.EnvironmentID {
+		env, eerr := e.store.GetEnvironmentByID(ctx, strings.TrimSpace(v))
+		if eerr != nil || env == nil || env.ProjectID != sv.ProjectID {
+			return nil, errors.New("target environment not found in project")
+		}
+		sv.EnvironmentID = env.ID
+	}
+	if v, ok := args["registry_id"].(string); ok {
+		sv.RegistryID = strings.TrimSpace(v)
+	}
+	if v, ok := args["source_type"].(string); ok && strings.TrimSpace(v) != "" {
+		sv.SourceType = strings.TrimSpace(v)
+	}
 	if v, ok := args["image"].(string); ok && strings.TrimSpace(v) != "" {
 		sv.Image = strings.TrimSpace(v)
 	}
+	if v, ok := args["git_url"].(string); ok {
+		sv.GitURL = strings.TrimSpace(v)
+	}
+	if v, ok := args["git_branch"].(string); ok {
+		sv.GitBranch = strings.TrimSpace(v)
+	}
+	if v, ok := args["build_pack"].(string); ok {
+		sv.BuildPack = strings.TrimSpace(v)
+	}
+	if v, ok := args["dockerfile_path"].(string); ok {
+		sv.DockerfilePath = strings.TrimSpace(v)
+	}
+	if v, ok := args["build_context"].(string); ok {
+		sv.BuildContext = strings.TrimSpace(v)
+	}
+	if v, ok := args["build_args"].(string); ok {
+		sv.BuildArgs = v
+	}
+	if v, ok := args["compose_yaml"].(string); ok {
+		sv.ComposeYAML = v
+	}
+	if v, ok := args["compose_path"].(string); ok {
+		sv.ComposePath = strings.TrimSpace(v)
+	}
 	if _, ok := args["replicas"]; ok {
 		r := intArg(args, "replicas", sv.Replicas)
-		if r >= 0 && r <= 50 {
-			sv.Replicas = r
+		if r < 0 || r > 50 {
+			return nil, errors.New("replicas must be between 0 and 50")
 		}
+		if (sv.Type == "database" || len(sv.Volumes) > 0) && r > 1 {
+			return nil, errors.New("stateful services must use a single writer unless migrated to a supported shared storage design")
+		}
+		sv.Replicas = r
 	}
 	if v, ok := args["env_vars"].(string); ok {
 		sv.EnvVars = v
@@ -1208,8 +1583,17 @@ func (e *Engine) toolUpdateService(ctx context.Context, u *store.User, args map[
 	if _, ok := args["cpu_limit"]; ok {
 		sv.CPULimit = floatArg(args, "cpu_limit", sv.CPULimit)
 	}
+	if _, ok := args["cpu_reservation"]; ok {
+		sv.CPUReservation = floatArg(args, "cpu_reservation", sv.CPUReservation)
+	}
 	if _, ok := args["mem_limit_mb"]; ok {
 		sv.MemLimitMB = int64(intArg(args, "mem_limit_mb", int(sv.MemLimitMB)))
+	}
+	if _, ok := args["mem_reservation_mb"]; ok {
+		sv.MemReservationMB = int64(intArg(args, "mem_reservation_mb", int(sv.MemReservationMB)))
+	}
+	if v, ok := args["restart_policy"].(string); ok && strings.TrimSpace(v) != "" {
+		sv.RestartPolicy = strings.TrimSpace(v)
 	}
 	if v, ok := args["update_order"].(string); ok && (v == "start-first" || v == "stop-first") {
 		sv.UpdateOrder = v
@@ -1219,6 +1603,15 @@ func (e *Engine) toolUpdateService(ctx context.Context, u *store.User, args map[
 	}
 	if _, ok := args["healthcheck_port"]; ok {
 		sv.HealthcheckPort = intArg(args, "healthcheck_port", sv.HealthcheckPort)
+	}
+	if _, ok := args["healthcheck_interval"]; ok {
+		sv.HealthcheckInterval = intArg(args, "healthcheck_interval", sv.HealthcheckInterval)
+	}
+	if v, ok := args["auto_deploy"].(bool); ok {
+		sv.AutoDeploy = v
+	}
+	if v, ok := args["zero_downtime"].(bool); ok {
+		sv.ZeroDowntime = v
 	}
 	if rawPorts, ok := args["ports"]; ok && rawPorts != nil {
 		var ports []store.PortMapping
@@ -1232,9 +1625,31 @@ func (e *Engine) toolUpdateService(ctx context.Context, u *store.User, args map[
 			sv.Volumes = vols
 		}
 	}
+	if rawFiles, ok := args["file_mounts"]; ok && rawFiles != nil {
+		var mounts []store.FileMount
+		if b, merr := json.Marshal(rawFiles); merr == nil && json.Unmarshal(b, &mounts) == nil {
+			sv.FileMounts = mounts
+		}
+	}
+	if rawLabels, ok := args["custom_labels"].(map[string]any); ok {
+		labels := make(map[string]string, len(rawLabels))
+		for k, v := range rawLabels {
+			if s, ok := v.(string); ok {
+				labels[k] = s
+			}
+		}
+		sv.CustomLabels = labels
+	}
 
 	if err := e.store.UpdateService(ctx, sv); err != nil {
 		return nil, err
+	}
+	if sv.NodeID != prevNodeID {
+		_ = e.store.UpdateDomainsNodeByService(ctx, sv.ID, sv.NodeID)
+		if e.hub != nil {
+			_ = e.hub.SyncNodeRoutes(ctx, prevNodeID)
+			_ = e.hub.SyncNodeRoutes(ctx, sv.NodeID)
+		}
 	}
 
 	var dep *store.Deployment
@@ -1243,12 +1658,14 @@ func (e *Engine) toolUpdateService(ctx context.Context, u *store.User, args map[
 	}
 
 	return map[string]any{
-		"service_id":    sv.ID,
-		"updated":       true,
-		"image":         sv.Image,
-		"replicas":      sv.Replicas,
-		"ports":         sv.Ports,
-		"deployment_id": deploymentIDOrEmpty(dep),
+		"service_id":     sv.ID,
+		"environment_id": sv.EnvironmentID,
+		"node_id":        sv.NodeID,
+		"updated":        true,
+		"image":          sv.Image,
+		"replicas":       sv.Replicas,
+		"ports":          sv.Ports,
+		"deployment_id":  deploymentIDOrEmpty(dep),
 	}, nil
 }
 
@@ -1260,7 +1677,12 @@ func (e *Engine) toolDeployService(ctx context.Context, u *store.User, args map[
 	if err := e.ensureProjectWrite(ctx, u, sv.ProjectID); err != nil {
 		return nil, err
 	}
-	dep, err := e.queue.Enqueue(ctx, sv, "mcp", u.Email)
+	var dep *store.Deployment
+	if promoID := strings.TrimSpace(strArg(args, "promote_deployment_id")); promoID != "" {
+		dep, err = e.queue.EnqueuePromotion(ctx, sv, promoID, u.Email)
+	} else {
+		dep, err = e.queue.Enqueue(ctx, sv, "mcp", u.Email)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1321,9 +1743,18 @@ func (e *Engine) toolScaleService(ctx context.Context, u *store.User, args map[s
 	if err := e.ensureProjectWrite(ctx, u, sv.ProjectID); err != nil {
 		return nil, err
 	}
+	if sv.Type == "compose" {
+		return nil, errors.New("replica scaling applies to Docker Swarm services")
+	}
+	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
+		return nil, errors.New("service operation pending")
+	}
 	replicas := intArg(args, "replicas", 1)
 	if replicas < 0 || replicas > 50 {
 		return nil, errors.New("replicas must be between 0 and 50")
+	}
+	if (sv.Type == "database" || len(sv.Volumes) > 0) && replicas > 1 {
+		return nil, errors.New("stateful services must use a single writer unless migrated to a supported shared storage design")
 	}
 	sv.Replicas = replicas
 	if err := e.store.UpdateService(ctx, sv); err != nil {
@@ -1348,6 +1779,9 @@ func (e *Engine) toolServiceAction(ctx context.Context, u *store.User, args map[
 	if err := e.ensureProjectWrite(ctx, u, sv.ProjectID); err != nil {
 		return nil, err
 	}
+	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
+		return nil, errors.New("service operation pending")
+	}
 	action := strArg(args, "action")
 	switch action {
 	case "start", "stop", "restart":
@@ -1362,6 +1796,9 @@ func (e *Engine) toolServiceAction(ctx context.Context, u *store.User, args map[
 		newStatus = "stopped"
 	}
 	_ = e.store.UpdateServiceRuntime(ctx, sv.ID, newStatus, sv.ContainerID, sv.CurrentDeploymentID)
+	if e.hub != nil {
+		_ = e.hub.SyncNodeRoutes(ctx, sv.NodeID)
+	}
 	return map[string]any{"service_id": sv.ID, "action": action, "status": newStatus}, nil
 }
 
@@ -1581,9 +2018,18 @@ func (e *Engine) toolAddDomain(ctx context.Context, u *store.User, args map[stri
 	if err := e.ensureProjectWrite(ctx, u, sv.ProjectID); err != nil {
 		return nil, err
 	}
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(strArg(args, "host")), "."))
+	rawHost := strings.TrimSpace(strArg(args, "host"))
+	host := strings.ToLower(strings.TrimSuffix(rawHost, "."))
+	if e.bridge != nil {
+		host = e.bridge.NormalizeDomainHost(rawHost)
+	}
 	if host == "" {
-		return nil, errors.New("host is required")
+		return nil, errors.New("valid host is required (omit scheme, port, and path)")
+	}
+	skipDNS := boolArg(args, "skip_dns_check", true)
+	dnsRes, dnsErr := e.checkDomainDNSData(ctx, sv.NodeID, host)
+	if !skipDNS && (dnsErr != nil || dnsRes.Status != "matched") {
+		return nil, fmt.Errorf("domain DNS check failed (status=%s, addresses=%v, expected_ips=%v); set skip_dns_check=true if behind CDN/proxy", dnsRes.Status, dnsRes.Addresses, dnsRes.ExpectedIPs)
 	}
 	port := intArg(args, "target_port", 80)
 	if port <= 0 {
@@ -1594,6 +2040,16 @@ func (e *Engine) toolAddDomain(ctx context.Context, u *store.User, args map[stri
 		pathPrefix = "/"
 	}
 	httpsEnabled := boolArg(args, "https_enabled", true)
+	forceHTTPS := boolArg(args, "force_https", httpsEnabled)
+	var customHeaders map[string]string
+	if rawH, ok := args["custom_headers"].(map[string]any); ok {
+		customHeaders = make(map[string]string, len(rawH))
+		for k, v := range rawH {
+			if s, ok := v.(string); ok {
+				customHeaders[k] = s
+			}
+		}
+	}
 	d := &store.Domain{
 		ServiceID:     sv.ID,
 		NodeID:        sv.NodeID,
@@ -1602,7 +2058,13 @@ func (e *Engine) toolAddDomain(ctx context.Context, u *store.User, args map[stri
 		TargetService: strings.TrimSpace(strArg(args, "target_service")),
 		TargetPort:    port,
 		HTTPSEnabled:  httpsEnabled,
-		ForceHTTPS:    httpsEnabled,
+		ForceHTTPS:    forceHTTPS,
+		CustomHeaders: customHeaders,
+		IPAllowlist:   strings.TrimSpace(strArg(args, "ip_allowlist")),
+		IPDenylist:    strings.TrimSpace(strArg(args, "ip_denylist")),
+		RateLimitRPS:  max(intArg(args, "rate_limit_rps", 0), 0),
+		RedirectURL:   strings.TrimSpace(strArg(args, "redirect_url")),
+		RedirectCode:  intArg(args, "redirect_code", 0),
 	}
 	if err := e.store.CreateDomain(ctx, d); err != nil {
 		return nil, err
@@ -1611,7 +2073,7 @@ func (e *Engine) toolAddDomain(ctx context.Context, u *store.User, args map[stri
 		_ = e.hub.SyncNodeRoutes(ctx, sv.NodeID)
 	}
 	resp := map[string]any{"domain": d}
-	if dnsRes, derr := e.checkDomainDNSData(ctx, sv.NodeID, d.Host); derr == nil {
+	if dnsErr == nil {
 		resp["dns_check"] = dnsRes
 	}
 	return resp, nil
@@ -1788,6 +2250,21 @@ func (e *Engine) toolListTemplates(_ context.Context, _ *store.User, _ map[strin
 	cat := templates.BuiltinCatalog()
 	out := make([]map[string]any, 0, len(cat))
 	for _, tpl := range cat {
+		envFields := make([]map[string]any, 0, len(tpl.EnvFields))
+		for _, f := range tpl.EnvFields {
+			defVal := f.Default
+			if f.Secret && defVal != "" {
+				defVal = "••••••••"
+			}
+			envFields = append(envFields, map[string]any{
+				"key":         f.Key,
+				"label":       f.Label,
+				"label_zh":    f.LabelZH,
+				"default":     defVal,
+				"placeholder": f.Placeholder,
+				"secret":      f.Secret,
+			})
+		}
 		out = append(out, map[string]any{
 			"id":             tpl.ID,
 			"name":           tpl.Name,
@@ -1798,6 +2275,8 @@ func (e *Engine) toolListTemplates(_ context.Context, _ *store.User, _ map[strin
 			"service_type":   tpl.ServiceType,
 			"image":          tpl.Image,
 			"default_port":   tpl.DefaultPort,
+			"volumes":        tpl.Volumes,
+			"env_fields":     envFields,
 		})
 	}
 	return out, nil
@@ -1844,10 +2323,22 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		svcName = matched.ID
 	}
 
+	envValues := map[string]string{}
+	if rawVals, ok := args["env_values"].(map[string]any); ok {
+		for k, v := range rawVals {
+			if s, ok := v.(string); ok {
+				envValues[strings.TrimSpace(k)] = s
+			}
+		}
+	}
 	var envLines []string
 	for _, f := range matched.EnvFields {
-		if f.Default != "" {
-			envLines = append(envLines, f.Key+"="+f.Default)
+		val := envValues[f.Key]
+		if val == "" {
+			val = f.Default
+		}
+		if val != "" {
+			envLines = append(envLines, f.Key+"="+val)
 		}
 	}
 
@@ -1879,7 +2370,7 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		Replicas:      1,
 		UpdateOrder:   "start-first",
 		RestartPolicy: "unless-stopped",
-		ZeroDowntime:  true,
+		ZeroDowntime:  matched.ServiceType == "app" && len(vols) == 0,
 		Status:        "stopped",
 	}
 	if sv.Type == "compose" {
@@ -1890,6 +2381,7 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 	}
 
 	domainHost := strings.ToLower(strings.TrimSpace(strArg(args, "domain")))
+	httpsEnabled := boolArg(args, "https_enabled", true)
 	if domainHost != "" {
 		port := matched.DefaultPort
 		if port <= 0 {
@@ -1902,8 +2394,8 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 			PathPrefix:    "/",
 			TargetPort:    port,
 			TargetService: matched.TargetService,
-			HTTPSEnabled:  true,
-			ForceHTTPS:    true,
+			HTTPSEnabled:  httpsEnabled,
+			ForceHTTPS:    httpsEnabled,
 		})
 	}
 
@@ -1921,6 +2413,7 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		"node_id":           nodeID,
 		"deployment_id":     dep.ID,
 		"domain":            domainHost,
+		"changed_env_keys":  templates.ChangedEnvKeys(*matched, envValues),
 	}, nil
 }
 
@@ -1946,18 +2439,19 @@ func summarizeServices(list []store.Service) []map[string]any {
 			domainsDetail = append(domainsDetail, dd)
 		}
 		item := map[string]any{
-			"id":         sv.ID,
-			"project_id": sv.ProjectID,
-			"node_id":    sv.NodeID,
-			"node_name":  sv.NodeName,
-			"name":       sv.Name,
-			"type":       sv.Type,
-			"db_engine":  sv.DBEngine,
-			"image":      sv.Image,
-			"replicas":   sv.Replicas,
-			"status":     sv.Status,
-			"domains":    hosts,
-			"ports":      sv.Ports,
+			"id":             sv.ID,
+			"project_id":     sv.ProjectID,
+			"environment_id": sv.EnvironmentID,
+			"node_id":        sv.NodeID,
+			"node_name":      sv.NodeName,
+			"name":           sv.Name,
+			"type":           sv.Type,
+			"db_engine":      sv.DBEngine,
+			"image":          sv.Image,
+			"replicas":       sv.Replicas,
+			"status":         sv.Status,
+			"domains":        hosts,
+			"ports":          sv.Ports,
 		}
 		if len(domainsDetail) > 0 {
 			item["domains_detail"] = domainsDetail
@@ -1986,7 +2480,13 @@ func redactArgs(args map[string]any) map[string]any {
 	for k, v := range args {
 		kl := strings.ToLower(k)
 		switch kl {
-		case "service_id", "project_id", "environment_id", "deployment_id", "node_id", "swarm_node_id", "domain_id", "template_id", "cluster_id", "action", "availability", "replicas", "deploy_now", "confirm_change", "dry_run":
+		case "service_id", "project_id", "environment_id", "deployment_id", "promote_deployment_id",
+			"node_id", "swarm_node_id", "domain_id", "template_id", "cluster_id",
+			"configmap_id", "cron_job_id", "policy_id", "record_id", "storage_id",
+			"target_service_id", "rule_id", "channel_id", "resource_id", "kind",
+			"action", "availability", "role", "replicas", "deploy_now", "detach",
+			"confirm_change", "dry_run", "force", "enabled", "version", "all",
+			"allow_in_place", "skip_dns_check", "clone_from_env_id", "clone_services":
 			switch v.(type) {
 			case string, bool, float64, int:
 				out[k] = v

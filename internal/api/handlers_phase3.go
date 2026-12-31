@@ -632,17 +632,13 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 
 // ---- System Settings (ACME / DNS-01) & Platform Self-Backup ----
 
-func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request) {
-	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
-		writeErr(w, http.StatusForbidden, "admin permission required")
-		return
-	}
-	all := s.store.GetAllSettings(r.Context())
+func (s *Server) buildSystemSettingsSummary(ctx context.Context) map[string]any {
+	all := s.store.GetAllSettings(ctx)
 	var memStats runtime.MemStats
 	runtime.ReadMemStats(&memStats)
 
 	acmeEmail := all["acme_email"]
-	if acmeEmail == "" {
+	if acmeEmail == "" && s.cfg != nil {
 		acmeEmail = s.cfg.ACMEEmail
 	}
 	dnsProvider := all["dns01_provider"]
@@ -655,15 +651,24 @@ func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request)
 			retDays = v
 		}
 	}
-	auditRetDays := s.store.GetAuditRetentionDays(r.Context())
+	auditRetDays := s.store.GetAuditRetentionDays(ctx)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	dataDir, httpAddr, httpsAddr := "", "", ""
+	proxyEnabled := false
+	if s.cfg != nil {
+		dataDir = s.cfg.DataDir
+		proxyEnabled = s.cfg.EnableProxy
+		httpAddr = s.cfg.HTTPAddr
+		httpsAddr = s.cfg.HTTPSAddr
+	}
+
+	return map[string]any{
 		"version":                s.version,
 		"db_dialect":             s.store.Dialect(),
-		"data_dir":               s.cfg.DataDir,
-		"proxy_enabled":          s.cfg.EnableProxy,
-		"http_addr":              s.cfg.HTTPAddr,
-		"https_addr":             s.cfg.HTTPSAddr,
+		"data_dir":               dataDir,
+		"proxy_enabled":          proxyEnabled,
+		"http_addr":              httpAddr,
+		"https_addr":             httpsAddr,
 		"go_version":             runtime.Version(),
 		"goroutines":             runtime.NumGoroutine(),
 		"heap_alloc_mb":          round1(float64(memStats.HeapAlloc) / 1024 / 1024),
@@ -676,7 +681,15 @@ func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request)
 		"template_feed":          all["template_feed_url"],
 		"metrics_retention_days": retDays,
 		"audit_retention_days":   auditRetDays,
-	})
+	}
+}
+
+func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.buildSystemSettingsSummary(r.Context()))
 }
 
 func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request) {

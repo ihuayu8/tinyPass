@@ -298,14 +298,22 @@ func (s *Service) buildSystemPrompt(u *store.User, cfg Config, page PageContext)
 		}
 	}
 	b.WriteString("\nGuidelines:\n")
-	b.WriteString("- Always call the available tinyPass MCP tools to inspect real clusters, Swarm member servers, containers, projects, services, ports, DNS/TLS, logs, metrics, and alerts instead of guessing.\n")
+	b.WriteString("- Always call the available tinyPass MCP tools to inspect real clusters, Swarm member servers, containers, projects, environments, services, ports, DNS/TLS, ConfigMaps, cron jobs, backups, logs, metrics, and alerts instead of guessing.\n")
 	b.WriteString("- Cluster & Swarm topology: list_nodes includes every registered cluster together with its Swarm cluster_members (managers & workers); list_cluster_servers returns all individual physical/Swarm servers with server_id (including swarm__<clusterID>__<swarmNodeID> telemetry IDs); inspect_swarm_cluster returns live Docker Swarm details, advertise addresses, loopback warnings, and member agents.\n")
-	b.WriteString("- Troubleshooting & port/network diagnostics:\n")
-	b.WriteString("  * For platform or cluster fault patrols, start with run_health_check (and list_nodes / list_cluster_servers / list_live_containers).\n")
-	b.WriteString("  * For cluster-wide node connectivity (TCP 2377/7946) or multi-node Swarm published port / overlay mesh issues, call diagnose_cluster_network and pay attention to its advice (VXLAN UDP 4789, loopback advertise address, asymmetric 7946, NAT/security group, host vs ingress mode).\n")
-	b.WriteString("  * For a specific service issue (unreachable, crashing, port mismatch, DNS/HTTPS error), call diagnose_service first; then drill down with get_service_logs (supports task_id and keyword filtering), get_deployment_logs, check_domain_dns, retry_domain_tls, or diagnose_cluster_network.\n")
+	b.WriteString("- Multi-environment & configuration safety:\n")
+	b.WriteString("  * Call list_environments (or list_projects) to obtain explicit environment_id before calling deploy_template or targeting non-default environments.\n")
+	b.WriteString("  * Prefer patch_service_env (set/unset) over update_service(env_vars) when modifying individual environment variables so untouched keys are never overwritten.\n")
+	b.WriteString("  * Call preview_service_rollback before rollback_service to review field changes with the user.\n")
+	b.WriteString("  * Use list_service_configmaps / rollout_configmap to detect and roll out ConfigMap/Secret version drift.\n")
+	b.WriteString("- Troubleshooting, storage & network diagnostics:\n")
+	b.WriteString("  * For platform or cluster fault patrols, start with run_health_check (also checks failed cron jobs & backups), list_service_monitoring, list_nodes, or list_live_containers.\n")
+	b.WriteString("  * For cluster-wide node connectivity (TCP 2377/7946) or multi-node Swarm published port / overlay mesh issues, call diagnose_cluster_network; for cross-datacenter NAT/VXLAN issues, also inspect get_wireguard_mesh_plan, verify_wireguard_mesh, or get_swarm_switch_plan.\n")
+	b.WriteString("  * For a specific service issue (unreachable, crashing, port mismatch, DNS/HTTPS error), call diagnose_service first; then drill down with get_service_logs (supports task_id and keyword filtering), get_deployment_logs, list_service_files / read_service_file, check_domain_dns, retry_domain_tls, or get_system_settings (ACME/DNS-01).\n")
+	b.WriteString("  * For disk pressure, inspect list_node_docker_resources before pruning or configuring cluster auto-prune; for outdated agents, use start_agent_update and get_agent_update_status; for port conflict / unmanaged workload discovery, use scan_migrate_apps.\n")
 	b.WriteString("  * Use ping_node to test real-time node Agent connectivity and latency.\n")
-	b.WriteString("- Safety: clearly summarize root causes and impact before running disruptive mutating actions (such as draining a Swarm node, pruning Docker data, rolling back, stopping/restarting services, or deleting domains), and only mutate state when the user requests it.\n")
+	b.WriteString("- Safety & explicit confirmation:\n")
+	b.WriteString("  * Every mutating tool requires confirm_change=true. Summarize the exact target resource, action, and impact clearly and only pass confirm_change=true when the user has explicitly requested or confirmed the change.\n")
+	b.WriteString("  * Before destructive or risky operations (draining/removing a Swarm node, deleting services/projects/environments/domains/backups, in-place database restores, pruning, or rolling back), verify backup/stateful impact and confirm with the user first.\n")
 	b.WriteString("- Present structured, scannable Markdown answers (bullet points, compact tables, code blocks).\n")
 	b.WriteString("- Never fabricate IDs, IPs, ports, metrics, or log lines.\n")
 	if strings.TrimSpace(cfg.SystemPrompt) != "" {
@@ -368,8 +376,9 @@ func (s *Service) runOpenAILoop(
 		messages = append(messages, map[string]any{"role": m.Role, "content": m.Content})
 	}
 
-	tools := make([]map[string]any, 0, len(s.mcpEngine.Tools()))
-	for _, td := range s.mcpEngine.Tools() {
+	userTools := s.mcpEngine.ToolsForUser(u)
+	tools := make([]map[string]any, 0, len(userTools))
+	for _, td := range userTools {
 		tools = append(tools, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -618,8 +627,9 @@ func (s *Service) runAnthropicLoop(
 		messages = append(messages, map[string]any{"role": m.Role, "content": m.Content})
 	}
 
-	tools := make([]map[string]any, 0, len(s.mcpEngine.Tools()))
-	for _, td := range s.mcpEngine.Tools() {
+	userTools := s.mcpEngine.ToolsForUser(u)
+	tools := make([]map[string]any, 0, len(userTools))
+	for _, td := range userTools {
 		tools = append(tools, map[string]any{
 			"name":         td.Name,
 			"description":  td.Description,

@@ -477,6 +477,57 @@ func (e *Engine) toolRunHealthCheck(ctx context.Context, u *store.User, args map
 		}
 	}
 
+	// 5b. Failed enabled cron jobs and recent failed backups (last 24h) for visible projects/services.
+	failedCronJobs := 0
+	if jobs, cerr := e.store.ListCronJobs(ctx, projectFilter, ""); cerr == nil {
+		for _, j := range jobs {
+			if !j.Enabled || j.LastStatus != "failed" {
+				continue
+			}
+			if j.ProjectID != "" && !allowedProjects[j.ProjectID] {
+				continue
+			}
+			if nodeFilter != "" && j.NodeID != nodeFilter {
+				continue
+			}
+			failedCronJobs++
+			addFinding(diagnosticFinding{
+				Severity:     "warning",
+				Category:     "cron",
+				ResourceType: "cron_job",
+				ResourceID:   j.ID,
+				ResourceName: j.Name,
+				Message:      fmt.Sprintf("定时任务 %s 最近一次执行失败 (cron=%s)", j.Name, j.CronExpr),
+				Suggestion:   "调用 list_cron_runs 查看退出码与错误输出。",
+			})
+		}
+	}
+	failedBackups := 0
+	if recs, berr := e.store.ListBackupRecords(ctx, "", 30); berr == nil {
+		seenBkpSvc := map[string]bool{}
+		cutoff := nowUnix - 24*3600
+		for _, rec := range recs {
+			if rec.Status != "failed" || rec.CreatedAt < cutoff || seenBkpSvc[rec.ServiceID] {
+				continue
+			}
+			sv, ok := svcByID[rec.ServiceID]
+			if !ok {
+				continue
+			}
+			seenBkpSvc[rec.ServiceID] = true
+			failedBackups++
+			addFinding(diagnosticFinding{
+				Severity:     "warning",
+				Category:     "backup",
+				ResourceType: "service",
+				ResourceID:   rec.ServiceID,
+				ResourceName: sv.Name,
+				Message:      fmt.Sprintf("服务 %s 最近 24 小时内存在失败备份 (%s): %s", sv.Name, rec.Filename, rec.ErrorMsg),
+				Suggestion:   "调用 list_backup_records 或 test_backup_storage 检查备份存储与服务状态。",
+			})
+		}
+	}
+
 	// 6. Control-plane self health.
 	if e.monitor != nil && e.monitor.ControlPlane() != nil {
 		if latest := e.monitor.ControlPlane().Latest(); latest != nil {
@@ -532,6 +583,8 @@ func (e *Engine) toolRunHealthCheck(ctx context.Context, u *store.User, args map
 			"tls_error_domains":    tlsErrorDomains,
 			"firing_alerts":        firingAlerts,
 			"outdated_agents":      outdatedAgents,
+			"failed_cron_jobs":     failedCronJobs,
+			"failed_backups":       failedBackups,
 			"critical_issues":      criticalCount,
 			"warning_issues":       warningCount,
 		},

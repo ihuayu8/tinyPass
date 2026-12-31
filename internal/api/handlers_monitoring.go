@@ -586,10 +586,12 @@ type ServiceMonitorGroup struct {
 }
 
 func (s *Server) handleServiceMonitoring(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	u := auth.UserFromContext(ctx)
+	u := auth.UserFromContext(r.Context())
 	clusterFilter := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	writeJSON(w, http.StatusOK, s.buildServiceMonitoringSummary(r.Context(), u, clusterFilter))
+}
 
+func (s *Server) buildServiceMonitoringSummary(ctx context.Context, u *store.User, clusterFilter string) map[string]any {
 	snap := s.monitor.Snapshot()
 	serverNames := s.serverDisplayNameMap(ctx, snap)
 
@@ -819,7 +821,7 @@ func (s *Server) handleServiceMonitoring(w http.ResponseWriter, r *http.Request)
 		return out[i].ServiceName < out[j].ServiceName
 	})
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"services": out,
 		"summary": map[string]any{
 			"services_total":     len(out),
@@ -831,7 +833,7 @@ func (s *Server) handleServiceMonitoring(w http.ResponseWriter, r *http.Request)
 			"total_net_rx_bps":   round2Val(totalNetRx),
 			"total_net_tx_bps":   round2Val(totalNetTx),
 		},
-	})
+	}
 }
 
 // ---- Control Plane Self-Performance + Built-in Proxy L7 Monitoring ----

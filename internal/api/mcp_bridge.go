@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinypass/tinypass/internal/backup"
 	"github.com/tinypass/tinypass/internal/docker"
 	"github.com/tinypass/tinypass/internal/mcp"
 	"github.com/tinypass/tinypass/internal/netutil"
@@ -392,4 +393,396 @@ func (b *apiMCPBridge) PopulateServiceTaskDetails(ctx context.Context, svc *stor
 		}
 	}
 	b.s.populateTaskDetails(svc, tasks)
+}
+
+func (b *apiMCPBridge) CheckStatefulNodeImpact(ctx context.Context, managerNodeID, swarmNodeID string) ([]string, error) {
+	return b.s.statefulNodeImpact(ctx, managerNodeID, swarmNodeID)
+}
+
+func (b *apiMCPBridge) NormalizeDomainHost(raw string) string {
+	return normalizeDomainHost(raw)
+}
+
+func (b *apiMCPBridge) CreateProjectEnvironment(ctx context.Context, u *store.User, projectID string, req mcp.CreateEnvironmentInput) (map[string]any, error) {
+	_, payload, err := b.s.createProjectEnvironment(ctx, u, projectID, createEnvironmentParams{
+		Name:                req.Name,
+		SharedEnv:           req.SharedEnv,
+		CloneFromEnvID:      req.CloneFromEnvID,
+		CloneServices:       req.CloneServices,
+		ConfirmHostBinds:    req.ConfirmHostBinds,
+		ConfirmSharedConfig: req.ConfirmSharedConfig,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Redact literal shared_env values from the returned environment object so secrets are never leaked to LLMs.
+	if env, ok := payload["environment"].(*store.Environment); ok && env != nil {
+		cp := *env
+		cp.SharedEnv = ""
+		payload["environment"] = &cp
+	}
+	return payload, nil
+}
+
+func (b *apiMCPBridge) NextCronRunUnix(expr string) (int64, error) {
+	next, err := NextCronRun(expr, time.Now())
+	if err != nil {
+		return 0, err
+	}
+	return next.Unix(), nil
+}
+
+func (b *apiMCPBridge) TriggerCronJobNow(ctx context.Context, job *store.CronJob) (*store.CronRun, error) {
+	return b.s.triggerCronJobNow(ctx, job)
+}
+
+func (b *apiMCPBridge) RunServiceBackup(ctx context.Context, svc *store.Service, storageID string) (*store.BackupRecord, error) {
+	if b.s.backup == nil {
+		return nil, errors.New("backup service unavailable")
+	}
+	bCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	return b.s.backup.RunBackup(bCtx, svc, strings.TrimSpace(storageID), "", 20)
+}
+
+func (b *apiMCPBridge) RestoreServiceBackup(ctx context.Context, recordID, targetServiceID string) error {
+	if b.s.backup == nil {
+		return errors.New("backup service unavailable")
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	return b.s.backup.RestoreBackupTo(rCtx, recordID, strings.TrimSpace(targetServiceID))
+}
+
+func (b *apiMCPBridge) DeleteBackupRecord(ctx context.Context, recordID string) error {
+	if b.s.backup == nil {
+		return b.s.store.DeleteBackupRecord(ctx, recordID)
+	}
+	return b.s.backup.DeleteBackupRecord(ctx, recordID)
+}
+
+func (b *apiMCPBridge) TestBackupStorage(ctx context.Context, storageID string) (string, error) {
+	saved, err := b.s.store.GetBackupStorageByID(ctx, strings.TrimSpace(storageID))
+	if err != nil {
+		return "", err
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := backup.NewS3Client(*saved).TestConnection(tCtx); err != nil {
+		return saved.Bucket, err
+	}
+	return saved.Bucket, nil
+}
+
+func (b *apiMCPBridge) GetPlatformBackups(ctx context.Context) (map[string]any, error) {
+	pol := b.s.loadPlatformBackupPolicy(ctx)
+	records, err := b.s.store.ListPlatformBackups(ctx, 50)
+	if err != nil {
+		return nil, err
+	}
+	var nextRunAt int64
+	if pol.Enabled {
+		intervalSec := int64(pol.IntervalHours) * 3600
+		if pol.LastRunAt > 0 {
+			nextRunAt = pol.LastRunAt + intervalSec
+		} else {
+			nextRunAt = time.Now().Unix() + intervalSec
+		}
+	}
+	return map[string]any{
+		"policy":        pol,
+		"records":       records,
+		"running":       b.s.platformBackup.isRunning(),
+		"next_run_at":   nextRunAt,
+		"db_dialect":    b.s.store.Dialect(),
+		"db_size_bytes": b.s.store.DBFileSizeBytes(),
+	}, nil
+}
+
+func (b *apiMCPBridge) RunPlatformBackupNow(ctx context.Context, storageID *string, includeCerts *bool, note string) (*store.PlatformBackupRecord, error) {
+	if b.s.backup == nil {
+		return nil, errors.New("backup service unavailable")
+	}
+	if !b.s.platformBackup.tryStart() {
+		return nil, errors.New("控制面备份任务正在执行中，请稍候")
+	}
+	defer b.s.platformBackup.finish()
+
+	pol := b.s.loadPlatformBackupPolicy(ctx)
+	stID := pol.StorageID
+	if storageID != nil {
+		stID = strings.TrimSpace(*storageID)
+	}
+	incCerts := pol.IncludeCerts
+	if includeCerts != nil {
+		incCerts = *includeCerts
+	}
+
+	bCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	rec, err := b.s.backup.RunPlatformBackup(bCtx, b.s.version, b.s.cfg.DBDSN, "manual", stID, strings.TrimSpace(note), incCerts, pol.RetentionCount)
+	pol.LastRunAt = time.Now().Unix()
+	if err != nil {
+		pol.LastStatus = "failed"
+		pol.LastError = err.Error()
+		_ = b.s.savePlatformBackupPolicy(context.Background(), pol)
+		return nil, err
+	}
+	pol.LastStatus = "success"
+	pol.LastError = ""
+	_ = b.s.savePlatformBackupPolicy(ctx, pol)
+	return rec, nil
+}
+
+func (b *apiMCPBridge) TestNotificationChannel(ctx context.Context, channelID string) error {
+	ch, err := b.s.store.GetNotificationChannelByID(ctx, strings.TrimSpace(channelID))
+	if err != nil {
+		return err
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	return b.s.notifyService().TestChannel(tCtx, *ch)
+}
+
+func (b *apiMCPBridge) StartBatchAgentUpdate(ctx context.Context, nodeIDs []string, force bool) (any, error) {
+	job, _, err := b.s.startBatchAgentUpdate(ctx, nodeIDs, force)
+	return job, err
+}
+
+func (b *apiMCPBridge) GetAgentUpdateStatus(_ context.Context, jobID string) (map[string]any, error) {
+	jobID = strings.TrimSpace(jobID)
+	var job *AgentUpdateJob
+	if jobID != "" {
+		job = b.s.agentUpdates.getByID(jobID)
+	} else {
+		job = b.s.agentUpdates.getLatest()
+	}
+	agentImg := ""
+	if b.s.cfg != nil {
+		agentImg = b.s.cfg.AgentImage
+	}
+	return map[string]any{
+		"target_version": b.s.version,
+		"agent_image":    agentImg,
+		"job":            job,
+	}, nil
+}
+
+func (b *apiMCPBridge) GetClusterAutoPrune(ctx context.Context) (any, error) {
+	return b.s.buildClusterAutoPruneStatus(ctx), nil
+}
+
+func applyClusterAutoPruneInput(base ClusterAutoPruneConfig, in mcp.ClusterAutoPruneInput) ClusterAutoPruneConfig {
+	cfg := base
+	if in.Enabled != nil {
+		cfg.Enabled = *in.Enabled
+	}
+	if in.IntervalHours != nil {
+		cfg.IntervalHours = *in.IntervalHours
+	}
+	if in.PruneContainers != nil {
+		cfg.PruneContainers = *in.PruneContainers
+	}
+	if in.PruneImages != nil {
+		cfg.PruneImages = *in.PruneImages
+	}
+	if in.IncludeUnusedImages != nil {
+		cfg.IncludeUnusedImages = *in.IncludeUnusedImages
+	}
+	if in.PruneBuildCache != nil {
+		cfg.PruneBuildCache = *in.PruneBuildCache
+	}
+	if in.UntilHours != nil {
+		cfg.UntilHours = *in.UntilHours
+	}
+	if in.IncludeSwarmMembers != nil {
+		cfg.IncludeSwarmMembers = *in.IncludeSwarmMembers
+	}
+	if in.Scope != nil {
+		cfg.Scope = *in.Scope
+	}
+	if in.HasNodeIDs {
+		cfg.NodeIDs = in.NodeIDs
+	}
+	return normalizeClusterAutoPruneConfig(cfg)
+}
+
+func (b *apiMCPBridge) UpdateClusterAutoPrune(ctx context.Context, input mcp.ClusterAutoPruneInput) (any, error) {
+	cfg := applyClusterAutoPruneInput(b.s.loadClusterAutoPruneConfig(ctx), input)
+	if err := b.s.saveClusterAutoPruneConfig(ctx, cfg); err != nil {
+		return nil, err
+	}
+	return b.s.buildClusterAutoPruneStatus(ctx), nil
+}
+
+func (b *apiMCPBridge) RunClusterAutoPruneNow(ctx context.Context, override *mcp.ClusterAutoPruneInput) (map[string]any, error) {
+	cfg := b.s.loadClusterAutoPruneConfig(ctx)
+	if override != nil {
+		cfg = applyClusterAutoPruneInput(cfg, *override)
+	}
+	res, busy := b.s.executeClusterAutoPrune(ctx, cfg, "manual")
+	if busy {
+		return nil, errors.New("集群清理任务正在执行中，请稍候")
+	}
+	return map[string]any{
+		"result": res,
+		"status": b.s.buildClusterAutoPruneStatus(ctx),
+	}, nil
+}
+
+func (b *apiMCPBridge) GetSystemSettingsSummary(ctx context.Context) map[string]any {
+	return b.s.buildSystemSettingsSummary(ctx)
+}
+
+func (b *apiMCPBridge) GetServiceMonitoringSummary(ctx context.Context, u *store.User, nodeID string) map[string]any {
+	return b.s.buildServiceMonitoringSummary(ctx, u, strings.TrimSpace(nodeID))
+}
+
+func (b *apiMCPBridge) GetWireGuardMeshPlan(ctx context.Context, nodeID, subnetCIDR string, inspectLive bool) (any, error) {
+	node, err := b.s.store.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	iCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	sw, err := b.s.hub.InspectNodeSwarm(iCtx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if sw.LocalNodeState != "active" || !sw.ControlAvailable {
+		return nil, errors.New("仅支持在活跃的 Swarm Manager 节点上规划 WireGuard 组网")
+	}
+	enrichSwarmClusterInfo(sw, node)
+	b.s.attachSwarmWireGuardAndNAT(iCtx, node, sw)
+	b.s.cacheSwarmClusterInfo(nodeID, sw)
+	return b.s.buildWireGuardMeshPlan(iCtx, node, sw, strings.TrimSpace(subnetCIDR), inspectLive)
+}
+
+func (b *apiMCPBridge) GetWireGuardMeshStatus(ctx context.Context, nodeID, jobID string) (map[string]any, error) {
+	if _, err := b.s.store.GetNodeByID(ctx, nodeID); err != nil {
+		return nil, err
+	}
+	jobID = strings.TrimSpace(jobID)
+	var job *WireGuardMeshJob
+	if jobID != "" {
+		job = b.s.wgMeshes.getByID(jobID)
+	} else {
+		job = b.s.wgMeshes.getLatestForCluster(nodeID)
+	}
+	var summary *docker.WireGuardClusterSummary
+	if cached := b.s.getCachedSwarmInfo(nodeID); cached != nil && cached.WireGuardMesh != nil {
+		cp := *cached.WireGuardMesh
+		summary = &cp
+	} else if saved := b.s.loadWireGuardMeshState(ctx, nodeID); saved != nil && len(saved.Peers) > 0 {
+		summary = &docker.WireGuardClusterSummary{
+			Configured:    true,
+			Active:        true,
+			InterfaceName: saved.InterfaceName,
+			SubnetCIDR:    saved.SubnetCIDR,
+			ListenPort:    saved.ListenPort,
+			PeerCount:     len(saved.Peers),
+		}
+	}
+	return map[string]any{
+		"node_id": nodeID,
+		"job":     job,
+		"summary": summary,
+	}, nil
+}
+
+func (b *apiMCPBridge) VerifyWireGuardMesh(ctx context.Context, nodeID string) (map[string]any, error) {
+	node, err := b.s.store.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	saved := b.s.loadWireGuardMeshState(ctx, nodeID)
+	if saved == nil || len(saved.Peers) == 0 {
+		return nil, errors.New("该集群尚未配置 WireGuard 组网")
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	sw, err := b.s.hub.InspectNodeSwarm(vCtx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	enrichSwarmClusterInfo(sw, node)
+	b.s.attachSwarmWireGuardAndNAT(vCtx, node, sw)
+	plan, err := b.s.buildWireGuardMeshPlan(vCtx, node, sw, saved.SubnetCIDR, false)
+	if err != nil {
+		return nil, err
+	}
+	results, allOK := b.s.probeWireGuardMesh(vCtx, plan)
+	return map[string]any{
+		"ok":             allOK,
+		"interface_name": saved.InterfaceName,
+		"subnet_cidr":    saved.SubnetCIDR,
+		"listen_port":    saved.ListenPort,
+		"swarm_using_wg": sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
+		"members":        results,
+	}, nil
+}
+
+func (b *apiMCPBridge) GetSwarmSwitchPlan(ctx context.Context, nodeID, targetMode string) (any, error) {
+	node, err := b.s.store.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	mode := normalizeSwarmNetworkMode(targetMode)
+	if mode == "" {
+		mode = "public"
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	sw, err := b.s.hub.InspectNodeSwarm(pCtx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if sw.LocalNodeState != "active" || !sw.ControlAvailable {
+		return nil, errors.New("仅支持在活跃的 Swarm Manager 节点上规划集群网络切换")
+	}
+	enrichSwarmClusterInfo(sw, node)
+	b.s.cacheSwarmClusterInfo(nodeID, sw)
+	return b.s.buildSwarmSwitchPlan(pCtx, node, sw, mode), nil
+}
+
+func (b *apiMCPBridge) GetSwarmSwitchStatus(ctx context.Context, nodeID, jobID string) (map[string]any, error) {
+	if _, err := b.s.store.GetNodeByID(ctx, nodeID); err != nil {
+		return nil, err
+	}
+	jobID = strings.TrimSpace(jobID)
+	var job *SwarmSwitchJob
+	if jobID != "" {
+		job = b.s.swarmSwitches.getByID(jobID)
+	} else {
+		job = b.s.swarmSwitches.getLatestForCluster(nodeID)
+	}
+	return map[string]any{"node_id": nodeID, "job": job}, nil
+}
+
+func (b *apiMCPBridge) ScanMigrateApps(ctx context.Context, nodeID string) (map[string]any, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID != "" && nodeID != "all" && nodeID != "__all__" {
+		if _, err := b.s.store.GetNodeByID(ctx, nodeID); err != nil {
+			return nil, err
+		}
+		apps, summaries, err := b.s.scanClusterMigrateableApps(ctx, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"scope":         "cluster",
+			"node_id":       nodeID,
+			"apps":          apps,
+			"scanned_nodes": summaries,
+		}, nil
+	}
+	apps, summaries, err := b.s.scanAllClusterMigrateableApps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"scope":         "all",
+		"apps":          apps,
+		"scanned_nodes": summaries,
+	}, nil
 }

@@ -11,16 +11,18 @@ import (
 
 func scopedToolPermission(name string) (perm string, write bool) {
 	switch name {
-	case "list_projects", "list_services", "get_service_tasks":
+	case "list_projects", "list_services", "get_service_status", "get_service_tasks", "list_deployments", "preview_service_rollback":
 		return "inspect", false
 	case "get_service_detail":
 		return "secrets", false
 	case "get_service_logs", "get_deployment_logs":
 		return "logs", false
-	case "deploy_service":
+	case "deploy_service", "cancel_deployment":
 		return "deploy", true
-	case "rollback_service", "scale_service", "update_service", "service_action":
+	case "rollback_service", "scale_service", "update_service", "patch_service_env", "service_action":
 		return "change", true
+	case "delete_service":
+		return "delete", true
 	default:
 		return "", false
 	}
@@ -58,7 +60,13 @@ func (e *Engine) authorizeScopedTool(ctx context.Context, u *store.User, name st
 		return nil
 	}
 	serviceID := strings.TrimSpace(strArg(args, "service_id"))
-	if name == "get_deployment_logs" && strArg(args, "deployment_id") != "" {
+	if name == "list_deployments" && serviceID == "" {
+		if p.ServiceID == "" {
+			return nil
+		}
+		return denied
+	}
+	if (name == "get_deployment_logs" || name == "cancel_deployment") && strArg(args, "deployment_id") != "" {
 		dep, err := e.store.GetDeploymentByID(ctx, strArg(args, "deployment_id"))
 		if err != nil {
 			return denied
@@ -68,7 +76,10 @@ func (e *Engine) authorizeScopedTool(ctx context.Context, u *store.User, name st
 		}
 		serviceID = dep.ServiceID
 	}
-	if name == "update_service" && boolArg(args, "deploy_now", false) && !p.Has("deploy") {
+	if name == "deploy_service" && strings.TrimSpace(strArg(args, "promote_deployment_id")) != "" {
+		return denied
+	}
+	if (name == "update_service" || name == "patch_service_env") && boolArg(args, "deploy_now", false) && !p.Has("deploy") {
 		return denied
 	}
 	if name == "get_service_logs" && strArg(args, "task_id") != "" {

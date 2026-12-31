@@ -209,3 +209,89 @@ func TestMCPStreamableHTTPLifecycle(t *testing.T) {
 		t.Fatalf("expected 403 when MCP disabled, got %d", rec.Code)
 	}
 }
+
+func TestMCPRegistryInvariantsAndRoleFiltering(t *testing.T) {
+	eng := NewEngine(nil, "0.5.0", nil, nil, nil, nil, nil)
+	tools := eng.Tools()
+	if len(tools) < 90 {
+		t.Fatalf("expected comprehensive tool catalog (>= 90), got %d", len(tools))
+	}
+	seen := make(map[string]bool, len(tools))
+	for _, td := range tools {
+		if td.Name == "" || td.Description == "" || td.Handler == nil {
+			t.Fatalf("incomplete tool definition: %+v", td)
+		}
+		if seen[td.Name] {
+			t.Fatalf("duplicate tool name: %s", td.Name)
+		}
+		seen[td.Name] = true
+		if td.InputSchema["type"] != "object" {
+			t.Fatalf("tool %s schema type must be object", td.Name)
+		}
+		props, ok := td.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %s schema properties missing", td.Name)
+		}
+		reqList, _ := td.InputSchema["required"].([]string)
+		reqSet := map[string]bool{}
+		for _, r := range reqList {
+			reqSet[r] = true
+			if _, exists := props[r]; !exists {
+				t.Fatalf("tool %s required field %q missing from properties", td.Name, r)
+			}
+		}
+		if td.Mutating {
+			if _, exists := props["confirm_change"]; !exists || !reqSet["confirm_change"] {
+				t.Fatalf("mutating tool %s must require confirm_change", td.Name)
+			}
+		}
+		descLower := strings.ToLower(td.Description)
+		if (strings.Contains(descLower, "admin only") || strings.Contains(descLower, "owner only")) && !td.AdminOnly {
+			t.Fatalf("tool %s mentions admin/owner only in description but AdminOnly is false", td.Name)
+		}
+	}
+
+	admin := &store.User{ID: "u-admin", GlobalRole: "admin"}
+	member := &store.User{ID: "u-member", GlobalRole: "member"}
+	if len(eng.ToolsForUser(admin)) != len(tools) {
+		t.Fatalf("admin should see all %d tools, got %d", len(tools), len(eng.ToolsForUser(admin)))
+	}
+	memberTools := eng.ToolsForUser(member)
+	if len(memberTools) == 0 || len(memberTools) >= len(tools) {
+		t.Fatalf("member should see a strict non-empty subset of tools, got %d/%d", len(memberTools), len(tools))
+	}
+	for _, td := range memberTools {
+		if td.AdminOnly {
+			t.Fatalf("member tool list must not include admin-only tool %s", td.Name)
+		}
+	}
+}
+
+func TestPatchEnvLinesPreservesUntouchedEntries(t *testing.T) {
+	initial := "# header comment\nKEEP=secret-1\nUPDATE=old\nREMOVE=bye\n\nOTHER=stay"
+	updated, changed, removed, err := patchEnvLines(initial, map[string]string{
+		"UPDATE": "new",
+		"ADDED":  "hello",
+	}, []string{"REMOVE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(updated, "KEEP=secret-1") || !strings.Contains(updated, "OTHER=stay") {
+		t.Fatalf("untouched env vars were lost: %q", updated)
+	}
+	if !strings.Contains(updated, "UPDATE=new") || !strings.Contains(updated, "ADDED=hello") {
+		t.Fatalf("expected updated and added env vars: %q", updated)
+	}
+	if strings.Contains(updated, "REMOVE=") {
+		t.Fatalf("expected REMOVE to be unset: %q", updated)
+	}
+	if len(changed) != 2 || len(removed) != 1 || removed[0] != "REMOVE" {
+		t.Fatalf("unexpected diff summary: changed=%v removed=%v", changed, removed)
+	}
+	if _, _, _, err := patchEnvLines(initial, map[string]string{"BAD KEY": "x"}, nil); err == nil {
+		t.Fatal("expected error for whitespace in env key")
+	}
+	if _, _, _, err := patchEnvLines(initial, map[string]string{"INJECT": "a\nB=c"}, nil); err == nil {
+		t.Fatal("expected error for newline in env value")
+	}
+}
