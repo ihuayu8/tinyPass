@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { Cloud, Copy, Database, Download, Eye, EyeOff, Play, Plus, RotateCcw, Trash2 } from 'lucide-react'
+import { Cloud, Copy, Database, Download, Eye, EyeOff, FolderArchive, HardDrive, Play, Plus, RotateCcw, Settings, Trash2 } from 'lucide-react'
 import { api, type BackupPolicy, type BackupRecord, type BackupStorage, type Service } from '@/lib/api'
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
@@ -42,8 +42,11 @@ function buildConnectionURI(svc: Service, masked: boolean): string {
   }
 }
 
-export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
+export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOpenConfig?: () => void }) {
   const { lang } = useI18n()
+  const isDatabase = svc.type === 'database'
+  const volumes = svc.volumes ?? []
+  const canRunVolumeBackup = isDatabase || volumes.length > 0 || svc.type === 'compose'
   const [showPass, setShowPass] = useState(false)
   const [storages, setStorages] = useState<BackupStorage[]>([])
   const [policies, setPolicies] = useState<BackupPolicy[]>([])
@@ -106,13 +109,28 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
   }
 
   const handleRestore = async (r: BackupRecord) => {
-    if (!confirm(lang === 'zh' ? `确定从备份「${r.filename}」恢复数据库？当前数据将被覆盖！` : `Restore database from ${r.filename}? Existing data may be overwritten.`)) {
+    const confirmMsg = isDatabase
+      ? lang === 'zh'
+        ? `确定从备份「${r.filename}」恢复数据库？当前数据将被覆盖！`
+        : `Restore database from ${r.filename}? Existing data may be overwritten.`
+      : lang === 'zh'
+        ? `确定从备份「${r.filename}」恢复服务数据卷？目标数据卷内的现有文件将被覆盖（如有需要，建议恢复后重启服务生效）！`
+        : `Restore service volumes from ${r.filename}? Existing files inside target volumes will be overwritten.`
+    if (!confirm(confirmMsg)) {
       return
     }
     setRestoringId(r.id)
     try {
       await api.restoreBackup(r.id)
-      toast.success(lang === 'zh' ? '数据库恢复成功！' : 'Database restored successfully!')
+      toast.success(
+        isDatabase
+          ? lang === 'zh'
+            ? '数据库恢复成功！'
+            : 'Database restored successfully!'
+          : lang === 'zh'
+            ? '数据卷恢复成功！如服务已缓存旧文件，建议点击顶部「重启」生效。'
+            : 'Service volumes restored! Restart the service if needed.',
+      )
     } catch (err: any) {
       toast.error(err?.message || 'Restore failed')
     } finally {
@@ -120,67 +138,145 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
     }
   }
 
-  const uri = buildConnectionURI(svc, !showPass)
-  const rawUri = buildConnectionURI(svc, false)
+  const uri = isDatabase ? buildConnectionURI(svc, !showPass) : ''
+  const rawUri = isDatabase ? buildConnectionURI(svc, false) : ''
 
   return (
     <div className="space-y-4">
-      {/* Connection Info Card */}
-      <Card>
-        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <Database className="h-4 w-4 text-emerald-400" />
-              {lang === 'zh' ? '托管数据库连接信息' : 'Managed Database Connection'}
-              <Badge variant="info" className="font-mono uppercase text-[10px]">{svc.db_engine}</Badge>
-            </CardTitle>
-            <CardDescription>
-              {lang === 'zh'
-                ? '同节点 tinypass-net 内网应用可直接使用内网连接串安全互通，无需暴露公网端口。'
-                : 'Apps on tinypass-net connect directly over the internal Docker bridge network.'}
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="outline" onClick={() => setShowPass((v) => !v)}>
-              {showPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              {showPass ? (lang === 'zh' ? '隐藏密码' : 'Hide') : lang === 'zh' ? '显示密码' : 'Reveal'}
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                navigator.clipboard.writeText(rawUri)
-                toast.success(lang === 'zh' ? '内网连接串已复制' : 'Connection URI copied')
-              }}
-            >
-              <Copy className="h-3.5 w-3.5" /> {lang === 'zh' ? '复制连接串' : 'Copy URI'}
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="rounded-lg border border-border bg-black/50 p-3 font-mono text-xs text-emerald-400 break-all">
-            {uri}
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+      {isDatabase ? (
+        /* Connection Info Card (Managed Database) */
+        <Card>
+          <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
             <div>
-              <div className="text-[10px] text-muted-foreground uppercase">Engine</div>
-              <div>{svc.image}</div>
+              <CardTitle className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-emerald-400" />
+                {lang === 'zh' ? '托管数据库连接信息' : 'Managed Database Connection'}
+                <Badge variant="info" className="font-mono uppercase text-[10px]">{svc.db_engine}</Badge>
+              </CardTitle>
+              <CardDescription>
+                {lang === 'zh'
+                  ? '同节点 tinypass-net 内网应用可直接使用内网连接串安全互通，无需暴露公网端口。'
+                  : 'Apps on tinypass-net connect directly over the internal Docker bridge network.'}
+              </CardDescription>
             </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" onClick={() => setShowPass((v) => !v)}>
+                {showPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {showPass ? (lang === 'zh' ? '隐藏密码' : 'Hide') : lang === 'zh' ? '显示密码' : 'Reveal'}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  navigator.clipboard.writeText(rawUri)
+                  toast.success(lang === 'zh' ? '内网连接串已复制' : 'Connection URI copied')
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" /> {lang === 'zh' ? '复制连接串' : 'Copy URI'}
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="rounded-lg border border-border bg-black/50 p-3 font-mono text-xs text-emerald-400 break-all">
+              {uri}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+              <div>
+                <div className="text-[10px] text-muted-foreground uppercase">Engine</div>
+                <div>{svc.image}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground uppercase">Database</div>
+                <div>{svc.db_name || '—'}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground uppercase">User</div>
+                <div>{svc.db_user || '—'}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground uppercase">External Port</div>
+                <div>{svc.ports?.[0]?.host_port ? `:${svc.ports[0].host_port}` : lang === 'zh' ? '仅内网' : 'Internal Only'}</div>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
+        /* Persistent Volume Mounts Overview (Regular App / Compose Service) */
+        <Card>
+          <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
             <div>
-              <div className="text-[10px] text-muted-foreground uppercase">Database</div>
-              <div>{svc.db_name || '—'}</div>
+              <CardTitle className="flex items-center gap-2">
+                <HardDrive className="h-4 w-4 text-sky-400" />
+                {lang === 'zh' ? '服务持久化数据卷备份' : 'Persistent Service Volume Backups'}
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  {volumes.length} {lang === 'zh' ? '个已声明卷' : 'volumes'}
+                </Badge>
+              </CardTitle>
+              <CardDescription>
+                {lang === 'zh'
+                  ? '通过只读挂载打包服务持久化数据卷（Named Volume / Bind Mount）为 tar.gz 归档，不依赖业务容器内置命令，支持本地与 S3/R2 异地备份及一键恢复。'
+                  : 'Archives persistent Docker volumes and bind mounts as tar.gz snapshots with local or S3 storage and one-click restore.'}
+              </CardDescription>
             </div>
-            <div>
-              <div className="text-[10px] text-muted-foreground uppercase">User</div>
-              <div>{svc.db_user || '—'}</div>
-            </div>
-            <div>
-              <div className="text-[10px] text-muted-foreground uppercase">External Port</div>
-              <div>{svc.ports?.[0]?.host_port ? `:${svc.ports[0].host_port}` : lang === 'zh' ? '仅内网' : 'Internal Only'}</div>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+            {onOpenConfig && (
+              <Button size="sm" variant="outline" onClick={onOpenConfig}>
+                <Settings className="h-3.5 w-3.5" />
+                {lang === 'zh' ? '管理数据卷配置' : 'Manage Volumes'}
+              </Button>
+            )}
+          </CardHeader>
+          <CardContent>
+            {volumes.length > 0 ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {volumes.map((v, idx) => (
+                  <div
+                    key={`${v.source}-${v.target}-${idx}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-secondary/30 px-3 py-2 font-mono text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <FolderArchive className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                        <span className="truncate font-medium" title={v.source}>{v.source}</span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={v.target}>
+                        → {v.target}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Badge variant="secondary" className="text-[10px] uppercase">
+                        {v.type || 'volume'}
+                      </Badge>
+                      {v.read_only && (
+                        <Badge variant="outline" className="text-[10px]">RO</Badge>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : svc.type === 'compose' ? (
+              <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2.5 text-xs text-muted-foreground">
+                {lang === 'zh'
+                  ? '当前 Compose 服务未单独声明卷列表；执行备份时将自动探测 Compose 容器实际挂载的持久化数据卷并打包归档。'
+                  : 'No explicit volume list configured; running a backup will automatically discover and archive mounts attached to this Compose stack.'}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-3 text-xs">
+                <span className="text-amber-600 dark:text-amber-300">
+                  {lang === 'zh'
+                    ? '当前服务尚未挂载任何持久化数据卷。请先在「配置」中添加数据卷（Volume / Bind）后再执行备份。'
+                    : 'This service has no persistent volumes configured yet. Add a volume mount in Config before backing up.'}
+                </span>
+                {onOpenConfig && (
+                  <Button size="sm" variant="outline" onClick={onOpenConfig}>
+                    <Plus className="h-3.5 w-3.5" />
+                    {lang === 'zh' ? '去添加数据卷' : 'Add Volume'}
+                  </Button>
+                )}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Manual & Scheduled Backups */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -188,7 +284,13 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
           <CardHeader>
             <CardTitle>{lang === 'zh' ? '立即备份与定时策略' : 'Backup Now & Schedule'}</CardTitle>
             <CardDescription>
-              {lang === 'zh' ? '流式导出 gzip 压缩归档，支持同步上传 S3/R2/MinIO。' : 'Streams compressed dumps to local disk or S3-compatible storage.'}
+              {isDatabase
+                ? lang === 'zh'
+                  ? '流式导出 gzip 压缩归档，支持同步上传 S3/R2/MinIO。'
+                  : 'Streams compressed dumps to local disk or S3-compatible storage.'
+                : lang === 'zh'
+                  ? '打包数据卷为 tar.gz 压缩快照，支持定时备份并同步上传 S3/R2/MinIO。'
+                  : 'Packages service volumes into tar.gz snapshots with optional S3 sync.'}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -207,9 +309,23 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
               </Select>
             </div>
 
-            <Button size="sm" className="w-full" onClick={handleRunBackup} disabled={running}>
+            <Button size="sm" className="w-full" onClick={handleRunBackup} disabled={running || !canRunVolumeBackup}>
               <Play className="h-3.5 w-3.5" />
-              {running ? (lang === 'zh' ? '正在执行逻辑导出...' : 'Dumping database...') : lang === 'zh' ? '立即执行一次备份' : 'Run Backup Now'}
+              {running
+                ? isDatabase
+                  ? lang === 'zh'
+                    ? '正在执行逻辑导出...'
+                    : 'Dumping database...'
+                  : lang === 'zh'
+                    ? '正在打包数据卷...'
+                    : 'Archiving volumes...'
+                : isDatabase
+                  ? lang === 'zh'
+                    ? '立即执行一次备份'
+                    : 'Run Backup Now'
+                  : lang === 'zh'
+                    ? '立即备份数据卷'
+                    : 'Backup Volumes Now'}
             </Button>
 
             <form onSubmit={handleCreatePolicy} className="space-y-3 pt-3 border-t border-border/60">
@@ -232,7 +348,7 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
                   <Input type="number" min={1} max={90} className="h-8 font-mono text-xs" value={retention} onChange={(e) => setRetention(e.target.value)} />
                 </div>
               </div>
-              <Button type="submit" size="sm" variant="outline" className="w-full">
+              <Button type="submit" size="sm" variant="outline" className="w-full" disabled={!canRunVolumeBackup}>
                 <Plus className="h-3.5 w-3.5" /> {lang === 'zh' ? '添加定时策略' : 'Save Schedule'}
               </Button>
             </form>
@@ -276,7 +392,13 @@ export function DatabaseBackupsPanel({ svc }: { svc: Service }) {
           <CardHeader>
             <CardTitle>{lang === 'zh' ? `备份快照列表 (${records.length})` : `Backup Snapshots (${records.length})`}</CardTitle>
             <CardDescription>
-              {lang === 'zh' ? '支持本地下载或直接一键恢复到当前数据库容器。' : 'Download archives locally or trigger one-click restore.'}
+              {isDatabase
+                ? lang === 'zh'
+                  ? '支持本地下载或直接一键恢复到当前数据库容器。'
+                  : 'Download archives locally or trigger one-click restore.'
+                : lang === 'zh'
+                  ? '支持本地下载 tar.gz 压缩包或直接一键恢复到服务数据卷。'
+                  : 'Download tar.gz archives locally or restore directly into service volumes.'}
             </CardDescription>
           </CardHeader>
           <CardContent>

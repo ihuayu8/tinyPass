@@ -16,12 +16,20 @@ import (
 	"github.com/tinypass/tinypass/internal/store"
 )
 
-// Service orchestrates database backups, optional S3 uploads, one-click restores, and scheduled retention cleanup.
+// VolumeBackupRunner abstracts local or remote volume backup/restore execution (implemented by hub.Hub).
+type VolumeBackupRunner interface {
+	BackupServiceVolumes(ctx context.Context, svc *store.Service, helperImage string, dst io.Writer) error
+	RestoreServiceVolumes(ctx context.Context, svc *store.Service, helperImage, archivePath string) error
+}
+
+// Service orchestrates database & service-volume backups, optional S3 uploads, one-click restores, and scheduled retention cleanup.
 type Service struct {
-	store   *store.Store
-	exec    *docker.Executor
-	dataDir string
-	logger  *slog.Logger
+	store       *store.Store
+	exec        *docker.Executor
+	volRunner   VolumeBackupRunner
+	helperImage string
+	dataDir     string
+	logger      *slog.Logger
 }
 
 func NewService(st *store.Store, exec *docker.Executor, dataDir string, logger *slog.Logger) *Service {
@@ -32,6 +40,12 @@ func NewService(st *store.Store, exec *docker.Executor, dataDir string, logger *
 		dataDir: dataDir,
 		logger:  logger,
 	}
+}
+
+// SetVolumeRunner configures the cluster-aware volume backup/restore runner and helper image.
+func (s *Service) SetVolumeRunner(runner VolumeBackupRunner, helperImage string) {
+	s.volRunner = runner
+	s.helperImage = strings.TrimSpace(helperImage)
 }
 
 // Start runs an in-process scheduler evaluating enabled backup policies every 60 seconds.
@@ -82,37 +96,29 @@ func (s *Service) runDuePolicies(ctx context.Context) {
 	}
 }
 
-// RunBackup streams a logical database dump via docker exec, gzips it locally, and optionally uploads to S3.
+// RunBackup streams either a logical database dump (for database services) or a tar.gz archive of
+// persistent volumes (for regular App/Compose services), saves it locally, and optionally uploads to S3.
 func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, policyID string, retention int) (*store.BackupRecord, error) {
-	if svc.Type != "database" {
-		return nil, fmt.Errorf("backups currently support managed database services")
-	}
-	containerRef := ""
-	if s.exec != nil {
-		if cid, err := s.exec.ResolvePrimaryContainer(ctx, svc, ""); err == nil && cid != "" {
-			containerRef = cid
-		}
-	}
-	if containerRef == "" {
-		containerRef = svc.ContainerID
-		if containerRef == "" {
-			containerRef = docker.ContainerNameForService(svc)
-		}
-	}
-
 	dir := filepath.Join(s.dataDir, "backups", svc.ID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 
 	ts := time.Now().UTC().Format("20060102-150405")
-	ext := "sql.gz"
-	if svc.DBEngine == "mongo" {
-		ext = "archive.gz"
-	} else if svc.DBEngine == "redis" {
-		ext = "rdb.gz"
+	isDatabase := svc.Type == "database"
+
+	var filename string
+	if isDatabase {
+		ext := "sql.gz"
+		if svc.DBEngine == "mongo" {
+			ext = "archive.gz"
+		} else if svc.DBEngine == "redis" {
+			ext = "rdb.gz"
+		}
+		filename = fmt.Sprintf("%s-%s-%s.%s", svc.Name, svc.DBEngine, ts, ext)
+	} else {
+		filename = fmt.Sprintf("%s-volumes-%s.tar.gz", svc.Name, ts)
 	}
-	filename := fmt.Sprintf("%s-%s-%s.%s", svc.Name, svc.DBEngine, ts, ext)
 	localPath := filepath.Join(dir, filename)
 
 	rec := &store.BackupRecord{
@@ -128,36 +134,71 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 		return nil, err
 	}
 
-	dumpArgs, err := buildDumpCommand(containerRef, svc)
-	if err != nil {
-		_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
-		return nil, err
-	}
-
-	outFile, err := os.Create(localPath)
-	if err != nil {
-		_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
-		return nil, err
-	}
-	gz := gzip.NewWriter(outFile)
-
-	cmd := exec.CommandContext(ctx, "docker", dumpArgs...)
-	cmd.Stdout = gz
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-
-	runErr := cmd.Run()
-	_ = gz.Close()
-	_ = outFile.Close()
-
-	if runErr != nil {
-		_ = os.Remove(localPath)
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = runErr.Error()
+	if isDatabase {
+		containerRef := ""
+		if s.exec != nil {
+			if cid, err := s.exec.ResolvePrimaryContainer(ctx, svc, ""); err == nil && cid != "" {
+				containerRef = cid
+			}
 		}
-		_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, errMsg, time.Now().Unix())
-		return nil, fmt.Errorf("backup dump failed: %s", errMsg)
+		if containerRef == "" {
+			containerRef = svc.ContainerID
+			if containerRef == "" {
+				containerRef = docker.ContainerNameForService(svc)
+			}
+		}
+
+		dumpArgs, err := buildDumpCommand(containerRef, svc)
+		if err != nil {
+			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
+			return nil, err
+		}
+
+		outFile, err := os.Create(localPath)
+		if err != nil {
+			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
+			return nil, err
+		}
+		gz := gzip.NewWriter(outFile)
+
+		cmd := exec.CommandContext(ctx, "docker", dumpArgs...)
+		cmd.Stdout = gz
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+
+		runErr := cmd.Run()
+		_ = gz.Close()
+		_ = outFile.Close()
+
+		if runErr != nil {
+			_ = os.Remove(localPath)
+			errMsg := strings.TrimSpace(stderr.String())
+			if errMsg == "" {
+				errMsg = runErr.Error()
+			}
+			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, errMsg, time.Now().Unix())
+			return nil, fmt.Errorf("backup dump failed: %s", errMsg)
+		}
+	} else {
+		outFile, err := os.Create(localPath)
+		if err != nil {
+			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
+			return nil, err
+		}
+		var bkpErr error
+		if s.volRunner != nil {
+			bkpErr = s.volRunner.BackupServiceVolumes(ctx, svc, s.helperImage, outFile)
+		} else if s.exec != nil {
+			_, bkpErr = s.exec.BackupServiceVolumes(ctx, svc, s.helperImage, outFile)
+		} else {
+			bkpErr = fmt.Errorf("docker executor unavailable for volume backup")
+		}
+		_ = outFile.Close()
+		if bkpErr != nil {
+			_ = os.Remove(localPath)
+			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, bkpErr.Error(), time.Now().Unix())
+			return nil, bkpErr
+		}
 	}
 
 	stat, _ := os.Stat(localPath)
@@ -196,7 +237,8 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 	return rec, nil
 }
 
-// RestoreBackup decompresses a local or S3 backup archive and streams it back into the managed database container.
+// RestoreBackup decompresses a local or S3 backup archive and restores it either into a managed database
+// container (logical dump) or into a regular service's persistent volumes (.tar.gz archive).
 func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
 	rec, err := s.store.GetBackupRecordByID(ctx, recordID)
 	if err != nil {
@@ -205,18 +247,6 @@ func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
 	svc, err := s.store.GetServiceByID(ctx, rec.ServiceID)
 	if err != nil {
 		return err
-	}
-	containerRef := ""
-	if s.exec != nil {
-		if cid, err := s.exec.ResolvePrimaryContainer(ctx, svc, ""); err == nil && cid != "" {
-			containerRef = cid
-		}
-	}
-	if containerRef == "" {
-		containerRef = svc.ContainerID
-		if containerRef == "" {
-			containerRef = docker.ContainerNameForService(svc)
-		}
 	}
 
 	srcPath := rec.LocalPath
@@ -231,6 +261,29 @@ func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
 			return fmt.Errorf("download backup from s3: %w", derr)
 		}
 		srcPath = tmpFile
+	}
+
+	if svc.Type != "database" {
+		if s.volRunner != nil {
+			return s.volRunner.RestoreServiceVolumes(ctx, svc, s.helperImage, srcPath)
+		}
+		if s.exec != nil {
+			return s.exec.RestoreServiceVolumes(ctx, svc, s.helperImage, srcPath)
+		}
+		return fmt.Errorf("docker executor unavailable for volume restore")
+	}
+
+	containerRef := ""
+	if s.exec != nil {
+		if cid, err := s.exec.ResolvePrimaryContainer(ctx, svc, ""); err == nil && cid != "" {
+			containerRef = cid
+		}
+	}
+	if containerRef == "" {
+		containerRef = svc.ContainerID
+		if containerRef == "" {
+			containerRef = docker.ContainerNameForService(svc)
+		}
 	}
 
 	f, err := os.Open(srcPath)

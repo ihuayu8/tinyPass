@@ -18,11 +18,32 @@ import {
   Server,
 } from 'lucide-react'
 import { api, type ContainerMetric, type Deployment, type NodeItem, type Service, type SwarmTask } from '@/lib/api'
+import type { ServiceTasksPayload } from '@/lib/useServiceLiveWS'
 import { formatBytes, formatRate, formatRelativeTime, taskNodeInfo } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { domainAddress, DomainLink, PublishedPortLink } from '@/components/ServiceLinks'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, MetricBar, StatusDot, Switch } from '@/components/ui/primitives'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/overlays'
+
+// Docker Swarm task lifecycle states from initial creation up to running
+// (plus Docker Compose active container states created / restarting / running).
+const ACTIVE_TASK_STATES = new Set([
+  'new',
+  'allocated',
+  'pending',
+  'assigned',
+  'accepted',
+  'preparing',
+  'ready',
+  'starting',
+  'running',
+  'created',
+  'restarting',
+])
+
+function isActiveTaskState(state?: string) {
+  return ACTIVE_TASK_STATES.has((state ?? '').toLowerCase())
+}
 
 function TaskNode({ task, node, compose }: { task: SwarmTask; node?: NodeItem; compose: boolean }) {
   const { lang } = useI18n()
@@ -54,7 +75,10 @@ interface ServiceOverviewTabProps {
   portHost: string
   deployments: Deployment[]
   latestContainer?: ContainerMetric
+  tasksData?: ServiceTasksPayload | null
+  wsConnected?: boolean
   onRefresh: () => void
+  onRequestRefresh?: () => void
   onSwitchTab: (tab: string) => void
   onTaskLogs: (task: SwarmTask) => void
   onDeploy: () => void
@@ -66,42 +90,63 @@ export function ServiceOverviewTab({
   portHost,
   deployments,
   latestContainer,
+  tasksData,
+  wsConnected,
   onRefresh,
+  onRequestRefresh,
   onSwitchTab,
   onTaskLogs,
   onDeploy,
 }: ServiceOverviewTabProps) {
   const { lang, statusLabel } = useI18n()
-  const [swarmName, setSwarmName] = useState('')
-  const [dnsAliases, setDnsAliases] = useState<string[]>([])
-  const [tasks, setTasks] = useState<SwarmTask[]>([])
-  const [taskLogsSupported, setTaskLogsSupported] = useState(false)
-  const [showShutdown, setShowShutdown] = useState(false)
+  const [fallbackTasksData, setFallbackTasksData] = useState<ServiceTasksPayload | null>(null)
+  const [showAllTasks, setShowAllTasks] = useState(false)
   const [replicas, setReplicas] = useState(svc.replicas || 1)
   const [scaling, setScaling] = useState(false)
   const [loadingTasks, setLoadingTasks] = useState(false)
 
+  const effectiveTasksData = tasksData ?? fallbackTasksData
+  const swarmName = effectiveTasksData?.swarm_service_name ?? ''
+  const dnsAliases = effectiveTasksData?.internal_dns_aliases ?? []
+  const tasks = effectiveTasksData?.tasks ?? []
+  const taskLogsSupported = !!effectiveTasksData?.task_logs_supported
+
   const loadTasks = async () => {
+    if (wsConnected && onRequestRefresh) {
+      setLoadingTasks(true)
+      onRequestRefresh()
+      window.setTimeout(() => setLoadingTasks(false), 400)
+      return
+    }
     setLoadingTasks(true)
     try {
       const res = await api.listServiceTasks(svc.id)
-      setSwarmName(res.swarm_service_name)
-      setDnsAliases(res.internal_dns_aliases ?? [])
-      setTasks(res.tasks ?? [])
-      setTaskLogsSupported(!!res.task_logs_supported)
+      setFallbackTasksData({
+        swarm_service_name: res.swarm_service_name,
+        internal_dns_aliases: res.internal_dns_aliases ?? [],
+        replicas: res.replicas || svc.replicas || 1,
+        tasks: res.tasks ?? [],
+        task_logs_supported: !!res.task_logs_supported,
+      })
       setReplicas(res.replicas || svc.replicas || 1)
     } catch {
-      setTasks([])
+      setFallbackTasksData(null)
     } finally {
       setLoadingTasks(false)
     }
   }
 
   useEffect(() => {
-    loadTasks()
-    const timer = setInterval(loadTasks, 8000)
-    return () => clearInterval(timer)
-  }, [svc.id, svc.status, svc.replicas])
+    const nextRep = effectiveTasksData?.replicas || svc.replicas || 1
+    setReplicas(nextRep)
+  }, [effectiveTasksData?.replicas, svc.replicas])
+
+  // Initial fallback load only when WebSocket hasn't delivered a snapshot yet.
+  useEffect(() => {
+    if (!tasksData) {
+      void loadTasks()
+    }
+  }, [svc.id])
 
   const handleScale = async (next: number) => {
     if (next < 0 || next > 50 || scaling) return
@@ -120,10 +165,9 @@ export function ServiceOverviewTab({
   }
 
   const runningTasks = tasks.filter((t) => t.state === 'running').length
-  const tableTasks = tasks.filter((t) => !(t.state === 'orphaned' && t.desired_state === 'shutdown'))
-  const nonShutdownTasks = tableTasks.filter((t) => t.state !== 'shutdown')
-  const hasShutdownTasks = tableTasks.length > nonShutdownTasks.length
-  const visibleTasks = showShutdown && hasShutdownTasks ? tableTasks : nonShutdownTasks.slice(0, 12)
+  const activeTasks = tasks.filter((t) => isActiveTaskState(t.state))
+  const hiddenTasksCount = tasks.length - activeTasks.length
+  const visibleTasks = showAllTasks ? tasks : activeTasks
   const latestDep = deployments[0]
   const totalMounts = (svc.volumes?.length ?? 0) + (svc.file_mounts?.length ?? 0)
 
@@ -284,12 +328,13 @@ export function ServiceOverviewTab({
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {hasShutdownTasks && (
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                <Switch checked={showShutdown} onCheckedChange={setShowShutdown} />
-                {lang === 'zh' ? '显示已关闭任务' : 'Show shutdown tasks'}
-              </label>
-            )}
+            <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={showAllTasks} onCheckedChange={setShowAllTasks} />
+              <span>
+                {lang === 'zh' ? '展示全部' : 'Show all'}
+                {hiddenTasksCount > 0 && !showAllTasks ? ` (+${hiddenTasksCount})` : ''}
+              </span>
+            </label>
             <Button size="sm" variant="outline" onClick={loadTasks} disabled={loadingTasks}>
               <RefreshCw className={`h-3.5 w-3.5 ${loadingTasks ? 'animate-spin' : ''}`} />
               {lang === 'zh' ? '刷新状态' : 'Refresh'}
@@ -299,10 +344,10 @@ export function ServiceOverviewTab({
         <CardContent>
           {visibleTasks.length === 0 ? (
             <div className="py-10 text-center text-xs font-mono text-muted-foreground">
-              {hasShutdownTasks
+              {hiddenTasksCount > 0
                 ? lang === 'zh'
-                  ? '所有任务均已关闭，开启「显示已关闭任务」可查看。'
-                  : 'All tasks are shut down. Enable “Show shutdown tasks” to view them.'
+                  ? `当前没有启动中或运行中的任务（已隐藏 ${hiddenTasksCount} 条其他状态任务），开启「展示全部」可查看。`
+                  : `No starting or running tasks (${hiddenTasksCount} other task(s) hidden). Enable “Show all” to view them.`
                 : lang === 'zh'
                   ? '暂无 Swarm 任务实例，点击右上角「部署」创建 Docker Swarm 服务。'
                   : 'No Swarm tasks scheduled yet. Click Deploy to start.'}
@@ -342,7 +387,9 @@ export function ServiceOverviewTab({
                             ? 'success'
                             : t.state === 'failed' || t.state === 'rejected'
                               ? 'destructive'
-                              : 'secondary'
+                              : isActiveTaskState(t.state)
+                                ? 'info'
+                                : 'secondary'
                         }
                       >
                         <StatusDot status={t.state} pulse={t.state === 'running'} /> {t.state}

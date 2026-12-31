@@ -219,12 +219,17 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			swarmMembers = append(swarmMembers, swarmMemberTarget{item: ms})
 		}
 	}
+	isBatchAll := len(filterSet) == 0
+
 	// Fallback: also include any connected Swarm member agents even before Swarm inspect cache populates.
 	for _, m := range s.hub.ListSwarmMembers("") {
 		if seenSwarmMember[m.MemberKey] {
 			continue
 		}
 		if len(filterSet) > 0 && !filterSet[m.MemberKey] && !filterSet[m.ClusterNodeID] {
+			continue
+		}
+		if isBatchAll && (!m.Online || !s.hub.IsNodeOnline(m.ClusterNodeID)) {
 			continue
 		}
 		seenSwarmMember[m.MemberKey] = true
@@ -272,6 +277,10 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 
 	var toRunRemote []int
 	for _, n := range targets {
+		online := s.hub.IsNodeOnline(n.ID)
+		if isBatchAll && !online {
+			continue
+		}
 		st := &AgentNodeUpdateState{
 			NodeID:         n.ID,
 			NodeName:       n.Name,
@@ -279,19 +288,18 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			TargetVersion:  s.version,
 			StartedAt:      now,
 		}
-		online := s.hub.IsNodeOnline(n.ID)
 		outdated := isAgentVersionOutdated(n.AgentVersion, s.version)
 		switch {
+		case !online:
+			st.Status = "skipped"
+			st.ProgressPct = 100
+			st.Message = "节点当前离线，无法远程更新"
+			st.FinishedAt = now
 		case !req.Force && !outdated:
 			st.Status = "up_to_date"
 			st.ProgressPct = 100
 			st.NewVersion = n.AgentVersion
 			st.Message = "已是最新版本，无需更新"
-			st.FinishedAt = now
-		case !online:
-			st.Status = "skipped"
-			st.ProgressPct = 100
-			st.Message = "节点当前离线，无法远程更新"
 			st.FinishedAt = now
 		default:
 			st.Status = "queued"
@@ -305,6 +313,11 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 	swarmByCluster := map[string][]int{}
 	for _, sm := range swarmMembers {
 		ms := sm.item
+		managerOnline := s.hub.IsNodeOnline(ms.ClusterID)
+		memberOnline := ms.AgentStatus == "online"
+		if isBatchAll && (!managerOnline || (ms.Status != "online" && !memberOnline)) {
+			continue
+		}
 		st := &AgentNodeUpdateState{
 			NodeID:         ms.ID,
 			NodeName:       ms.DisplayName,
@@ -312,16 +325,8 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			TargetVersion:  s.version,
 			StartedAt:      now,
 		}
-		managerOnline := s.hub.IsNodeOnline(ms.ClusterID)
-		memberOnline := ms.AgentStatus == "online"
 		outdated := isAgentVersionOutdated(ms.AgentVersion, s.version)
 		switch {
-		case !req.Force && memberOnline && !outdated:
-			st.Status = "up_to_date"
-			st.ProgressPct = 100
-			st.NewVersion = ms.AgentVersion
-			st.Message = "Swarm 节点 Agent 已是最新版本，无需更新"
-			st.FinishedAt = now
 		case !managerOnline:
 			st.Status = "skipped"
 			st.ProgressPct = 100
@@ -331,6 +336,12 @@ func (s *Server) handleStartBatchAgentUpdate(w http.ResponseWriter, r *http.Requ
 			st.Status = "skipped"
 			st.ProgressPct = 100
 			st.Message = "Swarm 节点当前不可用，已跳过"
+			st.FinishedAt = now
+		case !req.Force && memberOnline && !outdated:
+			st.Status = "up_to_date"
+			st.ProgressPct = 100
+			st.NewVersion = ms.AgentVersion
+			st.Message = "Swarm 节点 Agent 已是最新版本，无需更新"
 			st.FinishedAt = now
 		default:
 			st.Status = "queued"

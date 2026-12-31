@@ -182,7 +182,7 @@ export function AgentUpdateProgressCard({ job, onDismiss, onRetryNode }: AgentUp
       <CardContent className="space-y-2 pt-0">
         {job.nodes.length === 0 ? (
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-2.5 text-xs text-muted-foreground">
-            {lang === 'zh' ? '当前集群没有需要校验的远端 Agent 节点。' : 'No remote agent nodes found in the cluster.'}
+            {lang === 'zh' ? '当前没有在线的远端 Agent 节点需要校验或更新。' : 'No online remote agent nodes found to check or update.'}
           </div>
         ) : (
           job.nodes.map((n) => {

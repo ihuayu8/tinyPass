@@ -52,10 +52,20 @@ function aggregateServiceContainers(list: ContainerMetric[]): ContainerMetric | 
 interface ServiceMonitoringTabProps {
   serviceId: string
   memLimitMB: number
+  liveContainer?: ContainerMetric
+  liveApp?: AppMetric
+  wsConnected?: boolean
   onLatestContainer?: (m?: ContainerMetric) => void
 }
 
-export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer }: ServiceMonitoringTabProps) {
+export function ServiceMonitoringTab({
+  serviceId,
+  memLimitMB,
+  liveContainer,
+  liveApp,
+  wsConnected,
+  onLatestContainer,
+}: ServiceMonitoringTabProps) {
   const { lang, t } = useI18n()
   const [range, setRange] = useState<string>('1h')
   const [retentionDays, setRetentionDays] = useState<number>(7)
@@ -91,36 +101,36 @@ export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer 
     load(range)
   }, [serviceId, range])
 
-  // Subscribe to 5s live SSE stream when viewing 15m/1h, with fallback polling while warming up
+  // Append live container & app metrics pushed over Service WebSocket when viewing 15m/1h
+  useEffect(() => {
+    if ((range !== '15m' && range !== '1h') || !liveContainer) return
+    setContainerSeries((prev) => {
+      if (prev.length > 0 && prev[prev.length - 1].ts_sec === liveContainer.ts_sec) {
+        return [...prev.slice(0, -1), liveContainer]
+      }
+      return [...prev.slice(-179), liveContainer]
+    })
+  }, [liveContainer, range])
+
+  useEffect(() => {
+    if ((range !== '15m' && range !== '1h') || !liveApp) return
+    setAppSeries((prev) => {
+      if (prev.length > 0 && prev[prev.length - 1].ts_sec === liveApp.ts_sec) {
+        return [...prev.slice(0, -1), liveApp]
+      }
+      return [...prev.slice(-179), liveApp]
+    })
+  }, [liveApp, range])
+
+  // Refresh slow/5xx samples periodically when viewing live window (lightweight fallback when WS is reconnecting)
   useEffect(() => {
     if (range !== '15m' && range !== '1h') return
-    const es = new EventSource('/api/v1/monitoring/stream')
-    es.addEventListener('metrics', (e) => {
-      try {
-        const snap = JSON.parse((e as MessageEvent).data)
-        const matchingList: ContainerMetric[] = (snap.containers ?? []).filter(
-          (c: ContainerMetric) => c.service_id === serviceId,
-        )
-        const agg = aggregateServiceContainers(matchingList)
-        if (agg) {
-          onLatestContainer?.(agg)
-          setContainerSeries((prev) => {
-            if (prev.length > 0 && prev[prev.length - 1].ts_sec === agg.ts_sec) {
-              return [...prev.slice(0, -1), agg]
-            }
-            return [...prev.slice(-179), agg]
-          })
-        }
-      } catch {}
-    })
+    if (wsConnected) return
     const poll = setInterval(() => {
       load(range)
     }, 10000)
-    return () => {
-      clearInterval(poll)
-      es.close()
-    }
-  }, [serviceId, range])
+    return () => clearInterval(poll)
+  }, [serviceId, range, wsConnected])
 
   // Enrich series with memory MB for crystal-clear Y axis
   const chartData = useMemo(
@@ -141,8 +151,13 @@ export function ServiceMonitoringTab({ serviceId, memLimitMB, onLatestContainer 
       {/* Time Range Filter + Retention Notice */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card/70 px-3 py-2.5 sm:px-4">
         <div className="flex items-center gap-2.5 text-xs">
-          <Badge variant="success" className="font-mono text-[10px]">
-            <StatusDot status="online" /> {range === '15m' || range === '1h' ? (lang === 'zh' ? '5s 实时流' : '5s LIVE') : range}
+          <Badge variant={wsConnected ? 'success' : 'warning'} className="font-mono text-[10px]">
+            <StatusDot status={wsConnected ? 'online' : 'warning'} />{' '}
+            {range === '15m' || range === '1h'
+              ? lang === 'zh'
+                ? 'WebSocket 实时推送'
+                : 'WS LIVE'
+              : range}
           </Badge>
           <span className="text-muted-foreground">
             {lang === 'zh' ? `历史监控数据保留 ${retentionDays} 天` : `Retention: ${retentionDays} days`}

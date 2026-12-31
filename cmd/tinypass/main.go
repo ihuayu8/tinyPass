@@ -105,6 +105,7 @@ func main() {
 	deployQueue.Start(ctx)
 
 	backupSvc := backup.NewService(st, dockerExec, cfg.DataDir, logger)
+	backupSvc.SetVolumeRunner(nodeHub, cfg.AgentImage)
 	backupSvc.Start(ctx)
 
 	if dockerAvail {

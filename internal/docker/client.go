@@ -872,29 +872,94 @@ func (c *Client) ContainerStats(ctx context.Context, idOrName string) (*Containe
 	return snap, nil
 }
 
+type PruneOptions struct {
+	PruneContainers     bool `json:"prune_containers"`
+	PruneImages         bool `json:"prune_images"`
+	IncludeUnusedImages bool `json:"include_unused_images"` // false = dangling only, true = all unused images
+	PruneBuildCache     bool `json:"prune_build_cache"`
+	UntilHours          int  `json:"until_hours,omitempty"` // e.g. 24 => filters.until=["24h"]
+}
+
 type PruneResult struct {
 	ContainersDeleted int    `json:"containers_deleted"`
 	ImagesDeleted     int    `json:"images_deleted"`
+	BuildCacheReclaim uint64 `json:"build_cache_reclaimed,omitempty"`
 	SpaceReclaimed    uint64 `json:"space_reclaimed"`
 }
 
 func (c *Client) SystemPrune(ctx context.Context) (*PruneResult, error) {
+	return c.SystemPruneWithOptions(ctx, PruneOptions{
+		PruneContainers: true,
+		PruneImages:     true,
+	})
+}
+
+func buildPruneFilterQuery(filters map[string][]string) string {
+	if len(filters) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(filters)
+	if err != nil {
+		return ""
+	}
+	return "?filters=" + url.QueryEscape(string(raw))
+}
+
+func (c *Client) SystemPruneWithOptions(ctx context.Context, opts PruneOptions) (*PruneResult, error) {
 	res := &PruneResult{}
-	var cPrune struct {
-		ContainersDeleted []string `json:"ContainersDeleted"`
-		SpaceReclaimed    uint64   `json:"SpaceReclaimed"`
+	untilVal := ""
+	if opts.UntilHours > 0 {
+		untilVal = fmt.Sprintf("%dh", opts.UntilHours)
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/containers/prune", nil, &cPrune); err == nil {
-		res.ContainersDeleted = len(cPrune.ContainersDeleted)
-		res.SpaceReclaimed += cPrune.SpaceReclaimed
+
+	if opts.PruneContainers {
+		cFilters := map[string][]string{}
+		if untilVal != "" {
+			cFilters["until"] = []string{untilVal}
+		}
+		var cPrune struct {
+			ContainersDeleted []string `json:"ContainersDeleted"`
+			SpaceReclaimed    uint64   `json:"SpaceReclaimed"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, "/containers/prune"+buildPruneFilterQuery(cFilters), nil, &cPrune); err == nil {
+			res.ContainersDeleted = len(cPrune.ContainersDeleted)
+			res.SpaceReclaimed += cPrune.SpaceReclaimed
+		}
 	}
-	var iPrune struct {
-		ImagesDeleted  []any  `json:"ImagesDeleted"`
-		SpaceReclaimed uint64 `json:"SpaceReclaimed"`
+
+	if opts.PruneImages {
+		iFilters := map[string][]string{}
+		if opts.IncludeUnusedImages {
+			iFilters["dangling"] = []string{"false"}
+		} else {
+			iFilters["dangling"] = []string{"true"}
+		}
+		if untilVal != "" {
+			iFilters["until"] = []string{untilVal}
+		}
+		var iPrune struct {
+			ImagesDeleted  []any  `json:"ImagesDeleted"`
+			SpaceReclaimed uint64 `json:"SpaceReclaimed"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, "/images/prune"+buildPruneFilterQuery(iFilters), nil, &iPrune); err == nil {
+			res.ImagesDeleted = len(iPrune.ImagesDeleted)
+			res.SpaceReclaimed += iPrune.SpaceReclaimed
+		}
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/images/prune", nil, &iPrune); err == nil {
-		res.ImagesDeleted = len(iPrune.ImagesDeleted)
-		res.SpaceReclaimed += iPrune.SpaceReclaimed
+
+	if opts.PruneBuildCache {
+		bFilters := map[string][]string{}
+		if untilVal != "" {
+			bFilters["until"] = []string{untilVal}
+		}
+		var bPrune struct {
+			SpaceReclaimed uint64 `json:"SpaceReclaimed"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, "/build/prune"+buildPruneFilterQuery(bFilters), nil, &bPrune); err == nil {
+			res.BuildCacheReclaim = bPrune.SpaceReclaimed
+			res.SpaceReclaimed += bPrune.SpaceReclaimed
+		}
 	}
+
 	return res, nil
 }

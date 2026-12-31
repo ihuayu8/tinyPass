@@ -8,9 +8,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/tinypass/tinypass/internal/crypto"
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/hub"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -168,15 +172,19 @@ func TestBatchAgentUpdate_VersionCheckAndStatusTracking(t *testing.T) {
 	srv, st, _, _, token := setupNodeVisibilityServer(t, true)
 	srv.cfg.AgentImage = "ghcr.io/tinypass/agent:latest"
 	router := srv.Router()
-	ctx := context.Background()
+	server := httptest.NewServer(router)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 
 	// Seed two remote nodes:
-	// - upToDateNode matches control-plane version "0.5.0"
+	// - upToDateNode matches control-plane version "0.5.0" and is online via agent WebSocket
 	// - outdatedOfflineNode has older version "0.4.2" and is offline
 	upToDateNode := &store.Node{
 		Name:         "node-latest",
 		Mode:         "remote",
 		Status:       "online",
+		TokenHash:    crypto.HashToken("latest-node-token"),
 		AgentVersion: "v0.5.0",
 	}
 	outdatedOfflineNode := &store.Node{
@@ -192,6 +200,18 @@ func TestBatchAgentUpdate_VersionCheckAndStatusTracking(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer latest-node-token")
+	headers.Set(hub.HeaderAgentVersion, "v0.5.0")
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/agent/ws", &websocket.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	for !srv.hub.IsNodeOnline(upToDateNode.ID) {
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	if isAgentVersionOutdated("v0.5.0", "0.5.0") {
 		t.Fatal("v0.5.0 should match 0.5.0")
 	}
@@ -202,7 +222,7 @@ func TestBatchAgentUpdate_VersionCheckAndStatusTracking(t *testing.T) {
 		t.Fatal("empty agent version should be considered outdated")
 	}
 
-	// Start batch update across cluster
+	// Start batch update across cluster: offline nodes must be hidden/excluded from the batch job.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/update-agents", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -216,11 +236,32 @@ func TestBatchAgentUpdate_VersionCheckAndStatusTracking(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
 		t.Fatal(err)
 	}
-	if job.Total != 2 || job.UpToDate != 1 || job.Skipped != 1 || job.Updating != 0 {
-		t.Fatalf("unexpected batch update job summary: %+v", job)
+	if job.Total != 1 || job.UpToDate != 1 || job.Skipped != 0 || job.Updating != 0 {
+		t.Fatalf("expected only online node in batch update job, got: %+v", job)
+	}
+	if len(job.Nodes) != 1 || job.Nodes[0].NodeID != upToDateNode.ID {
+		t.Fatalf("expected offline node excluded from job.Nodes, got: %+v", job.Nodes)
 	}
 	if job.Status != "completed" || job.ProgressPct != 100 {
 		t.Fatalf("expected completed 100%% job, got status=%s pct=%d", job.Status, job.ProgressPct)
+	}
+
+	// Explicit single-node update targeting an offline node still reports skipped with explanation.
+	singleBody, _ := json.Marshal(map[string]any{"node_ids": []string{outdatedOfflineNode.ID}, "force": true})
+	reqSingle := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/update-agents", bytes.NewReader(singleBody))
+	reqSingle.Header.Set("Authorization", "Bearer "+token)
+	reqSingle.Header.Set("Content-Type", "application/json")
+	recSingle := httptest.NewRecorder()
+	router.ServeHTTP(recSingle, reqSingle)
+	if recSingle.Code != http.StatusOK {
+		t.Fatalf("single-node POST /api/v1/nodes/update-agents status=%d body=%s", recSingle.Code, recSingle.Body.String())
+	}
+	var singleJob AgentUpdateJob
+	if err := json.Unmarshal(recSingle.Body.Bytes(), &singleJob); err != nil {
+		t.Fatal(err)
+	}
+	if singleJob.Total != 1 || singleJob.Skipped != 1 || singleJob.Nodes[0].NodeID != outdatedOfflineNode.ID {
+		t.Fatalf("expected explicit single-node update to report skipped offline node, got: %+v", singleJob)
 	}
 
 	// Query status endpoint and verify latest job is returned
@@ -239,7 +280,7 @@ func TestBatchAgentUpdate_VersionCheckAndStatusTracking(t *testing.T) {
 	if err := json.Unmarshal(rec2.Body.Bytes(), &statusResp); err != nil {
 		t.Fatal(err)
 	}
-	if statusResp.TargetVersion != "0.5.0" || statusResp.Job == nil || statusResp.Job.ID != job.ID {
+	if statusResp.TargetVersion != "0.5.0" || statusResp.Job == nil || statusResp.Job.ID != singleJob.ID {
 		t.Fatalf("unexpected status response: %+v", statusResp)
 	}
 }
@@ -267,7 +308,7 @@ func TestBatchAgentUpdate_IncludesSwarmMemberAgents(t *testing.T) {
 	srv.cfg.AgentImage = "huayu8/tinypass:latest"
 	router := srv.Router()
 
-	// Seed cached multi-node Swarm topology on the local manager with one worker member.
+	// Seed cached multi-node Swarm topology on the local manager with one ready worker and one offline (down) worker.
 	srv.cacheSwarmClusterInfo(localID, &docker.SwarmClusterInfo{
 		LocalNodeState:   "active",
 		ControlAvailable: true,
@@ -276,6 +317,7 @@ func TestBatchAgentUpdate_IncludesSwarmMemberAgents(t *testing.T) {
 		SwarmNodes: []docker.SwarmNodeInfo{
 			{ID: "sw-mgr-1", Hostname: "mgr-1", Role: "manager", State: "ready", IsSelf: true},
 			{ID: "sw-wrk-1", Hostname: "wrk-1", Role: "worker", State: "ready"},
+			{ID: "sw-wrk-down", Hostname: "wrk-down", Role: "worker", State: "down"},
 		},
 	})
 

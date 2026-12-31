@@ -50,6 +50,8 @@ const (
 	MsgWireGuardMesh      = "wireguard_mesh"
 	MsgEnsureSwarmAgent   = "ensure_swarm_agent"
 	MsgSyncEdgeIngress    = "sync_edge_ingress"
+	MsgBackupVolumes      = "backup_volumes"
+	MsgRestoreVolumes     = "restore_volumes"
 	MsgCommandResult      = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
@@ -81,6 +83,8 @@ func AgentCapabilities() []string {
 		MsgSyncEdgeIngress,
 		MsgRetryTLS,
 		MsgPruneNode,
+		MsgBackupVolumes,
+		MsgRestoreVolumes,
 		MsgTerminalOpen,
 	}
 }
@@ -231,4 +235,21 @@ type CommandResultPayload struct {
 	CommitSHA   string          `json:"commit_sha,omitempty"`
 	Lines       []string        `json:"lines,omitempty"`
 	Data        json.RawMessage `json:"data,omitempty"`
+}
+
+type BackupVolumesPayload struct {
+	Service     store.Service `json:"service"`
+	HelperImage string        `json:"helper_image,omitempty"`
+}
+
+type BackupVolumesResult struct {
+	ArchiveBase64 string                       `json:"archive_base64"`
+	SizeBytes     int64                        `json:"size_bytes"`
+	Manifest      *docker.VolumeBackupManifest `json:"manifest,omitempty"`
+}
+
+type RestoreVolumesPayload struct {
+	Service       store.Service `json:"service"`
+	HelperImage   string        `json:"helper_image,omitempty"`
+	ArchiveBase64 string        `json:"archive_base64"`
 }

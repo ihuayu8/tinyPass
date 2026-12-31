@@ -44,6 +44,7 @@ type Server struct {
 	agentUpdates  *agentUpdateTracker
 	swarmSwitches *swarmSwitchTracker
 	wgMeshes      *wireGuardMeshTracker
+	autoPrune     *clusterAutoPruneState
 	topology      *clusterTopologyState
 	webFS        fs.FS
 	logger       *slog.Logger
@@ -80,6 +81,7 @@ func NewServer(
 		agentUpdates:  newAgentUpdateTracker(),
 		swarmSwitches: newSwarmSwitchTracker(),
 		wgMeshes:      newWireGuardMeshTracker(),
+		autoPrune:     &clusterAutoPruneState{},
 		topology:      newClusterTopologyState(),
 		webFS:        webFS,
 		logger:       logger,
@@ -249,6 +251,9 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/update-agents", s.handleStartBatchAgentUpdate)
 			r.Get("/nodes/update-agents/status", s.handleGetAgentUpdateStatus)
 			r.Get("/nodes/update-agents/{jobId}", s.handleGetAgentUpdateStatus)
+			r.Get("/nodes/auto-prune", s.handleGetClusterAutoPrune)
+			r.Put("/nodes/auto-prune", s.handleUpdateClusterAutoPrune)
+			r.Post("/nodes/auto-prune/run", s.handleRunClusterAutoPruneNow)
 			r.Get("/nodes/{id}", s.handleGetNode)
 			r.Patch("/nodes/{id}", s.handleUpdateNode)
 			r.Delete("/nodes/{id}", s.handleDeleteNode)
@@ -303,6 +308,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/services/{id}/rollback", s.handleRollbackService)
 			r.Post("/services/{id}/scale", s.handleScaleService)
 			r.Get("/services/{id}/tasks", s.handleListServiceTasks)
+			r.Get("/services/{id}/ws", s.handleServiceLiveWS)
 			r.Post("/services/{id}/backups/run", s.handleRunBackupNow)
 			r.Post("/services/{id}/webhook/regenerate", s.handleRegenerateWebhook)
 			r.Post("/services/{id}/actions/{action}", s.handleServiceAction)

@@ -68,6 +68,8 @@ const ACTION_CATALOG: Record<string, ActionMeta> = {
   'node.sync_routes': { zh: '同步节点路由', en: 'Sync Node Routes', tone: 'info' },
   'node.agent_update': { zh: '更新节点 Agent', en: 'Update Agent', tone: 'info' },
   'node.batch_agent_update': { zh: '批量更新 Agent', en: 'Batch Update Agents', tone: 'info' },
+  'cluster.auto_prune.update': { zh: '更新集群自动清理策略', en: 'Update Auto-Prune Policy', tone: 'info' },
+  'cluster.auto_prune.run': { zh: '执行集群容器与镜像清理', en: 'Run Cluster Auto-Prune', tone: 'info' },
   'node.prune': { zh: '清理 Docker 缓存', en: 'Prune Node Cache', tone: 'warning' },
   'node.ssh_bootstrap': { zh: 'SSH 引导安装节点', en: 'SSH Bootstrap Node', tone: 'success' },
   'swarm.init': { zh: '初始化 Swarm', en: 'Init Swarm', tone: 'success' },

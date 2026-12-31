@@ -471,3 +471,40 @@ func TestEnsureSwarmNodeAgentService_CreateNoopAndRemove(t *testing.T) {
 		t.Fatalf("RemoveSwarmNodeAgentService failed: calls=%d err=%v", removeCalls, err)
 	}
 }
+
+func TestDetectSwarmNetworkMode_ManagerStatusAddrQuirk(t *testing.T) {
+	// Leader reports Status.Addr=0.0.0.0 or 127.0.0.1 while ManagerAddr is 10.200.0.1:2377
+	// and remote workers are ready on WireGuard IPs -> must classify as "private", not "loopback".
+	for _, rawAddr := range []string{"0.0.0.0", "127.0.0.1"} {
+		info := &SwarmClusterInfo{
+			LocalNodeState:   "active",
+			ControlAvailable: true,
+			NodeID:           "mgr-1",
+			NodeAddr:         rawAddr,
+			RemoteManagers:   []string{"10.200.0.1:2377"},
+			SwarmNodes: []SwarmNodeInfo{
+				{ID: "mgr-1", Hostname: "mgr", Role: "manager", State: "ready", IsSelf: true, Leader: true, Addr: rawAddr, ManagerAddr: "10.200.0.1:2377"},
+				{ID: "wrk-1", Hostname: "wrk", Role: "worker", State: "ready", Addr: "10.200.0.2"},
+			},
+		}
+		if got := DetectSwarmNetworkMode(info); got != "private" {
+			t.Fatalf("rawAddr=%q: expected private when ManagerAddr=10.200.0.1:2377 and remote worker ready, got %q", rawAddr, got)
+		}
+	}
+
+	// Genuine post-reboot loopback fallback: Manager Status.Addr=127.0.0.1 and NO remote nodes are ready.
+	broken := &SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "mgr-1",
+		NodeAddr:         "127.0.0.1",
+		RemoteManagers:   []string{"10.200.0.1:2377"},
+		SwarmNodes: []SwarmNodeInfo{
+			{ID: "mgr-1", Hostname: "mgr", Role: "manager", State: "ready", IsSelf: true, Leader: true, Addr: "127.0.0.1", ManagerAddr: "10.200.0.1:2377"},
+			{ID: "wrk-1", Hostname: "wrk", Role: "worker", State: "down", Addr: "10.200.0.2"},
+		},
+	}
+	if got := DetectSwarmNetworkMode(broken); got != "loopback" {
+		t.Fatalf("expected loopback when Manager NodeAddr=127.0.0.1 and remote workers are down, got %q", got)
+	}
+}

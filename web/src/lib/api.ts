@@ -738,6 +738,72 @@ export interface AgentUpdateJob {
   nodes: AgentNodeUpdateState[]
 }
 
+export interface ClusterAutoPruneConfig {
+  enabled: boolean
+  interval_hours: number
+  prune_containers: boolean
+  prune_images: boolean
+  include_unused_images: boolean
+  prune_build_cache: boolean
+  until_hours: number
+  include_swarm_members: boolean
+  scope: 'all' | 'selected'
+  node_ids?: string[]
+}
+
+export interface ClusterAutoPruneNodeResult {
+  node_id: string
+  node_name: string
+  containers_deleted: number
+  images_deleted: number
+  build_cache_reclaimed?: number
+  space_reclaimed: number
+  error?: string
+}
+
+export interface ClusterAutoPruneRunResult {
+  trigger: 'scheduled' | 'manual' | string
+  started_at: number
+  finished_at: number
+  nodes_total: number
+  nodes_succeeded: number
+  nodes_failed: number
+  containers_deleted: number
+  images_deleted: number
+  build_cache_reclaimed?: number
+  space_reclaimed: number
+  nodes: ClusterAutoPruneNodeResult[]
+}
+
+export interface ClusterAutoPruneStatus {
+  config: ClusterAutoPruneConfig
+  running: boolean
+  last_run?: ClusterAutoPruneRunResult
+  next_run_at?: number
+}
+
+export interface ProjectServicePreview {
+  id: string
+  name: string
+  type: 'app' | 'compose' | 'database' | string
+  db_engine?: string
+  status: string
+}
+
+export interface ProjectDomainPreview {
+  host: string
+  https_enabled: boolean
+}
+
+export interface ProjectDeploymentPreview {
+  id: string
+  service_id: string
+  service_name: string
+  status: string
+  trigger_type: string
+  started_at: number
+}
+
 export interface Project {
   id: string
   name: string
@@ -746,6 +812,19 @@ export interface Project {
   created_by: string
   service_count: number
   running_count: number
+  stopped_count?: number
+  error_count?: number
+  deploying_count?: number
+  app_count?: number
+  database_count?: number
+  compose_count?: number
+  member_count?: number
+  domain_count?: number
+  environment_names?: string[]
+  nodes?: string[]
+  primary_domains?: ProjectDomainPreview[]
+  services_preview?: ProjectServicePreview[]
+  latest_deployment?: ProjectDeploymentPreview
   created_at: number
   updated_at: number
 }
@@ -1337,6 +1416,17 @@ export const api = {
     request<{ target_version: string; agent_image: string; job: AgentUpdateJob | null }>(
       jobId ? `/api/v1/nodes/update-agents/${jobId}` : '/api/v1/nodes/update-agents/status',
     ),
+  getClusterAutoPrune: () => request<ClusterAutoPruneStatus>('/api/v1/nodes/auto-prune'),
+  updateClusterAutoPrune: (body: ClusterAutoPruneConfig) =>
+    request<ClusterAutoPruneStatus>('/api/v1/nodes/auto-prune', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  runClusterAutoPrune: (override?: ClusterAutoPruneConfig) =>
+    request<{ result: ClusterAutoPruneRunResult; status: ClusterAutoPruneStatus }>('/api/v1/nodes/auto-prune/run', {
+      method: 'POST',
+      body: override ? JSON.stringify(override) : undefined,
+    }),
   inspectNodeSwarm: (nodeId: string) => request<SwarmClusterInfo>(`/api/v1/nodes/${nodeId}/swarm`),
   networkDiagnostics: (nodeId: string, body: { members?: string[]; service_id?: string; published_port?: number }, signal: AbortSignal) =>
     request<NetworkReport>(`/api/v1/nodes/${nodeId}/swarm/diagnostics`, {
@@ -1477,6 +1567,8 @@ export const api = {
   listProjects: () => request<Project[]>('/api/v1/projects'),
   createProject: (body: { name: string; description: string }) =>
     request<{ project: Project }>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
+  updateProject: (id: string, body: { name: string; description: string }) =>
+    request<{ status: string }>(`/api/v1/projects/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getProject: (id: string) =>
     request<{ project: Project; services: Service[]; members: ProjectMember[] }>(`/api/v1/projects/${id}`),
   deleteProject: (id: string) => request<{ status: string }>(`/api/v1/projects/${id}`, { method: 'DELETE' }),

@@ -7,6 +7,7 @@ import {
   Database,
   ExternalLink,
   Globe,
+  HardDrive,
   History,
   LayoutDashboard,
   Lock,
@@ -20,9 +21,11 @@ import {
   Square,
   Terminal as TerminalIcon,
   Trash2,
+  Wifi,
 } from 'lucide-react'
 import {
   api,
+  type AppMetric,
   type ContainerMetric,
   type Deployment,
   type NodeItem,
@@ -30,6 +33,7 @@ import {
   type Service,
   type SwarmTask,
 } from '@/lib/api'
+import { useServiceLiveWS, type ServiceTasksPayload } from '@/lib/useServiceLiveWS'
 import { formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, StatusDot } from '@/components/ui/primitives'
@@ -58,10 +62,48 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
   const [buildLogs, setBuildLogs] = useState<string[]>([])
   const [logTarget, setLogTarget] = useState<{ serviceID: string; task: SwarmTask } | null>(null)
   const [latestContainer, setLatestContainer] = useState<ContainerMetric | undefined>()
+  const [liveAppMetric, setLiveAppMetric] = useState<AppMetric | undefined>()
+  const [tasksData, setTasksData] = useState<ServiceTasksPayload | null>(null)
 
   const buildLogEndRef = useRef<HTMLDivElement>(null)
 
+  const { status: wsStatus, requestRefresh } = useServiceLiveWS(id, {
+    onSnapshot: (snap) => {
+      if (snap.service) setSvc(snap.service)
+      if (snap.deployments) {
+        setDeployments(snap.deployments)
+        setActiveDepId((prev) => (prev || snap.deployments?.[0]?.id || ''))
+      }
+      if (snap.tasks_data) setTasksData(snap.tasks_data)
+      if (snap.container_metric) setLatestContainer(snap.container_metric)
+      if (snap.app_metric) setLiveAppMetric(snap.app_metric)
+    },
+    onService: (nextSvc) => setSvc(nextSvc),
+    onDeployments: (deps) => {
+      setDeployments(deps)
+      setActiveDepId((prev) => (prev || deps[0]?.id || ''))
+    },
+    onTasks: (td) => setTasksData(td),
+    onMetrics: (cm, am) => {
+      if (cm) setLatestContainer(cm)
+      if (am) setLiveAppMetric(am)
+    },
+  })
+
+  const loadMetadata = async () => {
+    try {
+      const [nodeList, regs] = await Promise.all([
+        api.listNodes().catch(() => [] as NodeItem[]),
+        api.listRegistries().catch(() => [] as Registry[]),
+      ])
+      setNodes(nodeList)
+      setRegistries(regs)
+    } catch {}
+  }
+
   const loadAll = async () => {
+    // Trigger immediate WS push if connected, while keeping REST refresh reliable for metadata & fallback
+    requestRefresh()
     try {
       const [s, deps, nodeList, regs, cm] = await Promise.all([
         api.getService(id),
@@ -74,7 +116,8 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
       setDeployments(deps)
       setNodes(nodeList)
       setRegistries(regs)
-      setLatestContainer(cm.containers?.[0] ?? cm.series?.[cm.series.length - 1])
+      const latest = cm.containers?.[0] ?? cm.series?.[cm.series.length - 1]
+      if (latest) setLatestContainer(latest)
       if (!activeDepId && deps.length > 0) setActiveDepId(deps[0].id)
     } catch (err: any) {
       toast.error(err?.message || 'Load failed')
@@ -82,7 +125,11 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
   }
 
   useEffect(() => {
+    setTasksData(null)
+    setLatestContainer(undefined)
+    setLiveAppMetric(undefined)
     loadAll()
+    loadMetadata()
   }, [id])
 
   // Stream build logs for active deployment
@@ -186,6 +233,28 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
                 {svc.replicas || 1} {lang === 'zh' ? '副本' : 'replicas'}
               </Badge>
             )}
+            <Badge
+              variant={wsStatus === 'connected' ? 'success' : 'warning'}
+              className="font-mono text-[10px]"
+              title={
+                wsStatus === 'connected'
+                  ? lang === 'zh'
+                    ? 'WebSocket 实时同步已连接'
+                    : 'WebSocket live sync connected'
+                  : lang === 'zh'
+                    ? '正在连接/重连 WebSocket 实时通道'
+                    : 'Connecting to WebSocket live channel'
+              }
+            >
+              <Wifi className="h-2.5 w-2.5" />
+              {wsStatus === 'connected'
+                ? lang === 'zh'
+                  ? 'WS 实时'
+                  : 'WS Live'
+                : lang === 'zh'
+                  ? '连接中...'
+                  : 'Syncing...'}
+            </Badge>
           </div>
           {svc.domains && svc.domains.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -248,11 +317,20 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <TabsTrigger value="terminal">
             <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" /> {lang === 'zh' ? '交互终端' : 'Terminal'}
           </TabsTrigger>
-          {svc.type === 'database' && (
-            <TabsTrigger value="backups">
-              <Database className="h-3.5 w-3.5 text-sky-400" /> {lang === 'zh' ? '连接与备份' : 'DB & Backups'}
-            </TabsTrigger>
-          )}
+          <TabsTrigger value="backups">
+            {svc.type === 'database' ? (
+              <Database className="h-3.5 w-3.5 text-sky-400" />
+            ) : (
+              <HardDrive className="h-3.5 w-3.5 text-sky-400" />
+            )}
+            {svc.type === 'database'
+              ? lang === 'zh'
+                ? '连接与备份'
+                : 'DB & Backups'
+              : lang === 'zh'
+                ? '数据卷备份'
+                : 'Volume Backups'}
+          </TabsTrigger>
           <TabsTrigger value="network">
             <Globe className="h-3.5 w-3.5" /> {lang === 'zh' ? '域名与端口' : 'Domains & Ports'} ({(svc.domains?.length ?? 0) + (svc.ports?.length ?? 0)})
           </TabsTrigger>
@@ -271,7 +349,12 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
             portHost={portHost}
             deployments={deployments}
             latestContainer={latestContainer}
+            tasksData={tasksData}
+            wsConnected={wsStatus === 'connected'}
             onRefresh={loadAll}
+            onRequestRefresh={() => {
+              if (!requestRefresh()) loadAll()
+            }}
             onSwitchTab={setTab}
             onTaskLogs={(task) => {
               setLogTarget({ serviceID: svc.id, task })
@@ -285,6 +368,9 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <ServiceMonitoringTab
             serviceId={svc.id}
             memLimitMB={svc.mem_limit_mb}
+            liveContainer={latestContainer}
+            liveApp={liveAppMetric}
+            wsConnected={wsStatus === 'connected'}
             onLatestContainer={setLatestContainer}
           />
         </TabsContent>
@@ -395,11 +481,9 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           </Card>
         </TabsContent>
 
-        {svc.type === 'database' && (
-          <TabsContent value="backups">
-            <DatabaseBackupsPanel svc={svc} />
-          </TabsContent>
-        )}
+        <TabsContent value="backups">
+          <DatabaseBackupsPanel svc={svc} onOpenConfig={() => setTab('config')} />
+        </TabsContent>
 
         <TabsContent value="network">
           <ServiceNetworkTab svc={svc} diagnosticNode={canDiagnose ? node : undefined} portHost={portHost} onReload={loadAll} onDeploy={handleDeploy} />

@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -163,7 +165,7 @@ func (r *Runner) connectOnce(ctx context.Context, wsURL string) error {
 		return err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
-	conn.SetReadLimit(16 * 1024 * 1024)
+	conn.SetReadLimit(64 * 1024 * 1024)
 
 	r.logger.Info("agent connected to control plane", "url", wsURL)
 
@@ -632,13 +634,82 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		reply(hub.CommandResultPayload{OK: true, Data: data})
 
 	case hub.MsgPruneNode:
-		res, err := r.exec.Client().SystemPrune(ctx)
+		var opts docker.PruneOptions
+		if err := json.Unmarshal(env.Payload, &opts); err != nil || (!opts.PruneContainers && !opts.PruneImages && !opts.PruneBuildCache) {
+			opts = docker.PruneOptions{PruneContainers: true, PruneImages: true}
+		}
+		res, err := r.exec.Client().SystemPruneWithOptions(ctx, opts)
 		if err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}
 		data, _ := json.Marshal(res)
 		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgBackupVolumes:
+		var p hub.BackupVolumesPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid backup_volumes payload"})
+			return
+		}
+		helperImg := strings.TrimSpace(p.HelperImage)
+		if helperImg == "" {
+			helperImg = r.cfg.AgentImage
+		}
+		bCtx, bCancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer bCancel()
+		var buf bytes.Buffer
+		manifest, err := r.exec.BackupServiceVolumes(bCtx, &p.Service, helperImg, &buf)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		if buf.Len() > 42*1024*1024 {
+			reply(hub.CommandResultPayload{OK: false, Error: fmt.Sprintf("数据卷压缩包体积过大 (%d MB)，超过远端 Agent 单次传输上限 (42 MB)", buf.Len()/(1024*1024))})
+			return
+		}
+		data, _ := json.Marshal(hub.BackupVolumesResult{
+			ArchiveBase64: base64.StdEncoding.EncodeToString(buf.Bytes()),
+			SizeBytes:     int64(buf.Len()),
+			Manifest:      manifest,
+		})
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgRestoreVolumes:
+		var p hub.RestoreVolumesPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid restore_volumes payload"})
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(p.ArchiveBase64)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid archive_base64: " + err.Error()})
+			return
+		}
+		tmpFile, err := os.CreateTemp("", "tp-vol-restore-*.tar.gz")
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		tmpPath := tmpFile.Name()
+		defer os.Remove(tmpPath)
+		if _, err := tmpFile.Write(raw); err != nil {
+			_ = tmpFile.Close()
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		_ = tmpFile.Close()
+		helperImg := strings.TrimSpace(p.HelperImage)
+		if helperImg == "" {
+			helperImg = r.cfg.AgentImage
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer rCancel()
+		if err := r.exec.RestoreServiceVolumes(rCtx, &p.Service, helperImg, tmpPath); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
 
 	case hub.MsgTerminalOpen:
 		var p hub.TerminalOpenPayload

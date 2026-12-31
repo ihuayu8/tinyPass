@@ -758,3 +758,104 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 		t.Fatalf("expected 3 healthy nodes after cleanup of old down/ghost entries, got %+v", job.Swarm.SwarmNodes)
 	}
 }
+
+func TestAttachSwarmWireGuardAndNAT_HealthyClusterAvoidsFalseRepair(t *testing.T) {
+	s, st, _, _, _ := setupNodeVisibilityServer(t, false)
+	ctx := t.Context()
+
+	mgrNode := &store.Node{
+		Name:            "aws-wg-healthy",
+		Mode:            "remote",
+		HostIP:          "3.106.114.51",
+		TokenHash:       crypto.HashToken("wg-healthy-mgr"),
+		Status:          "online",
+		DockerAvailable: true,
+		SystemInfo: store.NodeSystemInfo{
+			PublicIP:  "3.106.114.51",
+			PrivateIP: "172.26.5.22",
+			Hostname:  "ip-172-26-5-22",
+		},
+	}
+	if err := st.CreateNode(ctx, mgrNode); err != nil {
+		t.Fatal(err)
+	}
+
+	privM, pubM, _ := docker.GenerateWireGuardKeyPair()
+	privW, pubW, _ := docker.GenerateWireGuardKeyPair()
+	psk, _ := docker.GenerateWireGuardPresharedKey()
+	if err := s.saveWireGuardMeshState(ctx, mgrNode.ID, &wireGuardMeshState{
+		InterfaceName: "tpwg0",
+		SubnetCIDR:    "10.200.0.0/24",
+		ListenPort:    51820,
+		MTU:           1420,
+		PresharedKey:  psk,
+		Peers: map[string]*wireGuardMeshPeerRecord{
+			"host:ip-172-26-5-22":  {Key: "host:ip-172-26-5-22", Hostname: "ip-172-26-5-22", SwarmNodeID: "mgr-1", MeshIP: "10.200.0.1", EndpointIP: "3.106.114.51", PrivateKey: privM, PublicKey: pubM},
+			"host:ip-172-26-5-187": {Key: "host:ip-172-26-5-187", Hostname: "ip-172-26-5-187", SwarmNodeID: "wrk-1", MeshIP: "10.200.0.2", EndpointIP: "13.239.97.149", PrivateKey: privW, PublicKey: pubW},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Moby #35437 quirk where leader reports Status.Addr=0.0.0.0 or 127.0.0.1 while
+	// ManagerAddr is 10.200.0.1:2377 and all workers are ready on WireGuard IPs.
+	for _, rawAddr := range []string{"0.0.0.0", "127.0.0.1"} {
+		info := &docker.SwarmClusterInfo{
+			LocalNodeState:   "active",
+			ControlAvailable: true,
+			NodeID:           "mgr-1",
+			NodeAddr:         rawAddr,
+			RemoteManagers:   []string{"10.200.0.1:2377"},
+			SwarmNodes: []docker.SwarmNodeInfo{
+				{ID: "mgr-1", Hostname: "ip-172-26-5-22", Role: "manager", State: "ready", Availability: "active", Addr: rawAddr, ManagerAddr: "10.200.0.1:2377", IsSelf: true, Leader: true},
+				{ID: "wrk-1", Hostname: "ip-172-26-5-187", Role: "worker", State: "ready", Availability: "active", Addr: "10.200.0.2"},
+			},
+		}
+		enrichSwarmClusterInfo(info, mgrNode)
+		s.attachSwarmWireGuardAndNAT(ctx, mgrNode, info)
+		if info.WireGuardMesh == nil || !info.WireGuardMesh.SwarmUsingWG || !info.WireGuardMesh.Active || info.WireGuardMesh.NeedsRepair {
+			t.Fatalf("rawAddr=%q: expected healthy WG summary without needs_repair, got %+v", rawAddr, info.WireGuardMesh)
+		}
+		if info.NetworkMode != "private" || info.NATVXLANWarning {
+			t.Fatalf("rawAddr=%q: expected private mode and no NAT warning, got mode=%q nat=%v", rawAddr, info.NetworkMode, info.NATVXLANWarning)
+		}
+	}
+
+	// Case 2: All active nodes are healthy on WireGuard, plus one genuinely offline/decommissioned
+	// Swarm node (down, Agent also offline) with an old WireGuard IP -> must NOT trigger false WG repair alert.
+	withOfflineNode := &docker.SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "mgr-1",
+		NodeAddr:         "10.200.0.1",
+		RemoteManagers:   []string{"10.200.0.1:2377"},
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "mgr-1", Hostname: "ip-172-26-5-22", Role: "manager", State: "ready", Availability: "active", Addr: "10.200.0.1", ManagerAddr: "10.200.0.1:2377", IsSelf: true, Leader: true},
+			{ID: "wrk-1", Hostname: "ip-172-26-5-187", Role: "worker", State: "ready", Availability: "active", Addr: "10.200.0.2"},
+			{ID: "wrk-off", Hostname: "powered-off-node", Role: "worker", State: "down", Availability: "active", Addr: "10.200.0.9"},
+		},
+	}
+	enrichSwarmClusterInfo(withOfflineNode, mgrNode)
+	s.attachSwarmWireGuardAndNAT(ctx, mgrNode, withOfflineNode)
+	if withOfflineNode.WireGuardMesh == nil || !withOfflineNode.WireGuardMesh.SwarmUsingWG || withOfflineNode.WireGuardMesh.NeedsRepair {
+		t.Fatalf("expected genuinely offline node (offline agent) not to trigger WG repair alert, got %+v", withOfflineNode.WireGuardMesh)
+	}
+
+	// Case 3: Genuine failure where Manager fell back to 127.0.0.1 and NO remote workers are ready.
+	brokenMgr := &docker.SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "mgr-1",
+		NodeAddr:         "127.0.0.1",
+		RemoteManagers:   []string{"10.200.0.1:2377"},
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "mgr-1", Hostname: "ip-172-26-5-22", Role: "manager", State: "ready", Availability: "active", Addr: "127.0.0.1", ManagerAddr: "10.200.0.1:2377", IsSelf: true, Leader: true},
+			{ID: "wrk-1", Hostname: "ip-172-26-5-187", Role: "worker", State: "down", Availability: "active", Addr: "10.200.0.2"},
+		},
+	}
+	enrichSwarmClusterInfo(brokenMgr, mgrNode)
+	s.attachSwarmWireGuardAndNAT(ctx, mgrNode, brokenMgr)
+	if brokenMgr.WireGuardMesh == nil || !brokenMgr.WireGuardMesh.NeedsRepair || brokenMgr.WireGuardMesh.SwarmUsingWG {
+		t.Fatalf("expected broken loopback manager with down worker to require repair, got %+v", brokenMgr.WireGuardMesh)
+	}
+}

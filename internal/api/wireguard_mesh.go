@@ -259,16 +259,27 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 
 	readyNodes := make([]docker.SwarmNodeInfo, 0, len(info.SwarmNodes))
 	readyHosts := map[string]bool{}
+	readyAddrs := map[string]bool{}
 	nonReadyNodes := make([]docker.SwarmNodeInfo, 0)
-	mgrLoopback := info.LoopbackAdvertiseWarning || (info.NodeAddr != "" && netutil.IsLoopbackOrUnspecified(info.NodeAddr))
-	for _, sn := range info.SwarmNodes {
-		if sn.IsSelf && sn.Addr != "" && netutil.IsLoopbackOrUnspecified(sn.Addr) {
-			mgrLoopback = true
+	readyRemoteCount := 0
+	var selfNode *docker.SwarmNodeInfo
+	for i := range info.SwarmNodes {
+		sn := info.SwarmNodes[i]
+		if sn.IsSelf {
+			cp := sn
+			selfNode = &cp
 		}
-		if sn.State == "" || sn.State == "ready" {
+		st := strings.ToLower(strings.TrimSpace(sn.State))
+		if st == "" || st == "ready" {
 			readyNodes = append(readyNodes, sn)
+			if !sn.IsSelf {
+				readyRemoteCount++
+			}
 			if h := strings.ToLower(strings.TrimSpace(sn.Hostname)); h != "" {
 				readyHosts[h] = true
+			}
+			if ip := docker.SwarmNodeEffectiveIP(sn); ip != "" {
+				readyAddrs[ip] = true
 			}
 		} else if !sn.IsSelf {
 			nonReadyNodes = append(nonReadyNodes, sn)
@@ -279,27 +290,34 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 	// (a hallmark of WireGuard / Swarm boot-order desync or public IP endpoint drift).
 	downOnlineAgents := 0
 	if len(nonReadyNodes) > 0 && s.hub != nil {
-		var regBySwarmID map[string]string
+		var regBySwarmID map[string]store.Node
 		seenDownHost := map[string]bool{}
 		for _, sn := range nonReadyNodes {
 			h := strings.ToLower(strings.TrimSpace(sn.Hostname))
 			if h != "" && (readyHosts[h] || seenDownHost[h]) {
 				continue
 			}
+			if ip := docker.SwarmNodeEffectiveIP(sn); ip != "" && readyAddrs[ip] {
+				continue
+			}
 			online := s.hub.IsNodeOnline(hub.SwarmMemberKey(node.ID, sn.ID))
 			if !online && s.store != nil {
 				if regBySwarmID == nil {
-					regBySwarmID = map[string]string{}
+					regBySwarmID = map[string]store.Node{}
 					if allNodes, err := s.store.ListNodes(ctx); err == nil {
 						for _, n := range store.FilterVisibleNodes(allNodes) {
 							if sid := strings.TrimSpace(n.SystemInfo.SwarmNodeID); sid != "" {
-								regBySwarmID[sid] = n.ID
+								regBySwarmID[sid] = n
 							}
 						}
 					}
 				}
-				if regID := regBySwarmID[sn.ID]; regID != "" && regID != node.ID {
-					online = s.hub.IsNodeOnline(regID)
+				if regNode, ok := regBySwarmID[sn.ID]; ok && regNode.ID != node.ID {
+					rh := strings.ToLower(strings.TrimSpace(regNode.SystemInfo.Hostname))
+					if rh != "" && readyHosts[rh] {
+						continue
+					}
+					online = s.hub.IsNodeOnline(regNode.ID)
 				}
 			}
 			if online {
@@ -311,28 +329,55 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 		}
 	}
 
+	// Determine whether the Manager actually fell back to loopback/unspecified.
+	// Docker Swarm leader managers can report Status.Addr as 0.0.0.0 or 127.0.0.1
+	// (moby/moby#35437) even while ManagerStatus.Addr is a valid WireGuard IP and remote
+	// cluster members are ready and healthy. Only treat this as loopback when Raft/ManagerAddr
+	// itself is loopback, or when Status.Addr/NodeAddr is 127.0.0.1 with no ready remote
+	// peers (or when online member Agents are currently down in Swarm).
+	mgrAdvIP := ""
+	if selfNode != nil && selfNode.ManagerAddr != "" {
+		mgrAdvIP = netutil.ReachableIP(stripPortFromIP(selfNode.ManagerAddr))
+	}
+	if mgrAdvIP == "" {
+		for _, rm := range info.RemoteManagers {
+			if ip := netutil.ReachableIP(stripPortFromIP(rm)); ip != "" {
+				mgrAdvIP = ip
+				break
+			}
+		}
+	}
+	isUnspecified := func(raw string) bool {
+		ip, err := netip.ParseAddr(strings.TrimSpace(stripPortFromIP(raw)))
+		return err == nil && ip.IsUnspecified()
+	}
+	rawMgrLoopback := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || !netutil.IsLoopbackOrUnspecified(raw) {
+			return false
+		}
+		if mgrAdvIP == "" {
+			return true
+		}
+		if isUnspecified(raw) {
+			return false
+		}
+		return readyRemoteCount == 0 || downOnlineAgents > 0
+	}
+	mgrLoopback := info.LoopbackAdvertiseWarning ||
+		rawMgrLoopback(info.NodeAddr) ||
+		(selfNode != nil && rawMgrLoopback(selfNode.Addr))
+
 	swarmUsingWG := false
 	if saved := s.loadWireGuardMeshState(ctx, node.ID); saved != nil && len(saved.Peers) > 0 {
 		pfx, pfxErr := netip.ParsePrefix(saved.SubnetCIDR)
 		allInWG := pfxErr == nil && len(readyNodes) > 0 && !mgrLoopback && downOnlineAgents == 0
 		if allInWG {
 			for _, sn := range readyNodes {
-				ip, err := netip.ParseAddr(strings.TrimSpace(sn.Addr))
+				ip, err := netip.ParseAddr(docker.SwarmNodeEffectiveIP(sn))
 				if err != nil || !pfx.Contains(ip) {
 					allInWG = false
 					break
-				}
-			}
-		}
-		downInWG := 0
-		if pfxErr == nil {
-			for _, sn := range nonReadyNodes {
-				h := strings.ToLower(strings.TrimSpace(sn.Hostname))
-				if h != "" && readyHosts[h] {
-					continue
-				}
-				if ip, err := netip.ParseAddr(strings.TrimSpace(sn.Addr)); err == nil && pfx.Contains(ip) {
-					downInWG++
 				}
 			}
 		}
@@ -357,13 +402,6 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 			repairReason = fmt.Sprintf(
 				"检测到 %d 台成员节点 Agent 在线但 Swarm 状态离线 (down)，通常是宿主机重启导致 WireGuard 网卡 %s 晚于 Docker 启动，或节点公网 IP 变动导致 WireGuard 隧道中断。点击「一键修复 WireGuard 与离线节点」可自动恢复隧道并重连离线节点。",
 				downOnlineAgents, saved.InterfaceName,
-			)
-		case downInWG > 0:
-			needsRepair = true
-			allInWG = false
-			repairReason = fmt.Sprintf(
-				"检测到 %d 台使用 WireGuard 内网 (%s) 的 Swarm 节点处于离线状态 (down)，建议打开 WireGuard 组网面板实测隧道连通性并同步修复。",
-				downInWG, saved.SubnetCIDR,
 			)
 		}
 
@@ -655,13 +693,20 @@ func (s *Server) buildWireGuardMeshPlan(ctx context.Context, node *store.Node, s
 			unavailMsg = "未检测到该节点的 Agent 连接，将提供手动 docker run 组网命令"
 		}
 
+		curSwarmAddr := sn.Addr
+		if (!sn.IsSelf || sw.WireGuardMesh == nil || !sw.WireGuardMesh.NeedsRepair) && netutil.ReachableIP(curSwarmAddr) == "" {
+			if eff := docker.SwarmNodeEffectiveIP(sn); eff != "" {
+				curSwarmAddr = eff
+			}
+		}
+
 		plan.Members = append(plan.Members, WireGuardMeshMemberPlan{
 			SwarmNodeID:      sn.ID,
 			Hostname:         hostname,
 			Role:             sn.Role,
 			IsSelf:           sn.IsSelf,
 			State:            sn.State,
-			CurrentSwarmAddr: sn.Addr,
+			CurrentSwarmAddr: curSwarmAddr,
 			PublicIP:         pubIP,
 			PrivateIP:        privIP,
 			EndpointIP:       endpointIP,

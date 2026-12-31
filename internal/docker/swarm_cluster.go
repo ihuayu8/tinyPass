@@ -142,16 +142,6 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 		}
 	}
 
-	rawAdv := ""
-	if len(out.RemoteManagers) > 0 {
-		rawAdv = out.RemoteManagers[0]
-	} else if out.NodeAddr != "" {
-		rawAdv = net.JoinHostPort(out.NodeAddr, "2377")
-	}
-	if rawAdv != "" && netutil.IsLoopbackOrUnspecified(rawAdv) {
-		out.LoopbackAdvertiseWarning = true
-	}
-
 	// Pick a non-loopback advertise address from RemoteManagers or NodeAddr first.
 	for _, rm := range out.RemoteManagers {
 		if !netutil.IsLoopbackOrUnspecified(rm) {
@@ -161,6 +151,9 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 	}
 	if out.AdvertiseAddr == "" && out.NodeAddr != "" && !netutil.IsLoopbackOrUnspecified(out.NodeAddr) {
 		out.AdvertiseAddr = net.JoinHostPort(out.NodeAddr, "2377")
+	}
+	if out.AdvertiseAddr == "" && (len(out.RemoteManagers) > 0 || out.NodeAddr != "") {
+		out.LoopbackAdvertiseWarning = true
 	}
 
 	if state == "active" && sw.ControlAvailable {
@@ -235,6 +228,38 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 	return out, nil
 }
 
+// SwarmNodeEffectiveIP returns a Swarm node's reachable IP address, falling back to
+// ManagerAddr when Docker reports Status.Addr as 0.0.0.0 or 127.0.0.1 (a known Moby/SwarmKit
+// quirk on leader manager nodes, moby/moby#35437).
+func SwarmNodeEffectiveIP(sn SwarmNodeInfo) string {
+	if ip := netutil.ReachableIP(sn.Addr); ip != "" {
+		return ip
+	}
+	if ma := strings.TrimSpace(sn.ManagerAddr); ma != "" {
+		host := ma
+		if h, _, err := net.SplitHostPort(ma); err == nil {
+			host = h
+		}
+		if ip := netutil.ReachableIP(host); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+func isUnspecifiedHost(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(s, "[]")
+	ip := net.ParseIP(s)
+	return ip != nil && ip.IsUnspecified()
+}
+
 // DetectSwarmNetworkMode classifies the active Swarm cluster's actual advertised node addressing:
 // "loopback" if any ready node (or self) advertises 127.0.0.1/0.0.0.0,
 // "public" if all ready nodes advertise public IPs,
@@ -243,9 +268,49 @@ func DetectSwarmNetworkMode(info *SwarmClusterInfo) string {
 	if info == nil || info.LocalNodeState != "active" {
 		return ""
 	}
-	if info.LoopbackAdvertiseWarning || (info.NodeAddr != "" && netutil.IsLoopbackOrUnspecified(info.NodeAddr)) {
+	if info.LoopbackAdvertiseWarning {
 		return "loopback"
 	}
+
+	readyRemoteCount := 0
+	hasReachableManagerAddr := false
+	for _, rm := range info.RemoteManagers {
+		if !netutil.IsLoopbackOrUnspecified(rm) {
+			hasReachableManagerAddr = true
+			break
+		}
+	}
+	for _, sn := range info.SwarmNodes {
+		st := strings.ToLower(strings.TrimSpace(sn.State))
+		if !sn.IsSelf && (st == "" || st == "ready") {
+			readyRemoteCount++
+		}
+		if sn.IsSelf && sn.ManagerAddr != "" && !netutil.IsLoopbackOrUnspecified(sn.ManagerAddr) {
+			hasReachableManagerAddr = true
+		}
+	}
+
+	canFallbackManagerAddr := func(raw, mgrAddr string) string {
+		if ip := netutil.ReachableIP(raw); ip != "" {
+			return ip
+		}
+		if mgrAddr != "" && !netutil.IsLoopbackOrUnspecified(mgrAddr) {
+			if isUnspecifiedHost(raw) || readyRemoteCount > 0 {
+				if h, _, err := net.SplitHostPort(strings.TrimSpace(mgrAddr)); err == nil {
+					return netutil.ReachableIP(h)
+				}
+				return netutil.ReachableIP(mgrAddr)
+			}
+		}
+		return ""
+	}
+
+	if info.NodeAddr != "" && netutil.IsLoopbackOrUnspecified(info.NodeAddr) {
+		if !hasReachableManagerAddr || (!isUnspecifiedHost(info.NodeAddr) && readyRemoteCount == 0) {
+			return "loopback"
+		}
+	}
+
 	var pubCount, privCount int
 	checkAddr := func(raw string) bool {
 		raw = strings.TrimSpace(raw)
@@ -268,10 +333,17 @@ func DetectSwarmNetworkMode(info *SwarmClusterInfo) string {
 
 	if len(info.SwarmNodes) > 0 {
 		for _, sn := range info.SwarmNodes {
-			if sn.State != "" && sn.State != "ready" {
+			st := strings.ToLower(strings.TrimSpace(sn.State))
+			if st != "" && st != "ready" {
 				continue
 			}
-			if checkAddr(sn.Addr) {
+			addr := sn.Addr
+			if sn.IsSelf || sn.Role == "manager" {
+				if eff := canFallbackManagerAddr(sn.Addr, sn.ManagerAddr); eff != "" {
+					addr = eff
+				}
+			}
+			if checkAddr(addr) {
 				return "loopback"
 			}
 		}

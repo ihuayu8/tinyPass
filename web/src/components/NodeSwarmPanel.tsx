@@ -865,12 +865,28 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-[11px]">
-                        <div className={sn.addr === '127.0.0.1' ? 'font-semibold text-rose-400' : undefined}>
-                          {sn.addr || '—'}
-                        </div>
-                        {sn.manager_addr && sn.manager_addr.replace(/:2377$/, '') !== sn.addr && (
-                          <div className="text-[10px] text-amber-500">Mgr: {sn.manager_addr}</div>
-                        )}
+                        {(() => {
+                          const mgrHost = sn.manager_addr ? sn.manager_addr.replace(/:\d+$/, '') : ''
+                          const isRawLoopback = sn.addr === '127.0.0.1' || sn.addr === '0.0.0.0'
+                          const isBrokenLoopback =
+                            isRawLoopback &&
+                            (info.network_mode === 'loopback' ||
+                              !!info.wireguard_mesh?.needs_repair ||
+                              !mgrHost ||
+                              mgrHost === '127.0.0.1' ||
+                              mgrHost === '0.0.0.0')
+                          const displayAddr = !isBrokenLoopback && isRawLoopback && mgrHost ? mgrHost : sn.addr || mgrHost || '—'
+                          return (
+                            <>
+                              <div className={isBrokenLoopback ? 'font-semibold text-rose-400' : undefined}>
+                                {displayAddr}
+                              </div>
+                              {sn.manager_addr && mgrHost !== displayAddr && (
+                                <div className="text-[10px] text-amber-500">Mgr: {sn.manager_addr}</div>
+                              )}
+                            </>
+                          )
+                        })()}
                         <div className="text-[10px] text-muted-foreground">
                           {sn.cpu_cores ? `${sn.cpu_cores}c` : '—'} · {formatBytes(sn.mem_bytes)} · {sn.arch || 'linux'}
                         </div>

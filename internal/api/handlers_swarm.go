@@ -124,6 +124,7 @@ func (s *Server) handleSwarmInit(w http.ResponseWriter, r *http.Request) {
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
 	if info != nil {
 		enrichSwarmClusterInfo(info, node)
+		s.attachSwarmWireGuardAndNAT(ctx, node, info)
 		s.cacheSwarmClusterInfo(nodeID, info)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "initialized", "network_mode": mode, "swarm": info})
@@ -216,6 +217,7 @@ func (s *Server) handleSwarmJoin(w http.ResponseWriter, r *http.Request) {
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
 	if info != nil {
 		enrichSwarmClusterInfo(info, node)
+		s.attachSwarmWireGuardAndNAT(ctx, node, info)
 		s.cacheSwarmClusterInfo(nodeID, info)
 	}
 	if mgrID := strings.TrimSpace(req.ManagerNodeID); mgrID != "" {
@@ -393,6 +395,7 @@ func (s *Server) handleSwarmUpdateNode(w http.ResponseWriter, r *http.Request) {
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
 	if info != nil {
 		enrichSwarmClusterInfo(info, node)
+		s.attachSwarmWireGuardAndNAT(ctx, node, info)
 		s.cacheSwarmClusterInfo(nodeID, info)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "swarm": info})
@@ -425,6 +428,7 @@ func (s *Server) handleSwarmRemoveNode(w http.ResponseWriter, r *http.Request) {
 	info, _ := s.hub.InspectNodeSwarm(ctx, nodeID)
 	if info != nil {
 		enrichSwarmClusterInfo(info, node)
+		s.attachSwarmWireGuardAndNAT(ctx, node, info)
 		s.cacheSwarmClusterInfo(nodeID, info)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "removed", "swarm": info})

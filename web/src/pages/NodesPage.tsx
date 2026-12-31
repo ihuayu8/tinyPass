@@ -24,6 +24,7 @@ import {
   Search,
   Server,
   ShieldAlert,
+  Sparkles,
   Square,
   Tag,
   Terminal,
@@ -34,6 +35,7 @@ import {
 import {
   api,
   type AgentUpdateJob,
+  type ClusterAutoPruneStatus,
   type ContainerMetric,
   type HostMetric,
   type NodeItem,
@@ -43,6 +45,7 @@ import { cn, formatBytes, formatRate, formatRelativeTime, formatUptime } from '@
 import { useI18n } from '@/lib/i18n'
 import { getNodeLoadMeta } from '@/components/NodeSelect'
 import { AgentUpdateProgressCard } from '@/components/AgentUpdateProgressCard'
+import { ClusterAutoPruneDialog } from '@/components/ClusterAutoPruneDialog'
 import { NodeSwarmPanel } from '@/components/NodeSwarmPanel'
 import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
 import {
@@ -151,6 +154,10 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
   const [updateJobDismissedId, setUpdateJobDismissedId] = useState('')
   const [startingBatchUpdate, setStartingBatchUpdate] = useState(false)
 
+  // Cluster auto-prune policy dialog
+  const [autoPruneOpen, setAutoPruneOpen] = useState(false)
+  const [autoPruneStatus, setAutoPruneStatus] = useState<ClusterAutoPruneStatus | null>(null)
+
   const loadNodes = async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true)
     try {
@@ -195,6 +202,10 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
           setUpdateJob(res.job)
         }
       })
+      .catch(() => {})
+    api
+      .getClusterAutoPrune()
+      .then(setAutoPruneStatus)
       .catch(() => {})
     const timer = setInterval(() => loadNodes(false), 8000)
     return () => clearInterval(timer)
@@ -254,11 +265,18 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
       if (n.status === 'online') onlineClusters++
       totalServices += n.service_count ?? 0
       runningServices += n.running_services ?? 0
-      if (n.mode !== 'local' && n.needs_update) outdated++
-      for (const m of n.cluster_members ?? []) {
-        if (m.mode === 'swarm_member' && m.needs_update && !seenOutdatedMembers.has(m.id)) {
-          seenOutdatedMembers.add(m.id)
-          outdated++
+      if (n.mode !== 'local' && n.status === 'online' && n.needs_update) outdated++
+      if (n.status === 'online') {
+        for (const m of n.cluster_members ?? []) {
+          if (
+            m.mode === 'swarm_member' &&
+            (m.status === 'online' || m.agent_status === 'online') &&
+            m.needs_update &&
+            !seenOutdatedMembers.has(m.id)
+          ) {
+            seenOutdatedMembers.add(m.id)
+            outdated++
+          }
         }
       }
 
@@ -407,7 +425,7 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
       } else if (job.up_to_date > 0 && job.skipped === 0) {
         toast.success(lang === 'zh' ? '校验完成：所有在线节点均已是最新版本' : 'All online agents are already up to date')
       } else if (job.total === 0) {
-        toast.info(lang === 'zh' ? '暂无可更新的远端 Agent 节点' : 'No remote agent nodes to update')
+        toast.info(lang === 'zh' ? '暂无在线的可更新远端 Agent 节点' : 'No online remote agent nodes to update')
       }
     } catch (err: any) {
       toast.error(`${t('nodes.agentUpdateFailed')}: ${err?.message || ''}`)
@@ -569,6 +587,14 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
               )}
             </Button>
           )}
+
+          <Button size="sm" variant="outline" onClick={() => setAutoPruneOpen(true)}>
+            <Sparkles className={`h-3.5 w-3.5 ${autoPruneStatus?.config.enabled ? 'text-emerald-400' : ''}`} />
+            {lang === 'zh' ? '自动清理' : 'Auto Prune'}
+            {autoPruneStatus?.config.enabled && (
+              <span className="ml-0.5 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            )}
+          </Button>
 
           <Button size="sm" variant="outline" disabled={refreshing} onClick={() => loadNodes(true)}>
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
@@ -1732,6 +1758,12 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <ClusterAutoPruneDialog
+        open={autoPruneOpen}
+        onOpenChange={setAutoPruneOpen}
+        nodes={nodes}
+        onStatusChanged={setAutoPruneStatus}
+      />
     </div>
   )
 }

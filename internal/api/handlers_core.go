@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -850,14 +851,197 @@ func (s *Server) handlePruneNode(w http.ResponseWriter, r *http.Request) {
 
 // ---- Projects & Project Members ----
 
+type projectServicePreview struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	DBEngine string `json:"db_engine,omitempty"`
+	Status   string `json:"status"`
+}
+
+type projectDomainPreview struct {
+	Host         string `json:"host"`
+	HTTPSEnabled bool   `json:"https_enabled"`
+}
+
+type projectDeploymentPreview struct {
+	ID          string `json:"id"`
+	ServiceID   string `json:"service_id"`
+	ServiceName string `json:"service_name"`
+	Status      string `json:"status"`
+	TriggerType string `json:"trigger_type"`
+	StartedAt   int64  `json:"started_at"`
+}
+
+type projectListItem struct {
+	store.Project
+	StoppedCount     int                       `json:"stopped_count"`
+	ErrorCount       int                       `json:"error_count"`
+	DeployingCount   int                       `json:"deploying_count"`
+	AppCount         int                       `json:"app_count"`
+	DatabaseCount    int                       `json:"database_count"`
+	ComposeCount     int                       `json:"compose_count"`
+	MemberCount      int                       `json:"member_count"`
+	DomainCount      int                       `json:"domain_count"`
+	EnvironmentNames []string                  `json:"environment_names,omitempty"`
+	Nodes            []string                  `json:"nodes,omitempty"`
+	PrimaryDomains   []projectDomainPreview    `json:"primary_domains,omitempty"`
+	ServicesPreview  []projectServicePreview   `json:"services_preview,omitempty"`
+	LatestDeployment *projectDeploymentPreview `json:"latest_deployment,omitempty"`
+}
+
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
-	u := auth.UserFromContext(r.Context())
-	list, err := s.store.ListProjectsForUser(r.Context(), u.ID, u.GlobalRole)
+	ctx := r.Context()
+	u := auth.UserFromContext(ctx)
+	list, err := s.store.ListProjectsForUser(ctx, u.ID, u.GlobalRole)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	if len(list) == 0 {
+		writeJSON(w, http.StatusOK, []projectListItem{})
+		return
+	}
+
+	allServices, _ := s.store.ListAllServices(ctx, "")
+	allDomains, _ := s.store.ListDomainsByNode(ctx, "")
+	recentDeps, _ := s.store.ListDeployments(ctx, "", 200)
+
+	svcProject := make(map[string]string, len(allServices))
+	svcsByProject := make(map[string][]store.Service, len(list))
+	for _, sv := range allServices {
+		svcProject[sv.ID] = sv.ProjectID
+		svcsByProject[sv.ProjectID] = append(svcsByProject[sv.ProjectID], sv)
+	}
+
+	domainsByProject := make(map[string][]projectDomainPreview, len(list))
+	domainCountByProject := make(map[string]int, len(list))
+	seenDomainByProject := make(map[string]map[string]bool, len(list))
+	for _, d := range allDomains {
+		pid := svcProject[d.ServiceID]
+		if pid == "" {
+			continue
+		}
+		if seenDomainByProject[pid] == nil {
+			seenDomainByProject[pid] = map[string]bool{}
+		}
+		if seenDomainByProject[pid][d.Host] {
+			continue
+		}
+		seenDomainByProject[pid][d.Host] = true
+		domainCountByProject[pid]++
+		if len(domainsByProject[pid]) < 3 {
+			domainsByProject[pid] = append(domainsByProject[pid], projectDomainPreview{
+				Host:         d.Host,
+				HTTPSEnabled: d.HTTPSEnabled,
+			})
+		}
+	}
+
+	latestDepByProject := make(map[string]*projectDeploymentPreview, len(list))
+	for _, dep := range recentDeps {
+		pid := svcProject[dep.ServiceID]
+		if pid == "" || latestDepByProject[pid] != nil {
+			continue
+		}
+		latestDepByProject[pid] = &projectDeploymentPreview{
+			ID:          dep.ID,
+			ServiceID:   dep.ServiceID,
+			ServiceName: dep.ServiceName,
+			Status:      dep.Status,
+			TriggerType: dep.TriggerType,
+			StartedAt:   dep.StartedAt,
+		}
+	}
+
+	statusRank := func(st string) int {
+		switch st {
+		case "error", "failed":
+			return 0
+		case "building", "deploying", "queued":
+			return 1
+		case "running":
+			return 2
+		default:
+			return 3
+		}
+	}
+
+	out := make([]projectListItem, 0, len(list))
+	for _, p := range list {
+		item := projectListItem{
+			Project:          p,
+			DomainCount:      domainCountByProject[p.ID],
+			PrimaryDomains:   domainsByProject[p.ID],
+			LatestDeployment: latestDepByProject[p.ID],
+		}
+		if envs, err := s.store.ListEnvironments(ctx, p.ID); err == nil && len(envs) > 0 {
+			for _, e := range envs {
+				if e.Name != "" {
+					item.EnvironmentNames = append(item.EnvironmentNames, e.Name)
+				}
+			}
+		}
+		if members, err := s.store.ListProjectMembers(ctx, p.ID); err == nil {
+			item.MemberCount = len(members)
+		}
+
+		svcs := svcsByProject[p.ID]
+		if len(svcs) > 0 {
+			nodeSet := map[string]bool{}
+			previews := make([]projectServicePreview, 0, len(svcs))
+			for _, sv := range svcs {
+				switch sv.Status {
+				case "running":
+					// already reflected in RunningCount
+				case "error", "failed":
+					item.ErrorCount++
+				case "building", "deploying", "queued":
+					item.DeployingCount++
+				default:
+					item.StoppedCount++
+				}
+				switch sv.Type {
+				case "database":
+					item.DatabaseCount++
+				case "compose":
+					item.ComposeCount++
+				default:
+					item.AppCount++
+				}
+				nodeLabel := strings.TrimSpace(sv.NodeName)
+				if nodeLabel == "" {
+					nodeLabel = strings.TrimSpace(sv.NodeID)
+				}
+				if nodeLabel != "" && !nodeSet[nodeLabel] {
+					nodeSet[nodeLabel] = true
+					item.Nodes = append(item.Nodes, nodeLabel)
+				}
+				previews = append(previews, projectServicePreview{
+					ID:       sv.ID,
+					Name:     sv.Name,
+					Type:     sv.Type,
+					DBEngine: sv.DBEngine,
+					Status:   sv.Status,
+				})
+			}
+			sort.Strings(item.Nodes)
+			sort.SliceStable(previews, func(i, j int) bool {
+				ri, rj := statusRank(previews[i].Status), statusRank(previews[j].Status)
+				if ri != rj {
+					return ri < rj
+				}
+				return previews[i].Name < previews[j].Name
+			})
+			if len(previews) > 5 {
+				previews = previews[:5]
+			}
+			item.ServicesPreview = previews
+		}
+		out = append(out, item)
+	}
+
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {

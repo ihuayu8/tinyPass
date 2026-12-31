@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -549,7 +551,7 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 		h.logger.Warn("agent ws accept failed", "node", node.ID, "err", err)
 		return
 	}
-	conn.SetReadLimit(16 * 1024 * 1024)
+	conn.SetReadLimit(64 * 1024 * 1024)
 
 	ac := newAgentConn(node.ID, node.Name, node.AgentVersion, conn, r.Header)
 	peer := r.RemoteAddr
@@ -654,7 +656,7 @@ func (h *Hub) handleSwarmMemberWS(w http.ResponseWriter, r *http.Request, token 
 		h.logger.Warn("swarm member agent ws accept failed", "cluster", clusterNodeID, "swarm_node", swarmNodeID, "err", err)
 		return
 	}
-	conn.SetReadLimit(16 * 1024 * 1024)
+	conn.SetReadLimit(64 * 1024 * 1024)
 
 	memberKey := SwarmMemberKey(clusterNodeID, swarmNodeID)
 	displayName := hostname
@@ -1318,18 +1320,94 @@ func (h *Hub) EnsureSwarmNodeAgent(ctx context.Context, clusterNodeID string, sp
 	return out.Changed, nil
 }
 
-// PruneNode runs Docker cleanup on local or remote node.
+// PruneNode runs Docker cleanup on local or remote node using default options.
 func (h *Hub) PruneNode(ctx context.Context, nodeID string) (*docker.PruneResult, error) {
+	return h.PruneNodeWithOptions(ctx, nodeID, docker.PruneOptions{
+		PruneContainers: true,
+		PruneImages:     true,
+	})
+}
+
+// PruneNodeWithOptions runs Docker cleanup with configurable options on a local, remote, or Swarm member node.
+func (h *Hub) PruneNodeWithOptions(ctx context.Context, nodeID string, opts docker.PruneOptions) (*docker.PruneResult, error) {
 	if nodeID == h.localNodeID || nodeID == "" {
-		return h.localExec.Client().SystemPrune(ctx)
+		return h.localExec.Client().SystemPruneWithOptions(ctx, opts)
 	}
-	res, err := h.callAgent(ctx, nodeID, MsgPruneNode, map[string]any{})
+	res, err := h.callAgent(ctx, nodeID, MsgPruneNode, opts)
 	if err != nil {
 		return nil, err
 	}
 	var pr docker.PruneResult
 	_ = json.Unmarshal(res.Data, &pr)
 	return &pr, nil
+}
+
+const maxRemoteVolumeArchiveBytes = 42 * 1024 * 1024 // keeps base64 JSON frame safely below 64 MiB WS limit
+
+// BackupServiceVolumes archives a service's persistent volumes to dst on either the local node or a remote Agent node.
+func (h *Hub) BackupServiceVolumes(ctx context.Context, svc *store.Service, helperImage string, dst io.Writer) error {
+	if svc == nil {
+		return errors.New("service is required")
+	}
+	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
+		_, err := h.localExec.BackupServiceVolumes(ctx, svc, helperImage, dst)
+		return err
+	}
+	res, err := h.callAgent(ctx, svc.NodeID, MsgBackupVolumes, BackupVolumesPayload{
+		Service:     *svc,
+		HelperImage: helperImage,
+	})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return errors.New("目标节点 Agent 版本较旧，暂不支持远端数据卷备份；请先在「服务器集群」执行一键更新版本")
+		}
+		return err
+	}
+	var out BackupVolumesResult
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		return fmt.Errorf("decode remote volume backup: %w", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(out.ArchiveBase64)
+	if err != nil {
+		return fmt.Errorf("decode remote volume archive: %w", err)
+	}
+	_, err = dst.Write(raw)
+	return err
+}
+
+// RestoreServiceVolumes restores a volume backup archive to a service on either the local node or a remote Agent node.
+func (h *Hub) RestoreServiceVolumes(ctx context.Context, svc *store.Service, helperImage, archivePath string) error {
+	if svc == nil {
+		return errors.New("service is required")
+	}
+	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
+		return h.localExec.RestoreServiceVolumes(ctx, svc, helperImage, archivePath)
+	}
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		return err
+	}
+	if info.Size() > maxRemoteVolumeArchiveBytes {
+		return fmt.Errorf("远端节点数据卷恢复归档体积 (%d MB) 超过单次传输上限 (42 MB)", info.Size()/(1024*1024))
+	}
+	raw, err := os.ReadFile(archivePath)
+	if err != nil {
+		return err
+	}
+	_, err = h.callAgent(ctx, svc.NodeID, MsgRestoreVolumes, RestoreVolumesPayload{
+		Service:       *svc,
+		HelperImage:   helperImage,
+		ArchiveBase64: base64.StdEncoding.EncodeToString(raw),
+	})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return errors.New("目标节点 Agent 版本较旧，暂不支持远端数据卷恢复；请先在「服务器集群」执行一键更新版本")
+		}
+		return err
+	}
+	return nil
 }
 
 type localTLSRetrier interface {
