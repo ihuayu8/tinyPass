@@ -75,6 +75,8 @@ type Service struct {
 	latestTLS      map[string]map[string]hub.DomainTLSReport // nodeID -> host -> latest cert status
 	certAlerted    map[string]int64                          // domainID -> last cert_expiring notification unix sec
 	requestSamples []store.RequestSample
+	trafficPrev    map[string]nodeTrafficCursor
+	pendingTraffic map[string]map[int64]*store.HostTrafficBucket // nodeID -> hourTS -> unflushed delta
 
 	subMu       sync.RWMutex
 	subscribers map[chan LiveSnapshot]struct{}
@@ -84,6 +86,13 @@ type Service struct {
 	svcIndex        []serviceMatchEntry
 
 	onServiceHealed func(ctx context.Context, nodeID string)
+}
+
+type nodeTrafficCursor struct {
+	ts      int64
+	rxBytes uint64
+	txBytes uint64
+	hasRaw  bool
 }
 
 type serviceMatchEntry struct {
@@ -109,9 +118,11 @@ func NewService(st *store.Store, localNodeID string, collector *NodeCollector, p
 		contRing:     make(map[string][]store.ContainerMetric),
 		appRing:      make(map[string][]store.AppMetric),
 		latestApp:    make(map[string]store.AppMetric),
-		latestTLS:    make(map[string]map[string]hub.DomainTLSReport),
-		certAlerted:  make(map[string]int64),
-		subscribers:  make(map[chan LiveSnapshot]struct{}),
+		latestTLS:      make(map[string]map[string]hub.DomainTLSReport),
+		certAlerted:    make(map[string]int64),
+		trafficPrev:    make(map[string]nodeTrafficCursor),
+		pendingTraffic: make(map[string]map[int64]*store.HostTrafficBucket),
+		subscribers:    make(map[chan LiveSnapshot]struct{}),
 	}
 }
 
@@ -247,6 +258,9 @@ func (s *Service) Start(ctx context.Context) {
 		for {
 			select {
 			case <-ctx.Done():
+				fCtx, fCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				s.FlushPendingTraffic(fCtx)
+				fCancel()
 				return
 			case <-sampleTicker.C:
 				s.collectLocal(ctx)
@@ -729,12 +743,16 @@ func (s *Service) IngestNodeBatch(nodeID string, batch hub.MetricsBatchPayload) 
 	if batch.Host != nil {
 		h := *batch.Host
 		h.NodeID = nodeID
+		if h.Timestamp <= 0 {
+			h.Timestamp = time.Now().Unix()
+		}
 		s.latestHost[nodeID] = h
 		ring := append(s.hostRing[nodeID], h)
 		if len(ring) > maxLivePoints {
 			ring = ring[len(ring)-maxLivePoints:]
 		}
 		s.hostRing[nodeID] = ring
+		s.recordHostTrafficLocked(nodeID, h)
 	}
 
 	if batch.Containers != nil {
@@ -1033,6 +1051,135 @@ func (s *Service) persistRollup(ctx context.Context) {
 		am.Granularity = "1m"
 		_ = s.store.InsertAppMetric(ctx, am)
 	}
+	s.FlushPendingTraffic(ctx)
+}
+
+func (s *Service) recordHostTrafficLocked(nodeID string, h store.HostMetric) {
+	ts := h.Timestamp
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	hasRaw := h.NetRxBytes > 0 || h.NetTxBytes > 0
+	var deltaRx, deltaTx uint64
+
+	if prev, ok := s.trafficPrev[nodeID]; ok {
+		dt := ts - prev.ts
+		if dt < 0 {
+			dt = 0
+		}
+		if hasRaw && prev.hasRaw {
+			if h.NetRxBytes >= prev.rxBytes {
+				deltaRx = h.NetRxBytes - prev.rxBytes
+			} else if h.NetRxBytes < 50*1024*1024*1024 {
+				// Counter reset after reboot/NIC restart.
+				deltaRx = h.NetRxBytes
+			}
+			if h.NetTxBytes >= prev.txBytes {
+				deltaTx = h.NetTxBytes - prev.txBytes
+			} else if h.NetTxBytes < 50*1024*1024*1024 {
+				deltaTx = h.NetTxBytes
+			}
+		} else if dt > 0 && dt <= 120 {
+			// Legacy agent without cumulative byte counters: integrate live rate over sample interval.
+			if h.NetRxBps > 0 {
+				deltaRx = uint64(h.NetRxBps * float64(dt))
+			}
+			if h.NetTxBps > 0 {
+				deltaTx = uint64(h.NetTxBps * float64(dt))
+			}
+		}
+	}
+	s.trafficPrev[nodeID] = nodeTrafficCursor{
+		ts:      ts,
+		rxBytes: h.NetRxBytes,
+		txBytes: h.NetTxBytes,
+		hasRaw:  hasRaw,
+	}
+
+	if deltaRx == 0 && deltaTx == 0 && h.NetRxBps <= 0 && h.NetTxBps <= 0 {
+		return
+	}
+	hourTS := (ts / 3600) * 3600
+	byHour := s.pendingTraffic[nodeID]
+	if byHour == nil {
+		byHour = make(map[int64]*store.HostTrafficBucket)
+		s.pendingTraffic[nodeID] = byHour
+	}
+	b := byHour[hourTS]
+	if b == nil {
+		b = &store.HostTrafficBucket{NodeID: nodeID, HourTS: hourTS}
+		byHour[hourTS] = b
+	}
+	b.RxBytes += deltaRx
+	b.TxBytes += deltaTx
+	if h.NetRxBps > b.PeakRxBps {
+		b.PeakRxBps = h.NetRxBps
+	}
+	if h.NetTxBps > b.PeakTxBps {
+		b.PeakTxBps = h.NetTxBps
+	}
+}
+
+// FlushPendingTraffic writes accumulated in-memory hourly traffic deltas to persistent storage.
+func (s *Service) FlushPendingTraffic(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	s.mu.Lock()
+	if len(s.pendingTraffic) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	batch := make([]store.HostTrafficBucket, 0)
+	for _, byHour := range s.pendingTraffic {
+		for _, b := range byHour {
+			batch = append(batch, *b)
+		}
+	}
+	s.pendingTraffic = make(map[string]map[int64]*store.HostTrafficBucket)
+	s.mu.Unlock()
+
+	for _, b := range batch {
+		if err := s.store.AddHostTrafficHourly(ctx, b); err != nil {
+			// Restore failed bucket into memory so deltas are not lost.
+			s.mu.Lock()
+			byHour := s.pendingTraffic[b.NodeID]
+			if byHour == nil {
+				byHour = make(map[int64]*store.HostTrafficBucket)
+				s.pendingTraffic[b.NodeID] = byHour
+			}
+			cur := byHour[b.HourTS]
+			if cur == nil {
+				cp := b
+				byHour[b.HourTS] = &cp
+			} else {
+				cur.RxBytes += b.RxBytes
+				cur.TxBytes += b.TxBytes
+				if b.PeakRxBps > cur.PeakRxBps {
+					cur.PeakRxBps = b.PeakRxBps
+				}
+				if b.PeakTxBps > cur.PeakTxBps {
+					cur.PeakTxBps = b.PeakTxBps
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// PendingTrafficBuckets returns a copy of unflushed hourly traffic deltas for a single node.
+func (s *Service) PendingTrafficBuckets(nodeID string) []store.HostTrafficBucket {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	byHour := s.pendingTraffic[nodeID]
+	if len(byHour) == 0 {
+		return nil
+	}
+	out := make([]store.HostTrafficBucket, 0, len(byHour))
+	for _, b := range byHour {
+		out = append(out, *b)
+	}
+	return out
 }
 
 // runUptimeProbes actively checks configured domains for HTTP availability & latency.
@@ -1191,6 +1338,26 @@ func extractHostMetric(hm store.HostMetric, metric string) float64 {
 		return hm.DiskPct
 	case "load1":
 		return hm.Load1
+	case "latency_ct_ms":
+		if hm.LatencyCTMs > 0 {
+			return hm.LatencyCTMs
+		}
+		return 0
+	case "latency_cu_ms":
+		if hm.LatencyCUMs > 0 {
+			return hm.LatencyCUMs
+		}
+		return 0
+	case "latency_cm_ms":
+		if hm.LatencyCMMs > 0 {
+			return hm.LatencyCMMs
+		}
+		return 0
+	case "latency_bgp_ms":
+		if hm.LatencyBGPMs > 0 {
+			return hm.LatencyBGPMs
+		}
+		return 0
 	default:
 		return 0
 	}

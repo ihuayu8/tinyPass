@@ -104,6 +104,18 @@ export interface NodeSystemInfo {
   uptime_sec: number
 }
 
+export interface NetInterfaceMetric {
+  name: string
+  rx_bps: number
+  tx_bps: number
+  rx_bytes: number
+  tx_bytes: number
+  rx_packets?: number
+  tx_packets?: number
+  err_count?: number
+  drop_count?: number
+}
+
 export interface HostMetric {
   node_id: string
   ts_sec: number
@@ -124,8 +136,115 @@ export interface HostMetric {
   disk_pct: number
   net_rx_bps: number
   net_tx_bps: number
+  net_rx_bytes?: number
+  net_tx_bytes?: number
+  net_rx_pps?: number
+  net_tx_pps?: number
+  net_interfaces?: NetInterfaceMetric[]
+  latency_ct_ms?: number
+  latency_cu_ms?: number
+  latency_cm_ms?: number
+  latency_bgp_ms?: number
+  latency_ct_loss?: number
+  latency_cu_loss?: number
+  latency_cm_loss?: number
+  latency_bgp_loss?: number
   disk_read_bps: number
   disk_write_bps: number
+}
+
+export interface LatencyTargetMeta {
+  key: 'ct' | 'cu' | 'cm' | 'bgp' | string
+  label_zh: string
+  label_en: string
+  host: string
+  color: string
+}
+
+export interface LatencyLineStat {
+  key: 'ct' | 'cu' | 'cm' | 'bgp' | string
+  label_zh: string
+  label_en: string
+  host: string
+  color: string
+  current_ms: number
+  avg_ms: number
+  min_ms: number
+  max_ms: number
+  jitter_ms: number
+  loss_pct: number
+  samples: number
+  fail_count: number
+}
+
+export interface HostTrafficBucket {
+  node_id: string
+  hour_ts: number
+  rx_bytes: number
+  tx_bytes: number
+  peak_rx_bps: number
+  peak_tx_bps: number
+}
+
+export interface HostTrafficDailyBucket {
+  day_ts: number
+  rx_bytes: number
+  tx_bytes: number
+  peak_rx_bps: number
+  peak_tx_bps: number
+}
+
+export interface HostTrafficConfig {
+  node_id: string
+  quota_bytes: number
+  reset_day: number
+  direction: 'both' | 'tx' | 'rx' | 'max' | string
+  updated_at?: number
+}
+
+export interface ServerTrafficSummary {
+  today_rx_bytes: number
+  today_tx_bytes: number
+  cycle_rx_bytes: number
+  cycle_tx_bytes: number
+  cycle_used_bytes: number
+  quota_bytes: number
+  used_pct: number
+  reset_day: number
+  direction: 'both' | 'tx' | 'rx' | 'max' | string
+  days_remaining: number
+}
+
+export interface HostTrafficOverview {
+  rx_bps: number
+  tx_bps: number
+  rx_pps: number
+  tx_pps: number
+  boot_rx_bytes: number
+  boot_tx_bytes: number
+  window_rx_bytes: number
+  window_tx_bytes: number
+  window_peak_rx_bps: number
+  window_peak_tx_bps: number
+  window_avg_rx_bps: number
+  window_avg_tx_bps: number
+  today_rx_bytes: number
+  today_tx_bytes: number
+  hours24_rx_bytes: number
+  hours24_tx_bytes: number
+  days7_rx_bytes: number
+  days7_tx_bytes: number
+  cycle_rx_bytes: number
+  cycle_tx_bytes: number
+  cycle_used_bytes: number
+  cycle_start_ts: number
+  cycle_end_ts: number
+  days_remaining: number
+  used_pct: number
+  config: HostTrafficConfig
+  hourly: HostTrafficBucket[]
+  daily: HostTrafficDailyBucket[]
+  interfaces: NetInterfaceMetric[]
 }
 
 export interface ContainerMetric {
@@ -297,6 +416,7 @@ export interface ServerMonitorItem {
   docker_available: boolean
   last_seen_at: number
   live_metrics?: HostMetric
+  traffic_summary?: ServerTrafficSummary
   container_count: number
   running_containers: number
 }
@@ -314,6 +434,10 @@ export interface ServerMonitorSummary {
   avg_disk_pct: number
   total_net_rx_bps: number
   total_net_tx_bps: number
+  today_rx_bytes?: number
+  today_tx_bytes?: number
+  cycle_rx_bytes?: number
+  cycle_tx_bytes?: number
   containers_total: number
   containers_running: number
 }
@@ -1327,6 +1451,23 @@ export interface AIToolTrace {
   duration_ms?: number
 }
 
+export interface AIMessageBlock {
+  type: 'thinking' | 'text' | 'tool'
+  content?: string
+  tool?: AIToolTrace
+}
+
+export interface AIAttachment {
+  id: string
+  name: string
+  mime_type: string
+  kind: 'image' | 'text'
+  size: number
+  text?: string
+  data_url?: string
+  truncated?: boolean
+}
+
 export interface AIMessage {
   id: string
   session_id?: string
@@ -1335,6 +1476,8 @@ export interface AIMessage {
   content: string
   thinking?: string
   tools?: AIToolTrace[]
+  blocks?: AIMessageBlock[]
+  attachments?: AIAttachment[]
   error?: string
   status: 'running' | 'done' | 'error' | 'stopped'
   created_at: number
@@ -1949,10 +2092,27 @@ export const api = {
   // Monitoring
   monitoringLive: () => request<LiveSnapshot>('/api/v1/monitoring/live'),
   listMonitorServers: () =>
-    request<{ servers: ServerMonitorItem[]; summary: ServerMonitorSummary }>('/api/v1/monitoring/servers'),
+    request<{
+      servers: ServerMonitorItem[]
+      summary: ServerMonitorSummary
+      latency_targets?: LatencyTargetMeta[]
+    }>('/api/v1/monitoring/servers'),
   getMonitorServer: (serverId: string, range = '1h') =>
-    request<{ server: ServerMonitorItem; points: HostMetric[]; containers: ContainerMetric[] }>(
-      `/api/v1/monitoring/servers/${encodeURIComponent(serverId)}?range=${encodeURIComponent(range)}`,
+    request<{
+      server: ServerMonitorItem
+      points: HostMetric[]
+      containers: ContainerMetric[]
+      latency_targets?: LatencyTargetMeta[]
+      latency_stats?: LatencyLineStat[]
+      traffic?: HostTrafficOverview
+    }>(`/api/v1/monitoring/servers/${encodeURIComponent(serverId)}?range=${encodeURIComponent(range)}`),
+  updateServerTrafficConfig: (
+    serverId: string,
+    body: { quota_bytes: number; reset_day: number; direction: string },
+  ) =>
+    request<{ config: HostTrafficConfig; traffic: HostTrafficOverview }>(
+      `/api/v1/monitoring/servers/${encodeURIComponent(serverId)}/traffic-config`,
+      { method: 'PUT', body: JSON.stringify(body) },
     ),
   serviceMonitoring: (params?: { node_id?: string }) => {
     const qs = new URLSearchParams()
@@ -2152,7 +2312,7 @@ export const api = {
     request<{ status: string }>(`/api/v1/ai/sessions/${id}`, { method: 'DELETE' }),
   sendAISessionMessage: (
     id: string,
-    body: { content: string; context?: Record<string, any> },
+    body: { content: string; attachments?: AIAttachment[]; context?: Record<string, any> },
   ) =>
     request<{
       session: AISession
@@ -2304,7 +2464,7 @@ export async function streamAISession(
 
 export async function streamAIChat(
   body: {
-    messages: { role: 'user' | 'assistant'; content: string }[]
+    messages: { role: 'user' | 'assistant'; content: string; attachments?: AIAttachment[] }[]
     context: { path?: string; service_id?: string; project_id?: string; node_id?: string; lang?: string }
   },
   onEvent: (evt: AIStreamEvent) => void,

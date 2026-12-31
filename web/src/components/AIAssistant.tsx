@@ -8,11 +8,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileText,
   History,
+  Image as ImageIcon,
   Loader2,
   Maximize2,
   MessageSquare,
   Minimize2,
+  Paperclip,
   Plug,
   Plus,
   Send,
@@ -20,12 +23,14 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   Wrench,
   X,
 } from 'lucide-react'
 import {
   api,
   streamAISession,
+  type AIAttachment,
   type AIConfig,
   type AIMessage,
   type AISession,
@@ -47,15 +52,54 @@ interface ToolTrace {
   durationMs?: number
 }
 
+type UIMessageBlock =
+  | { type: 'thinking'; content: string }
+  | { type: 'text'; content: string }
+  | { type: 'tool'; tool: ToolTrace }
+
 interface UIMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
   thinking?: string
   tools?: ToolTrace[]
+  blocks: UIMessageBlock[]
+  attachments?: AIAttachment[]
   error?: string
   status?: 'running' | 'done' | 'error' | 'stopped'
   ts: number
+}
+
+const MAX_ATTACHMENTS = 5
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024
+const MAX_TEXT_FILE_BYTES = 1024 * 1024
+const MAX_TEXT_CHARS = 120000
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const ATTACHMENT_ACCEPT =
+  'image/png,image/jpeg,image/webp,image/gif,.txt,.log,.md,.json,.yaml,.yml,.toml,.ini,.env,.conf,.cfg,.sh,.bash,.py,.go,.ts,.tsx,.js,.jsx,.css,.html,.xml,.sql,.csv,Dockerfile'
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function readFileAsDataURL(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file'))
+    reader.readAsText(file, 'utf-8')
+  })
 }
 
 export const AI_PROVIDER_PRESETS: {
@@ -131,19 +175,58 @@ function detectPageContext(pathname: string) {
 }
 
 function toUIMessage(m: AIMessage): UIMessage {
+  const mappedTools: ToolTrace[] = (m.tools || []).map((t) => ({
+    id: t.id,
+    name: t.name,
+    arguments: t.arguments,
+    result: t.result,
+    status: t.status,
+    durationMs: t.duration_ms,
+  }))
+
+  let blocks: UIMessageBlock[] = []
+  if (m.blocks && m.blocks.length > 0) {
+    blocks = m.blocks
+      .map((blk): UIMessageBlock | null => {
+        if (blk.type === 'thinking' && blk.content) {
+          return { type: 'thinking', content: blk.content }
+        }
+        if (blk.type === 'text' && blk.content) {
+          return { type: 'text', content: blk.content }
+        }
+        if (blk.type === 'tool' && blk.tool) {
+          return {
+            type: 'tool',
+            tool: {
+              id: blk.tool.id,
+              name: blk.tool.name,
+              arguments: blk.tool.arguments,
+              result: blk.tool.result,
+              status: blk.tool.status,
+              durationMs: blk.tool.duration_ms,
+            },
+          }
+        }
+        return null
+      })
+      .filter((b): b is UIMessageBlock => b !== null)
+  } else if (m.role === 'assistant') {
+    // Fallback for legacy persisted messages created before ordered blocks were stored.
+    if (m.thinking) blocks.push({ type: 'thinking', content: m.thinking })
+    for (const t of mappedTools) {
+      blocks.push({ type: 'tool', tool: t })
+    }
+    if (m.content) blocks.push({ type: 'text', content: m.content })
+  }
+
   return {
     id: m.id,
     role: m.role,
     content: m.content || '',
     thinking: m.thinking || '',
-    tools: (m.tools || []).map((t) => ({
-      id: t.id,
-      name: t.name,
-      arguments: t.arguments,
-      result: t.result,
-      status: t.status,
-      durationMs: t.duration_ms,
-    })),
+    tools: mappedTools,
+    blocks,
+    attachments: m.attachments && m.attachments.length > 0 ? m.attachments : undefined,
     error: m.error || undefined,
     status: m.status,
     ts: (m.created_at || 0) * 1000,
@@ -164,32 +247,85 @@ function applyEventToMessages(prev: UIMessage[], evt: AIStreamEvent): UIMessage[
   return prev.map((m, i) => {
     if (i !== idx) return m
     switch (evt.type) {
-      case 'delta':
-        return { ...m, content: m.content + (evt.content || ''), status: 'running' as const }
-      case 'thinking':
-        return { ...m, thinking: (m.thinking || '') + (evt.content || '') }
+      case 'delta': {
+        const chunk = evt.content || ''
+        if (!chunk) return m
+        const blocks = [...m.blocks]
+        const last = blocks[blocks.length - 1]
+        if (last && last.type === 'text') {
+          blocks[blocks.length - 1] = { type: 'text', content: last.content + chunk }
+        } else {
+          blocks.push({ type: 'text', content: chunk })
+        }
+        return { ...m, content: m.content + chunk, blocks, status: 'running' as const }
+      }
+      case 'thinking': {
+        const chunk = evt.content || ''
+        if (!chunk) return m
+        const blocks = [...m.blocks]
+        const last = blocks[blocks.length - 1]
+        if (last && last.type === 'thinking') {
+          blocks[blocks.length - 1] = { type: 'thinking', content: last.content + chunk }
+        } else {
+          blocks.push({ type: 'thinking', content: chunk })
+        }
+        return { ...m, thinking: (m.thinking || '') + chunk, blocks, status: 'running' as const }
+      }
       case 'tool_start': {
         const tools = [...(m.tools || [])]
-        tools.push({
+        const trace: ToolTrace = {
           id: evt.tool_id || `t-${tools.length}`,
           name: evt.tool_name || 'tool',
           arguments: evt.arguments,
           status: 'running' as const,
-        })
-        return { ...m, tools }
+        }
+        tools.push(trace)
+        const blocks: UIMessageBlock[] = [...m.blocks, { type: 'tool', tool: trace }]
+        return { ...m, tools, blocks, status: 'running' as const }
       }
       case 'tool_result': {
-        const tools = (m.tools || []).map((t) =>
-          t.id === evt.tool_id
-            ? {
-                ...t,
-                result: evt.result,
-                status: evt.is_error ? ('error' as const) : ('success' as const),
-                durationMs: evt.duration_ms,
+        const nextStatus = evt.is_error ? ('error' as const) : ('success' as const)
+        let matchedTool = false
+        const tools = (m.tools || []).map((t) => {
+          if (evt.tool_id && t.id === evt.tool_id) {
+            matchedTool = true
+            return { ...t, result: evt.result, status: nextStatus, durationMs: evt.duration_ms }
+          }
+          return t
+        })
+        if (!matchedTool) {
+          for (let j = tools.length - 1; j >= 0; j--) {
+            if (tools[j].status === 'running') {
+              tools[j] = { ...tools[j], result: evt.result, status: nextStatus, durationMs: evt.duration_ms }
+              break
+            }
+          }
+        }
+
+        let matchedBlock = false
+        const blocks = m.blocks.map((b) => {
+          if (b.type === 'tool' && evt.tool_id && b.tool.id === evt.tool_id) {
+            matchedBlock = true
+            return {
+              type: 'tool' as const,
+              tool: { ...b.tool, result: evt.result, status: nextStatus, durationMs: evt.duration_ms },
+            }
+          }
+          return b
+        })
+        if (!matchedBlock) {
+          for (let j = blocks.length - 1; j >= 0; j--) {
+            const b = blocks[j]
+            if (b.type === 'tool' && b.tool.status === 'running') {
+              blocks[j] = {
+                type: 'tool',
+                tool: { ...b.tool, result: evt.result, status: nextStatus, durationMs: evt.duration_ms },
               }
-            : t,
-        )
-        return { ...m, tools }
+              break
+            }
+          }
+        }
+        return { ...m, tools, blocks }
       }
       case 'error':
         return { ...m, error: evt.content || 'Unknown AI error', status: 'error' as const }
@@ -236,6 +372,9 @@ export function AIAssistant({
   const [sending, setSending] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [input, setInput] = useState('')
+  const [pendingAttachments, setPendingAttachments] = useState<AIAttachment[]>([])
+  const [dragActive, setDragActive] = useState(false)
+  const [previewImage, setPreviewImage] = useState<{ name: string; src: string } | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const retryTimerRef = useRef<number | null>(null)
   const cursorRef = useRef(0)
@@ -243,6 +382,7 @@ export function AIAssistant({
   const openRef = useRef(open)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const pageCtx = useMemo(() => detectPageContext(location.pathname), [location.pathname])
 
@@ -579,18 +719,168 @@ export function AIAssistant({
     }
   }, [open])
 
+  const addFiles = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList)
+    if (incoming.length === 0) return
+
+    const remainingSlots = MAX_ATTACHMENTS - pendingAttachments.length
+    if (remainingSlots <= 0) {
+      toast.error(
+        lang === 'zh'
+          ? `单条消息最多添加 ${MAX_ATTACHMENTS} 个附件`
+          : `Maximum ${MAX_ATTACHMENTS} attachments per message`,
+      )
+      return
+    }
+    const batch = incoming.slice(0, remainingSlots)
+    if (incoming.length > remainingSlots) {
+      toast.warning(
+        lang === 'zh'
+          ? `已超出上限，仅添加前 ${remainingSlots} 个附件`
+          : `Attachment limit reached; added first ${remainingSlots} file(s)`,
+      )
+    }
+
+    const added: AIAttachment[] = []
+    for (const file of batch) {
+      const mime = (file.type || '').toLowerCase() === 'image/jpg' ? 'image/jpeg' : (file.type || '').toLowerCase()
+      const lowerName = file.name.toLowerCase()
+      const isImageByExt = /\.(png|jpe?g|webp|gif)$/.test(lowerName)
+      const isImage = mime.startsWith('image/') || isImageByExt
+
+      if (isImage) {
+        const resolvedMime =
+          mime && ALLOWED_IMAGE_TYPES.has(mime)
+            ? mime
+            : lowerName.endsWith('.png')
+              ? 'image/png'
+              : lowerName.endsWith('.webp')
+                ? 'image/webp'
+                : lowerName.endsWith('.gif')
+                  ? 'image/gif'
+                  : 'image/jpeg'
+        if (!ALLOWED_IMAGE_TYPES.has(resolvedMime)) {
+          toast.error(
+            lang === 'zh'
+              ? `图片 ${file.name} 格式不支持（支持 PNG/JPEG/WebP/GIF）`
+              : `Unsupported image format for ${file.name} (PNG/JPEG/WebP/GIF only)`,
+          )
+          continue
+        }
+        if (file.size > MAX_IMAGE_BYTES) {
+          toast.error(
+            lang === 'zh'
+              ? `图片 ${file.name} 超过 4 MB 大小限制`
+              : `Image ${file.name} exceeds the 4 MB limit`,
+          )
+          continue
+        }
+        try {
+          const dataUrl = await readFileAsDataURL(file)
+          added.push({
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: file.name || `screenshot-${Date.now()}.png`,
+            mime_type: resolvedMime,
+            kind: 'image',
+            size: file.size,
+            data_url: dataUrl,
+          })
+        } catch {
+          toast.error(lang === 'zh' ? `读取图片 ${file.name} 失败` : `Failed to read ${file.name}`)
+        }
+        continue
+      }
+
+      if (file.size > MAX_TEXT_FILE_BYTES) {
+        toast.error(
+          lang === 'zh'
+            ? `文件 ${file.name} 超过 1 MB 大小限制`
+            : `File ${file.name} exceeds the 1 MB limit`,
+        )
+        continue
+      }
+      try {
+        let text = await readFileAsText(file)
+        if (text.includes('\0')) {
+          toast.error(
+            lang === 'zh'
+              ? `文件 ${file.name} 为二进制文件，请上传图片或纯文本/日志/配置文件`
+              : `${file.name} appears to be binary; upload images or text/log/config files`,
+          )
+          continue
+        }
+        let truncated = false
+        if (text.length > MAX_TEXT_CHARS) {
+          text = text.slice(0, MAX_TEXT_CHARS)
+          truncated = true
+        }
+        added.push({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name || 'file.txt',
+          mime_type: mime || 'text/plain',
+          kind: 'text',
+          size: file.size,
+          text,
+          truncated,
+        })
+      } catch {
+        toast.error(lang === 'zh' ? `读取文件 ${file.name} 失败` : `Failed to read ${file.name}`)
+      }
+    }
+
+    if (added.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...added].slice(0, MAX_ATTACHMENTS))
+    }
+  }
+
+  const removePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== id))
+  }
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files: File[] = []
+    if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
+      for (const f of Array.from(e.clipboardData.files)) {
+        files.push(f)
+      }
+    } else if (e.clipboardData?.items) {
+      for (const item of Array.from(e.clipboardData.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile()
+          if (f) files.push(f)
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault()
+      void addFiles(files)
+    }
+  }
+
   const sendMessage = async (textOverride?: string) => {
     const prompt = (textOverride ?? input).trim()
-    if (!prompt || sending || streaming) return
+    const attachmentsToSend = textOverride !== undefined ? [] : pendingAttachments
+    if ((!prompt && attachmentsToSend.length === 0) || sending || streaming) return
     if (!aiCfg?.configured) {
       toast.error(lang === 'zh' ? '请先配置 AI 模型' : 'Configure an AI model first')
       return
     }
 
     setInput('')
+    if (textOverride === undefined) {
+      setPendingAttachments([])
+    }
     setSending(true)
     const tempId = `temp-u-${Date.now()}`
-    const tempUser: UIMessage = { id: tempId, role: 'user', content: prompt, ts: Date.now(), status: 'done' }
+    const tempUser: UIMessage = {
+      id: tempId,
+      role: 'user',
+      content: prompt,
+      blocks: [],
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+      ts: Date.now(),
+      status: 'done',
+    }
     setMessages((prev) => [...prev, tempUser])
 
     try {
@@ -603,6 +893,7 @@ export function AIAssistant({
       }
       const res = await api.sendAISessionMessage(sid, {
         content: prompt,
+        attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
         context: { ...pageCtx, lang },
       })
       if (sessionIdRef.current !== sid) return
@@ -616,6 +907,9 @@ export function AIAssistant({
     } catch (err: any) {
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
       setInput(prompt)
+      if (attachmentsToSend.length > 0) {
+        setPendingAttachments(attachmentsToSend)
+      }
       toast.error(err?.message || 'Failed to send')
     } finally {
       setSending(false)
@@ -640,6 +934,7 @@ export function AIAssistant({
     stopConnection()
     setActiveSession('')
     setMessages([])
+    setPendingAttachments([])
     setStreaming(false)
     setHistoryOpen(false)
     cursorRef.current = 0
@@ -688,11 +983,44 @@ export function AIAssistant({
 
       {/* Slide-over Obsidian Panel */}
       <div
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault()
+            setDragActive(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDragActive(false)
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragActive(false)
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            void addFiles(e.dataTransfer.files)
+          }
+        }}
         className={cn(
           'relative z-10 flex h-[100dvh] flex-col border-l border-border bg-background/95 shadow-2xl backdrop-blur-xl transition-all duration-200',
           wide ? 'w-full max-w-[700px]' : 'w-full max-w-[460px]',
         )}
       >
+        {dragActive && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 border-2 border-dashed border-blue-400/70 bg-background/85 backdrop-blur-sm">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-500/15 text-blue-400">
+              <Upload className="h-6 w-6" />
+            </div>
+            <div className="text-sm font-medium text-foreground">
+              {lang === 'zh' ? '释放文件以添加为附件' : 'Drop files to attach'}
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              {lang === 'zh'
+                ? '支持图片截图、日志、Compose YAML、配置文件与代码'
+                : 'Supports screenshots, logs, Compose YAML, configs & code'}
+            </div>
+          </div>
+        )}
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-border/80 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -1005,99 +1333,221 @@ export function AIAssistant({
               </div>
             </div>
           ) : (
-            messages.map((m) => (
-              <div key={m.id} className={cn('flex flex-col gap-2', m.role === 'user' ? 'items-end' : 'items-start')}>
-                {m.role === 'user' ? (
-                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-foreground text-background px-3.5 py-2 text-xs leading-relaxed whitespace-pre-wrap">
-                    {m.content}
-                  </div>
-                ) : (
-                  <div className="w-full space-y-2">
-                    {/* Optional Reasoning / Thinking trace */}
-                    {m.thinking && <ThinkingBlock text={m.thinking} lang={lang} />}
+            messages.map((m, msgIdx) => {
+              const isLastMsg = msgIdx === messages.length - 1
+              const isRunning = !m.error && (streaming || m.status === 'running') && isLastMsg
+              const lastBlock = m.blocks.length > 0 ? m.blocks[m.blocks.length - 1] : null
+              const hasActiveBlockSpinner =
+                (lastBlock?.type === 'tool' && lastBlock.tool.status === 'running') ||
+                lastBlock?.type === 'thinking'
+              return (
+                <div key={m.id} className={cn('flex flex-col gap-2', m.role === 'user' ? 'items-end' : 'items-start')}>
+                  {m.role === 'user' ? (
+                    <div className="flex max-w-[88%] flex-col items-end gap-1.5">
+                      {m.attachments && m.attachments.length > 0 && (
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          {m.attachments.map((att) => (
+                            <MessageAttachmentItem
+                              key={att.id}
+                              att={att}
+                              lang={lang}
+                              onPreviewImage={(src, name) => setPreviewImage({ src, name })}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      {m.content && (
+                        <div className="rounded-2xl rounded-tr-sm bg-foreground text-background px-3.5 py-2 text-xs leading-relaxed whitespace-pre-wrap break-words">
+                          {m.content}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="w-full space-y-2">
+                      {/* Render interleaved thinking, text, and tool blocks in exact chronological order */}
+                      {m.blocks.map((block, idx) => {
+                        const isLatestBlock = isRunning && idx === m.blocks.length - 1
+                        if (block.type === 'thinking') {
+                          return (
+                            <ThinkingBlock
+                              key={`${m.id}-think-${idx}`}
+                              text={block.content}
+                              streaming={isLatestBlock}
+                              lang={lang}
+                            />
+                          )
+                        }
+                        if (block.type === 'tool') {
+                          return <ToolCallCard key={`${m.id}-tool-${block.tool.id}-${idx}`} tool={block.tool} lang={lang} />
+                        }
+                        if (!block.content.trim()) return null
+                        return (
+                          <div
+                            key={`${m.id}-text-${idx}`}
+                            className="rounded-xl border border-border/70 bg-card/60 px-3.5 py-2.5 text-xs leading-relaxed text-foreground"
+                          >
+                            <Markdown content={block.content} />
+                          </div>
+                        )
+                      })}
 
-                    {/* MCP Tool Executions */}
-                    {m.tools && m.tools.length > 0 && (
-                      <div className="space-y-1.5">
-                        {m.tools.map((tool) => (
-                          <ToolCallCard key={tool.id} tool={tool} lang={lang} />
-                        ))}
-                      </div>
-                    )}
+                      {/* Live progress indicator at the tail while agent is thinking / preparing next step */}
+                      {isRunning && !hasActiveBlockSpinner && (
+                        <div className="flex items-center gap-2 text-xs text-muted-foreground px-1">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                          <span>
+                            {m.blocks.length === 0
+                              ? lang === 'zh'
+                                ? 'AI 正在思考并调用工具...'
+                                : 'Thinking and calling tools...'
+                              : lastBlock?.type === 'text'
+                                ? lang === 'zh'
+                                  ? 'AI 正在输出...'
+                                  : 'Generating response...'
+                                : lang === 'zh'
+                                  ? 'AI 正在继续分析...'
+                                  : 'Continuing analysis...'}
+                          </span>
+                        </div>
+                      )}
 
-                    {/* Assistant Markdown Response */}
-                    {m.content ? (
-                      <div className="rounded-xl border border-border/70 bg-card/60 px-3.5 py-3 text-xs leading-relaxed text-foreground">
-                        <Markdown content={m.content} />
-                      </div>
-                    ) : !m.error && (streaming || m.status === 'running') && m.id === messages[messages.length - 1]?.id ? (
-                      <div className="flex items-center gap-2 text-xs text-muted-foreground px-1">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
-                        <span>{lang === 'zh' ? 'AI 正在思考并调用工具...' : 'Thinking and calling tools...'}</span>
-                      </div>
-                    ) : m.status === 'stopped' ? (
-                      <div className="px-1 text-[11px] text-muted-foreground">
-                        {lang === 'zh' ? '已停止生成' : 'Generation stopped'}
-                      </div>
-                    ) : null}
+                      {!isRunning && m.status === 'stopped' && m.blocks.length === 0 && (
+                        <div className="px-1 text-[11px] text-muted-foreground">
+                          {lang === 'zh' ? '已停止生成' : 'Generation stopped'}
+                        </div>
+                      )}
 
-                    {/* Error banner */}
-                    {m.error && (
-                      <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-red-400">
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                        <span className="break-all">{m.error}</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))
+                      {/* Error banner */}
+                      {m.error && (
+                        <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-red-400">
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                          <span className="break-all">{m.error}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })
           )}
         </div>
 
         {/* Input Composer */}
         <div className="border-t border-border/80 bg-card/40 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3">
-          <div className="relative flex items-end gap-2 rounded-xl border border-border bg-background/80 p-2 focus-within:border-foreground/30 transition-colors">
-            <Textarea
-              ref={inputRef}
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault()
-                  sendMessage()
-                }
-              }}
-              placeholder={
-                aiCfg?.configured
-                  ? lang === 'zh'
-                    ? '输入运维指令，Enter 发送，Shift+Enter 换行...'
-                    : 'Ask tinyPass AI... (Enter to send)'
-                  : lang === 'zh'
-                    ? '请先在上方完成大模型 API Key 配置...'
-                    : 'Configure AI model above to start...'
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept={ATTACHMENT_ACCEPT}
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                void addFiles(e.target.files)
               }
-              disabled={!aiCfg?.configured}
-              className="min-h-[44px] max-h-[140px] resize-none border-0 bg-transparent px-1.5 py-1 text-xs shadow-none focus-visible:ring-0"
-            />
-            {streaming ? (
-              <Button size="icon" variant="destructive" className="h-8 w-8 shrink-0 rounded-lg" onClick={stopStreaming}>
-                <Square className="h-3.5 w-3.5 fill-current" />
-              </Button>
-            ) : (
-              <Button
-                size="icon"
-                className="h-8 w-8 shrink-0 rounded-lg"
-                onClick={() => sendMessage()}
-                disabled={!input.trim() || !aiCfg?.configured || sending}
-              >
-                {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-              </Button>
+              e.target.value = ''
+            }}
+          />
+
+          <div className="rounded-xl border border-border bg-background/80 p-2 focus-within:border-foreground/30 transition-colors space-y-2">
+            {/* Pending Attachments Strip */}
+            {pendingAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 px-1 pt-0.5">
+                {pendingAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="group relative flex items-center gap-2 rounded-lg border border-border/80 bg-secondary/40 pl-1.5 pr-1 py-1 text-[11px] max-w-[200px]"
+                  >
+                    {att.kind === 'image' && att.data_url ? (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewImage({ src: att.data_url!, name: att.name })}
+                        className="h-7 w-7 shrink-0 overflow-hidden rounded border border-border/60 cursor-pointer"
+                      >
+                        <img src={att.data_url} alt={att.name} className="h-full w-full object-cover" />
+                      </button>
+                    ) : (
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-blue-500/10 text-blue-400">
+                        <FileText className="h-3.5 w-3.5" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-foreground">{att.name}</div>
+                      <div className="text-[9px] text-muted-foreground font-mono">
+                        {formatFileSize(att.size)}
+                        {att.truncated ? (lang === 'zh' ? ' · 已截断' : ' · truncated') : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removePendingAttachment(att.id)}
+                      title={lang === 'zh' ? '移除附件' : 'Remove attachment'}
+                      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
+
+            <div className="relative flex items-end gap-1.5">
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
+                title={
+                  lang === 'zh'
+                    ? `添加附件（图片/日志/配置/代码，最多 ${MAX_ATTACHMENTS} 个，支持拖拽或粘贴截图）`
+                    : `Attach files (images/logs/configs/code, max ${MAX_ATTACHMENTS}; drag & drop or paste supported)`
+                }
+                disabled={!aiCfg?.configured || streaming || pendingAttachments.length >= MAX_ATTACHMENTS}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Paperclip className="h-4 w-4" />
+              </Button>
+              <Textarea
+                ref={inputRef}
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={handleComposerPaste}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    sendMessage()
+                  }
+                }}
+                placeholder={
+                  aiCfg?.configured
+                    ? lang === 'zh'
+                      ? '输入运维指令，支持粘贴截图或拖拽日志/配置文件，Enter 发送...'
+                      : 'Ask tinyPass AI... (paste screenshot or drop files, Enter to send)'
+                    : lang === 'zh'
+                      ? '请先在上方完成大模型 API Key 配置...'
+                      : 'Configure AI model above to start...'
+                }
+                disabled={!aiCfg?.configured}
+                className="min-h-[44px] max-h-[140px] resize-none border-0 bg-transparent px-1 py-1 text-xs shadow-none focus-visible:ring-0"
+              />
+              {streaming ? (
+                <Button size="icon" variant="destructive" className="h-8 w-8 shrink-0 rounded-lg" onClick={stopStreaming}>
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                </Button>
+              ) : (
+                <Button
+                  size="icon"
+                  className="h-8 w-8 shrink-0 rounded-lg"
+                  onClick={() => sendMessage()}
+                  disabled={(!input.trim() && pendingAttachments.length === 0) || !aiCfg?.configured || sending}
+                >
+                  {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                </Button>
+              )}
+            </div>
           </div>
           <div className="mt-1.5 flex items-center justify-between px-1 text-[10px] text-muted-foreground">
-            <span>{lang === 'zh' ? '快捷键 ⌘J / Ctrl+J 随时唤起' : 'Press ⌘J / Ctrl+J anywhere'}</span>
+            <span>{lang === 'zh' ? '快捷键 ⌘J / Ctrl+J · 支持粘贴截图与拖拽附件' : '⌘J / Ctrl+J · Paste images or drop files'}</span>
             <button
               type="button"
               onClick={() => {
@@ -1111,11 +1561,90 @@ export function AIAssistant({
           </div>
         </div>
       </div>
+
+      {/* Image Attachment Lightbox */}
+      {previewImage && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div className="relative max-h-[90vh] max-w-[90vw] space-y-2" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-4 text-xs text-zinc-200">
+              <span className="truncate font-mono">{previewImage.name}</span>
+              <Button size="icon" variant="ghost" className="h-7 w-7 text-zinc-200 hover:bg-white/10" onClick={() => setPreviewImage(null)}>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <img
+              src={previewImage.src}
+              alt={previewImage.name}
+              className="max-h-[82vh] max-w-[88vw] rounded-lg border border-white/15 object-contain shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
 
-function ThinkingBlock({ text, lang }: { text: string; lang: string }) {
+function MessageAttachmentItem({
+  att,
+  lang,
+  onPreviewImage,
+}: {
+  att: AIAttachment
+  lang: string
+  onPreviewImage: (src: string, name: string) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+
+  if (att.kind === 'image' && att.data_url) {
+    return (
+      <button
+        type="button"
+        onClick={() => onPreviewImage(att.data_url!, att.name)}
+        className="group relative overflow-hidden rounded-xl border border-border/80 bg-card/70 transition-all hover:border-blue-400/60 cursor-pointer"
+        title={att.name}
+      >
+        <img src={att.data_url} alt={att.name} className="max-h-36 max-w-[210px] object-cover" />
+        <div className="flex items-center gap-1 bg-black/60 px-2 py-0.5 text-[10px] text-zinc-200">
+          <ImageIcon className="h-2.5 w-2.5 shrink-0" />
+          <span className="truncate max-w-[140px]">{att.name}</span>
+        </div>
+      </button>
+    )
+  }
+
+  return (
+    <div className="max-w-full rounded-xl border border-border/80 bg-card/80 text-[11px] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => att.text && setExpanded((v) => !v)}
+        className={cn(
+          'flex items-center gap-2 px-2.5 py-1.5 text-left transition-colors',
+          att.text ? 'hover:bg-accent/50 cursor-pointer' : 'cursor-default',
+        )}
+      >
+        <FileText className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+        <span className="font-mono font-medium text-foreground truncate max-w-[180px]">{att.name}</span>
+        <span className="text-[10px] text-muted-foreground font-mono shrink-0">{formatFileSize(att.size)}</span>
+        {att.truncated && (
+          <Badge variant="outline" className="h-4 px-1 text-[9px]">
+            {lang === 'zh' ? '已截断' : 'Truncated'}
+          </Badge>
+        )}
+        {att.text && (expanded ? <ChevronDown className="h-3 w-3 text-muted-foreground" /> : <ChevronRight className="h-3 w-3 text-muted-foreground" />)}
+      </button>
+      {expanded && att.text && (
+        <pre className="max-h-48 overflow-auto border-t border-border/60 bg-black/45 p-2.5 font-mono text-[10px] text-zinc-300 whitespace-pre-wrap break-all">
+          {att.text.length > 8000 ? `${att.text.slice(0, 8000)}\n...(preview truncated)` : att.text}
+        </pre>
+      )}
+    </div>
+  )
+}
+
+function ThinkingBlock({ text, streaming, lang }: { text: string; streaming?: boolean; lang: string }) {
   const [expanded, setExpanded] = useState(false)
   return (
     <div className="rounded-lg border border-border/60 bg-secondary/30 text-[11px]">
@@ -1124,8 +1653,16 @@ function ThinkingBlock({ text, lang }: { text: string; lang: string }) {
         onClick={() => setExpanded((v) => !v)}
         className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-muted-foreground hover:text-foreground cursor-pointer"
       >
-        <Brain className="h-3 w-3 text-purple-400" />
-        <span>{lang === 'zh' ? '深度思考过程' : 'Reasoning'}</span>
+        <Brain className={cn('h-3 w-3 text-purple-400', streaming && 'animate-pulse')} />
+        <span>
+          {streaming
+            ? lang === 'zh'
+              ? '正在深度思考...'
+              : 'Reasoning...'
+            : lang === 'zh'
+              ? '深度思考过程'
+              : 'Reasoning'}
+        </span>
         {expanded ? <ChevronDown className="h-3 w-3 ml-auto" /> : <ChevronRight className="h-3 w-3 ml-auto" />}
       </button>
       {expanded && (

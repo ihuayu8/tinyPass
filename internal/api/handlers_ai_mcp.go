@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,7 +15,14 @@ import (
 
 	"github.com/tinypass/tinypass/internal/ai"
 	"github.com/tinypass/tinypass/internal/auth"
+	"github.com/tinypass/tinypass/internal/store"
 )
+
+func decodeAIJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	// Allow up to 24 MB JSON payloads to support base64 image & log attachments.
+	return json.NewDecoder(io.LimitReader(r.Body, 24*1024*1024)).Decode(dst)
+}
 
 func (s *Server) resolveBaseURL(r *http.Request) string {
 	if s.cfg.PublicURL != "" {
@@ -116,7 +124,7 @@ func (s *Server) handleTestAIConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req ai.ChatRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeAIJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -198,10 +206,11 @@ func (s *Server) handleDeleteAISession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSendAISessionMessage(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req struct {
-		Content string         `json:"content"`
-		Context ai.PageContext `json:"context"`
+		Content     string               `json:"content"`
+		Attachments []store.AIAttachment `json:"attachments,omitempty"`
+		Context     ai.PageContext       `json:"context"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeAIJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -209,7 +218,7 @@ func (s *Server) handleSendAISessionMessage(w http.ResponseWriter, r *http.Reque
 	// POST does not prevent the background task from being accepted.
 	startCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	res, err := s.aiSvc.StartSessionMessage(startCtx, u, chi.URLParam(r, "id"), req.Content, req.Context)
+	res, err := s.aiSvc.StartSessionMessage(startCtx, u, chi.URLParam(r, "id"), req.Content, req.Attachments, req.Context)
 	if err != nil {
 		switch {
 		case errors.Is(err, ai.ErrSessionNotFound):

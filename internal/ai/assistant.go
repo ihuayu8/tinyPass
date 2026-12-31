@@ -40,8 +40,9 @@ type PublicConfig struct {
 
 // ChatMessage represents a single turn in user-assistant history sent by the frontend.
 type ChatMessage struct {
-	Role    string `json:"role"` // user | assistant
-	Content string `json:"content"`
+	Role        string               `json:"role"` // user | assistant
+	Content     string               `json:"content"`
+	Attachments []store.AIAttachment `json:"attachments,omitempty"`
 }
 
 // PageContext gives the AI Assistant awareness of the currently viewed page in tinyPass.
@@ -333,6 +334,16 @@ func (s *Service) StreamChat(ctx context.Context, u *store.User, req ChatRequest
 		emit(StreamEvent{Type: "error", Content: "empty messages"})
 		return
 	}
+	for i := range req.Messages {
+		if len(req.Messages[i].Attachments) > 0 {
+			clean, err := ValidateAttachments(req.Messages[i].Attachments)
+			if err != nil {
+				emit(StreamEvent{Type: "error", Content: err.Error()})
+				return
+			}
+			req.Messages[i].Attachments = clean
+		}
+	}
 
 	sysPrompt := s.buildSystemPrompt(u, cfg, req.Context)
 
@@ -369,8 +380,16 @@ func (s *Service) runOpenAILoop(
 ) error {
 	messages := make([]map[string]any, 0, len(history)+1)
 	messages = append(messages, map[string]any{"role": "system", "content": sysPrompt})
-	for _, m := range history {
+	keepImages := recentImageTurnIndexes(history, 3)
+	for i, m := range history {
 		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		if m.Role == "user" && len(m.Attachments) > 0 {
+			messages = append(messages, map[string]any{
+				"role":    "user",
+				"content": buildOpenAIUserContent(m.Content, m.Attachments, keepImages[i]),
+			})
 			continue
 		}
 		messages = append(messages, map[string]any{"role": m.Role, "content": m.Content})
@@ -620,8 +639,16 @@ func (s *Service) runAnthropicLoop(
 	emit func(StreamEvent),
 ) error {
 	messages := make([]map[string]any, 0, len(history))
-	for _, m := range history {
+	keepImages := recentImageTurnIndexes(history, 3)
+	for i, m := range history {
 		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		if m.Role == "user" && len(m.Attachments) > 0 {
+			messages = append(messages, map[string]any{
+				"role":    "user",
+				"content": buildAnthropicUserContent(m.Content, m.Attachments, keepImages[i]),
+			})
 			continue
 		}
 		messages = append(messages, map[string]any{"role": m.Role, "content": m.Content})

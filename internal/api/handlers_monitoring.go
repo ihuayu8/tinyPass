@@ -428,9 +428,307 @@ func (s *Server) handleContainerMetrics(w http.ResponseWriter, r *http.Request) 
 
 // ---- Individual Server Monitoring (List + Detail, including Swarm member nodes) ----
 
+type HostTrafficDailyBucket struct {
+	DayTS     int64   `json:"day_ts"`
+	RxBytes   uint64  `json:"rx_bytes"`
+	TxBytes   uint64  `json:"tx_bytes"`
+	PeakRxBps float64 `json:"peak_rx_bps"`
+	PeakTxBps float64 `json:"peak_tx_bps"`
+}
+
+type HostTrafficOverview struct {
+	RxBps         float64                    `json:"rx_bps"`
+	TxBps         float64                    `json:"tx_bps"`
+	RxPPS         float64                    `json:"rx_pps"`
+	TxPPS         float64                    `json:"tx_pps"`
+	BootRxBytes   uint64                     `json:"boot_rx_bytes"`
+	BootTxBytes   uint64                     `json:"boot_tx_bytes"`
+	WindowRxBytes uint64                     `json:"window_rx_bytes"`
+	WindowTxBytes uint64                     `json:"window_tx_bytes"`
+	WindowPeakRx  float64                    `json:"window_peak_rx_bps"`
+	WindowPeakTx  float64                    `json:"window_peak_tx_bps"`
+	WindowAvgRx   float64                    `json:"window_avg_rx_bps"`
+	WindowAvgTx   float64                    `json:"window_avg_tx_bps"`
+	TodayRxBytes  uint64                     `json:"today_rx_bytes"`
+	TodayTxBytes  uint64                     `json:"today_tx_bytes"`
+	Hours24Rx     uint64                     `json:"hours24_rx_bytes"`
+	Hours24Tx     uint64                     `json:"hours24_tx_bytes"`
+	Days7Rx       uint64                     `json:"days7_rx_bytes"`
+	Days7Tx       uint64                     `json:"days7_tx_bytes"`
+	CycleRxBytes  uint64                     `json:"cycle_rx_bytes"`
+	CycleTxBytes  uint64                     `json:"cycle_tx_bytes"`
+	CycleUsed     uint64                     `json:"cycle_used_bytes"`
+	CycleStartTS  int64                      `json:"cycle_start_ts"`
+	CycleEndTS    int64                      `json:"cycle_end_ts"`
+	DaysRemaining int                        `json:"days_remaining"`
+	UsedPct       float64                    `json:"used_pct"`
+	Config        store.HostTrafficConfig    `json:"config"`
+	Hourly        []store.HostTrafficBucket  `json:"hourly"`
+	Daily         []HostTrafficDailyBucket   `json:"daily"`
+	Interfaces    []store.NetInterfaceMetric `json:"interfaces"`
+}
+
+func (s *Server) mergedHostTrafficBuckets(ctx context.Context, serverID string, fromSec, toSec int64) []store.HostTrafficBucket {
+	dbBuckets, _ := s.store.QueryHostTrafficHourly(ctx, serverID, fromSec, toSec)
+	var pending []store.HostTrafficBucket
+	if s.monitor != nil {
+		pending = s.monitor.PendingTrafficBuckets(serverID)
+	}
+	return monitor.MergeTrafficBuckets(dbBuckets, pending, fromSec, toSec)
+}
+
+func (s *Server) buildServerTrafficSummary(ctx context.Context, serverID string, cfg store.HostTrafficConfig, now time.Time) *ServerTrafficSummary {
+	if cfg.NodeID == "" {
+		cfg.NodeID = serverID
+	}
+	if cfg.ResetDay < 1 || cfg.ResetDay > 28 {
+		cfg.ResetDay = 1
+	}
+	if cfg.Direction == "" {
+		cfg.Direction = "both"
+	}
+	cycleStart, _, daysRem := monitor.BillingCycleBounds(now, cfg.ResetDay)
+	y, m, d := now.Date()
+	todayStart := time.Date(y, m, d, 0, 0, 0, 0, now.Location()).Unix()
+	queryFrom := cycleStart
+	if todayStart < queryFrom {
+		queryFrom = todayStart
+	}
+	nowUnix := now.Unix()
+	buckets := s.mergedHostTrafficBuckets(ctx, serverID, queryFrom, nowUnix)
+
+	var todayRx, todayTx, cycleRx, cycleTx uint64
+	for _, b := range buckets {
+		if b.HourTS >= todayStart {
+			todayRx += b.RxBytes
+			todayTx += b.TxBytes
+		}
+		if b.HourTS >= cycleStart {
+			cycleRx += b.RxBytes
+			cycleTx += b.TxBytes
+		}
+	}
+	used := monitor.CountedTrafficBytes(cycleRx, cycleTx, cfg.Direction)
+	var usedPct float64
+	if cfg.QuotaBytes > 0 {
+		usedPct = round1(float64(used) / float64(cfg.QuotaBytes) * 100.0)
+	}
+	return &ServerTrafficSummary{
+		TodayRxBytes:  todayRx,
+		TodayTxBytes:  todayTx,
+		CycleRxBytes:  cycleRx,
+		CycleTxBytes:  cycleTx,
+		CycleUsed:     used,
+		QuotaBytes:    cfg.QuotaBytes,
+		UsedPct:       usedPct,
+		ResetDay:      cfg.ResetDay,
+		Direction:     cfg.Direction,
+		DaysRemaining: daysRem,
+	}
+}
+
+func (s *Server) buildHostTrafficOverview(ctx context.Context, serverID string, durSec int64, points []store.HostMetric, live *store.HostMetric, now time.Time) HostTrafficOverview {
+	cfg, _ := s.store.GetHostTrafficConfig(ctx, serverID)
+	cycleStart, cycleEnd, daysRem := monitor.BillingCycleBounds(now, cfg.ResetDay)
+	nowUnix := now.Unix()
+
+	y, mo, da := now.Date()
+	todayStart := time.Date(y, mo, da, 0, 0, 0, 0, now.Location())
+	dailyStart := todayStart.AddDate(0, 0, -29) // 30 days inclusive
+	hours24Start := ((nowUnix / 3600) - 23) * 3600
+	days7Start := nowUnix - 7*24*3600
+
+	queryFrom := dailyStart.Unix()
+	if cycleStart < queryFrom {
+		queryFrom = cycleStart
+	}
+	if winStart := nowUnix - durSec; winStart < queryFrom {
+		queryFrom = winStart
+	}
+
+	buckets := s.mergedHostTrafficBuckets(ctx, serverID, queryFrom, nowUnix)
+	byHour := make(map[int64]store.HostTrafficBucket, len(buckets))
+	for _, b := range buckets {
+		byHour[b.HourTS] = b
+	}
+
+	var (
+		todayRx, todayTx uint64
+		h24Rx, h24Tx     uint64
+		d7Rx, d7Tx       uint64
+		cycleRx, cycleTx uint64
+		winRx, winTx     uint64
+		winPeakRx        float64
+		winPeakTx        float64
+	)
+	todayStartUnix := todayStart.Unix()
+	winFrom := nowUnix - durSec
+	winHourStart := (winFrom / 3600) * 3600
+
+	for _, b := range buckets {
+		if b.HourTS >= todayStartUnix {
+			todayRx += b.RxBytes
+			todayTx += b.TxBytes
+		}
+		if b.HourTS >= hours24Start {
+			h24Rx += b.RxBytes
+			h24Tx += b.TxBytes
+		}
+		if b.HourTS >= days7Start {
+			d7Rx += b.RxBytes
+			d7Tx += b.TxBytes
+		}
+		if b.HourTS >= cycleStart && b.HourTS < cycleEnd {
+			cycleRx += b.RxBytes
+			cycleTx += b.TxBytes
+		}
+		if durSec > 3600 && b.HourTS >= winHourStart {
+			winRx += b.RxBytes
+			winTx += b.TxBytes
+			if b.PeakRxBps > winPeakRx {
+				winPeakRx = b.PeakRxBps
+			}
+			if b.PeakTxBps > winPeakTx {
+				winPeakTx = b.PeakTxBps
+			}
+		}
+	}
+
+	// Compute window averages, peaks, and short-window (<= 1h) traffic volume from time-series points.
+	var sumRxBps, sumTxBps float64
+	var ptRxVol, ptTxVol uint64
+	for i, pt := range points {
+		sumRxBps += pt.NetRxBps
+		sumTxBps += pt.NetTxBps
+		if pt.NetRxBps > winPeakRx {
+			winPeakRx = pt.NetRxBps
+		}
+		if pt.NetTxBps > winPeakTx {
+			winPeakTx = pt.NetTxBps
+		}
+		if i > 0 {
+			prev := points[i-1]
+			dt := pt.Timestamp - prev.Timestamp
+			if dt > 0 && dt <= 7200 {
+				if pt.NetRxBytes > 0 && prev.NetRxBytes > 0 && pt.NetRxBytes >= prev.NetRxBytes {
+					ptRxVol += pt.NetRxBytes - prev.NetRxBytes
+				} else if pt.NetRxBps > 0 {
+					ptRxVol += uint64(((pt.NetRxBps + prev.NetRxBps) / 2.0) * float64(dt))
+				}
+				if pt.NetTxBytes > 0 && prev.NetTxBytes > 0 && pt.NetTxBytes >= prev.NetTxBytes {
+					ptTxVol += pt.NetTxBytes - prev.NetTxBytes
+				} else if pt.NetTxBps > 0 {
+					ptTxVol += uint64(((pt.NetTxBps + prev.NetTxBps) / 2.0) * float64(dt))
+				}
+			}
+		}
+	}
+	if durSec <= 3600 || (winRx == 0 && winTx == 0 && (ptRxVol > 0 || ptTxVol > 0)) {
+		winRx = ptRxVol
+		winTx = ptTxVol
+	}
+	var avgRx, avgTx float64
+	if len(points) > 0 {
+		avgRx = round2Val(sumRxBps / float64(len(points)))
+		avgTx = round2Val(sumTxBps / float64(len(points)))
+	}
+
+	// Build 24 contiguous hourly slots for the 24h bar chart.
+	hourly := make([]store.HostTrafficBucket, 0, 24)
+	for i := 0; i < 24; i++ {
+		hts := hours24Start + int64(i)*3600
+		if b, ok := byHour[hts]; ok {
+			hourly = append(hourly, b)
+		} else {
+			hourly = append(hourly, store.HostTrafficBucket{NodeID: serverID, HourTS: hts})
+		}
+	}
+
+	// Build 30 contiguous daily slots in local server timezone for the 30d bar chart.
+	dailyMap := make(map[int64]*HostTrafficDailyBucket, 30)
+	daily := make([]HostTrafficDailyBucket, 0, 30)
+	for i := 0; i < 30; i++ {
+		dts := dailyStart.AddDate(0, 0, i).Unix()
+		entry := HostTrafficDailyBucket{DayTS: dts}
+		daily = append(daily, entry)
+		dailyMap[dts] = &daily[len(daily)-1]
+	}
+	for _, b := range buckets {
+		if b.HourTS < dailyStart.Unix() {
+			continue
+		}
+		bt := time.Unix(b.HourTS, 0).In(now.Location())
+		by, bm, bd := bt.Date()
+		dts := time.Date(by, bm, bd, 0, 0, 0, 0, now.Location()).Unix()
+		if slot, ok := dailyMap[dts]; ok {
+			slot.RxBytes += b.RxBytes
+			slot.TxBytes += b.TxBytes
+			if b.PeakRxBps > slot.PeakRxBps {
+				slot.PeakRxBps = b.PeakRxBps
+			}
+			if b.PeakTxBps > slot.PeakTxBps {
+				slot.PeakTxBps = b.PeakTxBps
+			}
+		}
+	}
+
+	used := monitor.CountedTrafficBytes(cycleRx, cycleTx, cfg.Direction)
+	var usedPct float64
+	if cfg.QuotaBytes > 0 {
+		usedPct = round1(float64(used) / float64(cfg.QuotaBytes) * 100.0)
+	}
+
+	ov := HostTrafficOverview{
+		WindowRxBytes: winRx,
+		WindowTxBytes: winTx,
+		WindowPeakRx:  round2Val(winPeakRx),
+		WindowPeakTx:  round2Val(winPeakTx),
+		WindowAvgRx:   avgRx,
+		WindowAvgTx:   avgTx,
+		TodayRxBytes:  todayRx,
+		TodayTxBytes:  todayTx,
+		Hours24Rx:     h24Rx,
+		Hours24Tx:     h24Tx,
+		Days7Rx:       d7Rx,
+		Days7Tx:       d7Tx,
+		CycleRxBytes:  cycleRx,
+		CycleTxBytes:  cycleTx,
+		CycleUsed:     used,
+		CycleStartTS:  cycleStart,
+		CycleEndTS:    cycleEnd,
+		DaysRemaining: daysRem,
+		UsedPct:       usedPct,
+		Config:        cfg,
+		Hourly:        hourly,
+		Daily:         daily,
+		Interfaces:    []store.NetInterfaceMetric{},
+	}
+
+	latest := live
+	if latest == nil && len(points) > 0 {
+		cp := points[len(points)-1]
+		latest = &cp
+	}
+	if latest != nil {
+		ov.RxBps = latest.NetRxBps
+		ov.TxBps = latest.NetTxBps
+		ov.RxPPS = latest.NetRxPPS
+		ov.TxPPS = latest.NetTxPPS
+		ov.BootRxBytes = latest.NetRxBytes
+		ov.BootTxBytes = latest.NetTxBytes
+		if len(latest.NetInterfaces) > 0 {
+			ov.Interfaces = latest.NetInterfaces
+		}
+	}
+	return ov
+}
+
 func (s *Server) handleListMonitorServers(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	now := time.Now()
 	snap := s.monitor.Snapshot()
-	servers := s.buildServerInventory(r.Context(), snap)
+	servers := s.buildServerInventory(ctx, snap)
+	trafficCfgs, _ := s.store.ListHostTrafficConfigs(ctx)
 
 	var (
 		onlineCount int
@@ -443,10 +741,15 @@ func (s *Server) handleListMonitorServers(w http.ResponseWriter, r *http.Request
 		cpuWeights  float64
 		netRxSum    float64
 		netTxSum    float64
+		todayRxSum  uint64
+		todayTxSum  uint64
+		cycleRxSum  uint64
+		cycleTxSum  uint64
 		totalCtn    int
 		runningCtn  int
 	)
-	for _, sv := range servers {
+	for i := range servers {
+		sv := &servers[i]
 		if sv.Status == "online" {
 			onlineCount++
 		}
@@ -470,6 +773,13 @@ func (s *Server) handleListMonitorServers(w http.ResponseWriter, r *http.Request
 			netRxSum += sv.LiveMetrics.NetRxBps
 			netTxSum += sv.LiveMetrics.NetTxBps
 		}
+		cfg := trafficCfgs[sv.ID]
+		tsum := s.buildServerTrafficSummary(ctx, sv.ID, cfg, now)
+		sv.TrafficSummary = tsum
+		todayRxSum += tsum.TodayRxBytes
+		todayTxSum += tsum.TodayTxBytes
+		cycleRxSum += tsum.CycleRxBytes
+		cycleTxSum += tsum.CycleTxBytes
 	}
 	var avgCPU, avgMem, avgDisk float64
 	if cpuWeights > 0 {
@@ -483,7 +793,8 @@ func (s *Server) handleListMonitorServers(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"servers": servers,
+		"servers":         servers,
+		"latency_targets": monitor.DefaultLatencyTargets(),
 		"summary": map[string]any{
 			"total":              len(servers),
 			"online":             onlineCount,
@@ -497,6 +808,10 @@ func (s *Server) handleListMonitorServers(w http.ResponseWriter, r *http.Request
 			"avg_disk_pct":       avgDisk,
 			"total_net_rx_bps":   round2Val(netRxSum),
 			"total_net_tx_bps":   round2Val(netTxSum),
+			"today_rx_bytes":     todayRxSum,
+			"today_tx_bytes":     todayTxSum,
+			"cycle_rx_bytes":     cycleRxSum,
+			"cycle_tx_bytes":     cycleTxSum,
 			"containers_total":   totalCtn,
 			"containers_running": runningCtn,
 		},
@@ -504,12 +819,14 @@ func (s *Server) handleListMonitorServers(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleGetMonitorServer(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	serverID := chi.URLParam(r, "serverId")
 	durSec, gran, preferLive := parseRangeQuery(r.URL.Query().Get("range"))
-	now := time.Now().Unix()
+	nowTime := time.Now()
+	now := nowTime.Unix()
 	snap := s.monitor.Snapshot()
 
-	servers := s.buildServerInventory(r.Context(), snap)
+	servers := s.buildServerInventory(ctx, snap)
 	var target *ServerMonitorItem
 	for i := range servers {
 		if servers[i].ID == serverID {
@@ -523,7 +840,7 @@ func (s *Server) handleGetMonitorServer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	points := s.querySingleHostSeries(r.Context(), serverID, durSec, gran, preferLive, now)
+	points := s.querySingleHostSeries(ctx, serverID, durSec, gran, preferLive, now)
 	containers := make([]store.ContainerMetric, 0)
 	for _, c := range snap.Containers {
 		if c.NodeID == serverID {
@@ -542,10 +859,80 @@ func (s *Server) handleGetMonitorServer(w http.ResponseWriter, r *http.Request) 
 		return containers[i].MemBytes > containers[j].MemBytes
 	})
 
+	latencyStats := monitor.ComputeLatencyStats(points, target.LiveMetrics)
+	traffic := s.buildHostTrafficOverview(ctx, serverID, durSec, points, target.LiveMetrics, nowTime)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server":     target,
-		"points":     points,
-		"containers": containers,
+		"server":          target,
+		"points":          points,
+		"containers":      containers,
+		"latency_targets": monitor.DefaultLatencyTargets(),
+		"latency_stats":   latencyStats,
+		"traffic":         traffic,
+	})
+}
+
+func (s *Server) handleUpdateServerTrafficConfig(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	serverID := chi.URLParam(r, "serverId")
+	if strings.TrimSpace(serverID) == "" {
+		writeErr(w, http.StatusBadRequest, "serverId is required")
+		return
+	}
+	var req struct {
+		QuotaBytes uint64 `json:"quota_bytes"`
+		ResetDay   int    `json:"reset_day"`
+		Direction  string `json:"direction"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ResetDay < 1 || req.ResetDay > 28 {
+		writeErr(w, http.StatusBadRequest, "reset_day must be between 1 and 28")
+		return
+	}
+	switch req.Direction {
+	case "", "both", "tx", "rx", "max":
+		if req.Direction == "" {
+			req.Direction = "both"
+		}
+	default:
+		writeErr(w, http.StatusBadRequest, "direction must be one of both, tx, rx, max")
+		return
+	}
+
+	cfg := store.HostTrafficConfig{
+		NodeID:     serverID,
+		QuotaBytes: req.QuotaBytes,
+		ResetDay:   req.ResetDay,
+		Direction:  req.Direction,
+	}
+	if err := s.store.UpsertHostTrafficConfig(r.Context(), cfg); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "monitoring.traffic_config.update", "node", serverID, map[string]any{
+		"quota_bytes": cfg.QuotaBytes,
+		"reset_day":   cfg.ResetDay,
+		"direction":   cfg.Direction,
+	})
+
+	snap := s.monitor.Snapshot()
+	var livePtr *store.HostMetric
+	if hm, ok := snap.Hosts[serverID]; ok {
+		cp := hm
+		livePtr = &cp
+	}
+	nowTime := time.Now()
+	points := s.querySingleHostSeries(r.Context(), serverID, 3600, "1m", true, nowTime.Unix())
+	traffic := s.buildHostTrafficOverview(r.Context(), serverID, 3600, points, livePtr, nowTime)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":  traffic.Config,
+		"traffic": traffic,
 	})
 }
 

@@ -625,35 +625,50 @@ func (s *Server) handleSyncSwarmAgents(w http.ResponseWriter, r *http.Request) {
 
 // ---- Cluster Member Resolution & Cluster-Wide Metrics Aggregation ----
 
+// ServerTrafficSummary provides compact per-server today and billing-cycle traffic totals for the server list.
+type ServerTrafficSummary struct {
+	TodayRxBytes  uint64  `json:"today_rx_bytes"`
+	TodayTxBytes  uint64  `json:"today_tx_bytes"`
+	CycleRxBytes  uint64  `json:"cycle_rx_bytes"`
+	CycleTxBytes  uint64  `json:"cycle_tx_bytes"`
+	CycleUsed     uint64  `json:"cycle_used_bytes"`
+	QuotaBytes    uint64  `json:"quota_bytes"`
+	UsedPct       float64 `json:"used_pct"`
+	ResetDay      int     `json:"reset_day"`
+	Direction     string  `json:"direction"`
+	DaysRemaining int     `json:"days_remaining"`
+}
+
 // ServerMonitorItem represents a single physical/virtual host in the Server Monitoring list.
 // For a multi-node Swarm cluster, each Swarm node appears as "<clusterName>-<nodeHostname>".
 type ServerMonitorItem struct {
-	ID                string               `json:"id"` // nodeID or "swarm__<clusterID>__<swarmNodeID>"
-	DisplayName       string               `json:"display_name"`
-	ClusterID         string               `json:"cluster_id"`
-	ClusterName       string               `json:"cluster_name"`
-	NodeName          string               `json:"node_name"`
-	Mode              string               `json:"mode"` // local | remote | swarm_member
-	IsSwarmCluster    bool                 `json:"is_swarm_cluster"`
-	SwarmNodeID       string               `json:"swarm_node_id,omitempty"`
-	SwarmRole         string               `json:"swarm_role,omitempty"` // manager | worker
-	SwarmLeader       bool                 `json:"swarm_leader,omitempty"`
-	SwarmAvailability string               `json:"swarm_availability,omitempty"`
-	SwarmState        string               `json:"swarm_state,omitempty"`
-	Status            string               `json:"status"`       // online | offline | degraded
-	AgentStatus       string               `json:"agent_status"` // online | deploying | offline
-	AgentError        string               `json:"agent_error,omitempty"`
-	AgentVersion      string               `json:"agent_version,omitempty"`
-	NeedsUpdate       bool                 `json:"needs_update,omitempty"`
-	HostIP            string               `json:"host_ip,omitempty"`
-	PublicIP          string               `json:"public_ip,omitempty"`
-	PrivateIP         string               `json:"private_ip,omitempty"`
-	SystemInfo        store.NodeSystemInfo `json:"system_info"`
-	DockerAvailable   bool                 `json:"docker_available"`
-	LastSeenAt        int64                `json:"last_seen_at"`
-	LiveMetrics       *store.HostMetric    `json:"live_metrics,omitempty"`
-	ContainerCount    int                  `json:"container_count"`
-	RunningContainers int                  `json:"running_containers"`
+	ID                string                `json:"id"` // nodeID or "swarm__<clusterID>__<swarmNodeID>"
+	DisplayName       string                `json:"display_name"`
+	ClusterID         string                `json:"cluster_id"`
+	ClusterName       string                `json:"cluster_name"`
+	NodeName          string                `json:"node_name"`
+	Mode              string                `json:"mode"` // local | remote | swarm_member
+	IsSwarmCluster    bool                  `json:"is_swarm_cluster"`
+	SwarmNodeID       string                `json:"swarm_node_id,omitempty"`
+	SwarmRole         string                `json:"swarm_role,omitempty"` // manager | worker
+	SwarmLeader       bool                  `json:"swarm_leader,omitempty"`
+	SwarmAvailability string                `json:"swarm_availability,omitempty"`
+	SwarmState        string                `json:"swarm_state,omitempty"`
+	Status            string                `json:"status"`       // online | offline | degraded
+	AgentStatus       string                `json:"agent_status"` // online | deploying | offline
+	AgentError        string                `json:"agent_error,omitempty"`
+	AgentVersion      string                `json:"agent_version,omitempty"`
+	NeedsUpdate       bool                  `json:"needs_update,omitempty"`
+	HostIP            string                `json:"host_ip,omitempty"`
+	PublicIP          string                `json:"public_ip,omitempty"`
+	PrivateIP         string                `json:"private_ip,omitempty"`
+	SystemInfo        store.NodeSystemInfo  `json:"system_info"`
+	DockerAvailable   bool                  `json:"docker_available"`
+	LastSeenAt        int64                 `json:"last_seen_at"`
+	LiveMetrics       *store.HostMetric     `json:"live_metrics,omitempty"`
+	TrafficSummary    *ServerTrafficSummary `json:"traffic_summary,omitempty"`
+	ContainerCount    int                   `json:"container_count"`
+	RunningContainers int                   `json:"running_containers"`
 }
 
 type clusterAggregation struct {
@@ -1022,10 +1037,44 @@ func mergeHostMetricsPoint(clusterNodeID string, list []store.HostMetric, weight
 		memUsed, memTotal    uint64
 		diskUsed, diskTotal  uint64
 		netRx, netTx         float64
+		netRxBytes, netTxB   uint64
+		netRxPPS, netTxPPS   float64
 		diskR, diskW         float64
 		maxTS                int64
 		gran                 string
 	)
+	type latAgg struct {
+		sum      float64
+		cnt      int
+		hasFail  bool
+		lossSum  float64
+		lossCnt  int
+	}
+	var latCT, latCU, latCM, latBGP latAgg
+	addLat := func(a *latAgg, ms, loss float64) {
+		if ms > 0 {
+			a.sum += ms
+			a.cnt++
+		} else if ms < 0 {
+			a.hasFail = true
+		}
+		if ms != 0 || loss > 0 {
+			a.lossSum += loss
+			a.lossCnt++
+		}
+	}
+	resolveLat := func(a latAgg) (float64, float64) {
+		var ms, loss float64
+		if a.cnt > 0 {
+			ms = round2Val(a.sum / float64(a.cnt))
+		} else if a.hasFail {
+			ms = -1
+		}
+		if a.lossCnt > 0 {
+			loss = round2Val(a.lossSum / float64(a.lossCnt))
+		}
+		return ms, loss
+	}
 	for i, hm := range list {
 		w := 1.0
 		if i < len(weights) && weights[i] > 0 {
@@ -1046,6 +1095,14 @@ func mergeHostMetricsPoint(clusterNodeID string, list []store.HostMetric, weight
 		diskTotal += hm.DiskTotalBytes
 		netRx += hm.NetRxBps
 		netTx += hm.NetTxBps
+		netRxBytes += hm.NetRxBytes
+		netTxB += hm.NetTxBytes
+		netRxPPS += hm.NetRxPPS
+		netTxPPS += hm.NetTxPPS
+		addLat(&latCT, hm.LatencyCTMs, hm.LatencyCTLoss)
+		addLat(&latCU, hm.LatencyCUMs, hm.LatencyCULoss)
+		addLat(&latCM, hm.LatencyCMMs, hm.LatencyCMLoss)
+		addLat(&latBGP, hm.LatencyBGPMs, hm.LatencyBGPLoss)
 		diskR += hm.DiskReadBps
 		diskW += hm.DiskWriteBps
 		if hm.Timestamp > maxTS {
@@ -1058,6 +1115,10 @@ func mergeHostMetricsPoint(clusterNodeID string, list []store.HostMetric, weight
 	if totalW <= 0 {
 		totalW = float64(len(list))
 	}
+	ctMs, ctLoss := resolveLat(latCT)
+	cuMs, cuLoss := resolveLat(latCU)
+	cmMs, cmLoss := resolveLat(latCM)
+	bgpMs, bgpLoss := resolveLat(latBGP)
 	out := store.HostMetric{
 		NodeID:         clusterNodeID,
 		Timestamp:      maxTS,
@@ -1076,6 +1137,18 @@ func mergeHostMetricsPoint(clusterNodeID string, list []store.HostMetric, weight
 		DiskTotalBytes: diskTotal,
 		NetRxBps:       round2Val(netRx),
 		NetTxBps:       round2Val(netTx),
+		NetRxBytes:     netRxBytes,
+		NetTxBytes:     netTxB,
+		NetRxPPS:       round2Val(netRxPPS),
+		NetTxPPS:       round2Val(netTxPPS),
+		LatencyCTMs:    ctMs,
+		LatencyCUMs:    cuMs,
+		LatencyCMMs:    cmMs,
+		LatencyBGPMs:   bgpMs,
+		LatencyCTLoss:  ctLoss,
+		LatencyCULoss:  cuLoss,
+		LatencyCMLoss:  cmLoss,
+		LatencyBGPLoss: bgpLoss,
 		DiskReadBps:    round2Val(diskR),
 		DiskWriteBps:   round2Val(diskW),
 	}

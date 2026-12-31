@@ -329,28 +329,72 @@ type Domain struct {
 	UpdatedAt     int64             `json:"updated_at"`
 }
 
+type NetInterfaceMetric struct {
+	Name      string  `json:"name"`
+	RxBps     float64 `json:"rx_bps"`
+	TxBps     float64 `json:"tx_bps"`
+	RxBytes   uint64  `json:"rx_bytes"`
+	TxBytes   uint64  `json:"tx_bytes"`
+	RxPackets uint64  `json:"rx_packets,omitempty"`
+	TxPackets uint64  `json:"tx_packets,omitempty"`
+	ErrCount  uint64  `json:"err_count,omitempty"`
+	DropCount uint64  `json:"drop_count,omitempty"`
+}
+
 type HostMetric struct {
-	NodeID         string  `json:"node_id"`
-	Timestamp      int64   `json:"ts_sec"`
-	Granularity    string  `json:"granularity"` // 5s | 1m | 5m | 1h
-	CPUPct         float64 `json:"cpu_pct"`
-	CPUUser        float64 `json:"cpu_user"`
-	CPUSys         float64 `json:"cpu_sys"`
-	CPUIOWait      float64 `json:"cpu_iowait"`
-	Load1          float64 `json:"load1"`
-	Load5          float64 `json:"load5"`
-	Load15         float64 `json:"load15"`
-	MemUsedBytes   uint64  `json:"mem_used_bytes"`
-	MemTotalBytes  uint64  `json:"mem_total_bytes"`
-	MemPct         float64 `json:"mem_pct"`
-	SwapPct        float64 `json:"swap_pct"`
-	DiskUsedBytes  uint64  `json:"disk_used_bytes"`
-	DiskTotalBytes uint64  `json:"disk_total_bytes"`
-	DiskPct        float64 `json:"disk_pct"`
-	NetRxBps       float64 `json:"net_rx_bps"`
-	NetTxBps       float64 `json:"net_tx_bps"`
-	DiskReadBps    float64 `json:"disk_read_bps"`
-	DiskWriteBps   float64 `json:"disk_write_bps"`
+	NodeID         string               `json:"node_id"`
+	Timestamp      int64                `json:"ts_sec"`
+	Granularity    string               `json:"granularity"` // 5s | 1m | 5m | 1h
+	CPUPct         float64              `json:"cpu_pct"`
+	CPUUser        float64              `json:"cpu_user"`
+	CPUSys         float64              `json:"cpu_sys"`
+	CPUIOWait      float64              `json:"cpu_iowait"`
+	Load1          float64              `json:"load1"`
+	Load5          float64              `json:"load5"`
+	Load15         float64              `json:"load15"`
+	MemUsedBytes   uint64               `json:"mem_used_bytes"`
+	MemTotalBytes  uint64               `json:"mem_total_bytes"`
+	MemPct         float64              `json:"mem_pct"`
+	SwapPct        float64              `json:"swap_pct"`
+	DiskUsedBytes  uint64               `json:"disk_used_bytes"`
+	DiskTotalBytes uint64               `json:"disk_total_bytes"`
+	DiskPct        float64              `json:"disk_pct"`
+	NetRxBps       float64              `json:"net_rx_bps"`
+	NetTxBps       float64              `json:"net_tx_bps"`
+	NetRxBytes     uint64               `json:"net_rx_bytes"`
+	NetTxBytes     uint64               `json:"net_tx_bytes"`
+	NetRxPPS       float64              `json:"net_rx_pps"`
+	NetTxPPS       float64              `json:"net_tx_pps"`
+	NetInterfaces  []NetInterfaceMetric `json:"net_interfaces,omitempty"`
+	LatencyCTMs    float64              `json:"latency_ct_ms"`
+	LatencyCUMs    float64              `json:"latency_cu_ms"`
+	LatencyCMMs    float64              `json:"latency_cm_ms"`
+	LatencyBGPMs   float64              `json:"latency_bgp_ms"`
+	LatencyCTLoss  float64              `json:"latency_ct_loss"`
+	LatencyCULoss  float64              `json:"latency_cu_loss"`
+	LatencyCMLoss  float64              `json:"latency_cm_loss"`
+	LatencyBGPLoss float64              `json:"latency_bgp_loss"`
+	DiskReadBps    float64              `json:"disk_read_bps"`
+	DiskWriteBps   float64              `json:"disk_write_bps"`
+}
+
+// HostTrafficBucket records accumulated inbound/outbound traffic and peak rates for one server hour.
+type HostTrafficBucket struct {
+	NodeID    string  `json:"node_id"`
+	HourTS    int64   `json:"hour_ts"`
+	RxBytes   uint64  `json:"rx_bytes"`
+	TxBytes   uint64  `json:"tx_bytes"`
+	PeakRxBps float64 `json:"peak_rx_bps"`
+	PeakTxBps float64 `json:"peak_tx_bps"`
+}
+
+// HostTrafficConfig stores optional per-server monthly traffic quota and billing reset settings.
+type HostTrafficConfig struct {
+	NodeID     string `json:"node_id"`
+	QuotaBytes uint64 `json:"quota_bytes"` // 0 means unlimited
+	ResetDay   int    `json:"reset_day"`   // 1..28
+	Direction  string `json:"direction"`   // both | tx | rx | max
+	UpdatedAt  int64  `json:"updated_at"`
 }
 
 type ContainerMetric struct {
@@ -648,16 +692,37 @@ type AIToolTrace struct {
 	DurationMs int64          `json:"duration_ms,omitempty"`
 }
 
+// AIMessageBlock preserves exact chronological ordering of interleaved thinking, text, and tool executions.
+type AIMessageBlock struct {
+	Type    string       `json:"type"` // thinking | text | tool
+	Content string       `json:"content,omitempty"`
+	Tool    *AIToolTrace `json:"tool,omitempty"`
+}
+
+// AIAttachment represents an image or text/config/log file attached to a user message.
+type AIAttachment struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mime_type"`
+	Kind      string `json:"kind"` // image | text
+	Size      int64  `json:"size"`
+	Text      string `json:"text,omitempty"`
+	DataURL   string `json:"data_url,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
 type AIMessage struct {
-	ID        string        `json:"id"`
-	SessionID string        `json:"session_id,omitempty"`
-	Seq       int64         `json:"seq"`
-	Role      string        `json:"role"` // user | assistant
-	Content   string        `json:"content"`
-	Thinking  string        `json:"thinking,omitempty"`
-	Tools     []AIToolTrace `json:"tools,omitempty"`
-	Error     string        `json:"error,omitempty"`
-	Status    string        `json:"status"` // running | done | error | stopped
-	CreatedAt int64         `json:"created_at"`
-	UpdatedAt int64         `json:"updated_at"`
+	ID          string           `json:"id"`
+	SessionID   string           `json:"session_id,omitempty"`
+	Seq         int64            `json:"seq"`
+	Role        string           `json:"role"` // user | assistant
+	Content     string           `json:"content"`
+	Thinking    string           `json:"thinking,omitempty"`
+	Tools       []AIToolTrace    `json:"tools,omitempty"`
+	Blocks      []AIMessageBlock `json:"blocks,omitempty"`
+	Attachments []AIAttachment   `json:"attachments,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	Status      string           `json:"status"` // running | done | error | stopped
+	CreatedAt   int64            `json:"created_at"`
+	UpdatedAt   int64            `json:"updated_at"`
 }

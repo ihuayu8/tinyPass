@@ -118,10 +118,22 @@ func (s *Store) CreateAIMessage(ctx context.Context, m *AIMessage) error {
 			toolsJSON = string(raw)
 		}
 	}
+	blocksJSON := "[]"
+	if len(m.Blocks) > 0 {
+		if raw, err := json.Marshal(m.Blocks); err == nil {
+			blocksJSON = string(raw)
+		}
+	}
+	attachmentsJSON := "[]"
+	if len(m.Attachments) > 0 {
+		if raw, err := json.Marshal(m.Attachments); err == nil {
+			attachmentsJSON = string(raw)
+		}
+	}
 	_, err := s.exec(ctx,
-		`INSERT INTO ai_messages (id, session_id, seq, role, content, thinking, tools_json, error, status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.SessionID, m.Seq, m.Role, m.Content, m.Thinking, toolsJSON, m.Error, m.Status, m.CreatedAt, m.UpdatedAt,
+		`INSERT INTO ai_messages (id, session_id, seq, role, content, thinking, tools_json, blocks_json, attachments_json, error, status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.SessionID, m.Seq, m.Role, m.Content, m.Thinking, toolsJSON, blocksJSON, attachmentsJSON, m.Error, m.Status, m.CreatedAt, m.UpdatedAt,
 	)
 	return err
 }
@@ -134,10 +146,16 @@ func (s *Store) UpdateAIMessage(ctx context.Context, m *AIMessage) error {
 			toolsJSON = string(raw)
 		}
 	}
+	blocksJSON := "[]"
+	if len(m.Blocks) > 0 {
+		if raw, err := json.Marshal(m.Blocks); err == nil {
+			blocksJSON = string(raw)
+		}
+	}
 	_, err := s.exec(ctx,
-		`UPDATE ai_messages SET content = ?, thinking = ?, tools_json = ?, error = ?, status = ?, updated_at = ?
+		`UPDATE ai_messages SET content = ?, thinking = ?, tools_json = ?, blocks_json = ?, error = ?, status = ?, updated_at = ?
 		 WHERE id = ?`,
-		m.Content, m.Thinking, toolsJSON, m.Error, m.Status, time.Now().Unix(), m.ID,
+		m.Content, m.Thinking, toolsJSON, blocksJSON, m.Error, m.Status, time.Now().Unix(), m.ID,
 	)
 	return err
 }
@@ -145,7 +163,7 @@ func (s *Store) UpdateAIMessage(ctx context.Context, m *AIMessage) error {
 // ListAIMessages returns all messages of a session ordered by seq.
 func (s *Store) ListAIMessages(ctx context.Context, sessionID string) ([]AIMessage, error) {
 	rows, err := s.query(ctx,
-		`SELECT id, session_id, seq, role, content, thinking, tools_json, error, status, created_at, updated_at
+		`SELECT id, session_id, seq, role, content, thinking, tools_json, blocks_json, attachments_json, error, status, created_at, updated_at
 		 FROM ai_messages WHERE session_id = ? ORDER BY seq ASC`,
 		sessionID,
 	)
@@ -156,12 +174,18 @@ func (s *Store) ListAIMessages(ctx context.Context, sessionID string) ([]AIMessa
 	out := make([]AIMessage, 0)
 	for rows.Next() {
 		var m AIMessage
-		var toolsJSON string
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Seq, &m.Role, &m.Content, &m.Thinking, &toolsJSON, &m.Error, &m.Status, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		var toolsJSON, blocksJSON, attachmentsJSON string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Seq, &m.Role, &m.Content, &m.Thinking, &toolsJSON, &blocksJSON, &attachmentsJSON, &m.Error, &m.Status, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if toolsJSON != "" && toolsJSON != "[]" {
 			_ = json.Unmarshal([]byte(toolsJSON), &m.Tools)
+		}
+		if blocksJSON != "" && blocksJSON != "[]" {
+			_ = json.Unmarshal([]byte(blocksJSON), &m.Blocks)
+		}
+		if attachmentsJSON != "" && attachmentsJSON != "[]" {
+			_ = json.Unmarshal([]byte(attachmentsJSON), &m.Attachments)
 		}
 		out = append(out, m)
 	}

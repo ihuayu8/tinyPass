@@ -72,14 +72,32 @@ func (r *activeRun) finish() {
 	r.doneOnce.Do(func() { close(r.doneCh) })
 }
 
+func cloneAIMessage(m store.AIMessage) store.AIMessage {
+	cp := m
+	if len(m.Tools) > 0 {
+		cp.Tools = append([]store.AIToolTrace(nil), m.Tools...)
+	}
+	if len(m.Blocks) > 0 {
+		cp.Blocks = make([]store.AIMessageBlock, len(m.Blocks))
+		for i, blk := range m.Blocks {
+			bc := blk
+			if blk.Tool != nil {
+				tc := *blk.Tool
+				bc.Tool = &tc
+			}
+			cp.Blocks[i] = bc
+		}
+	}
+	if len(m.Attachments) > 0 {
+		cp.Attachments = append([]store.AIAttachment(nil), m.Attachments...)
+	}
+	return cp
+}
+
 func (r *activeRun) snapshotMessage() store.AIMessage {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cp := r.message
-	if len(r.message.Tools) > 0 {
-		cp.Tools = append([]store.AIToolTrace(nil), r.message.Tools...)
-	}
-	return cp
+	return cloneAIMessage(r.message)
 }
 
 func (r *activeRun) publish(evt StreamEvent) {
@@ -99,9 +117,35 @@ func (r *activeRun) publish(evt StreamEvent) {
 func applyStreamEvent(m *store.AIMessage, evt StreamEvent) {
 	switch evt.Type {
 	case "delta":
-		m.Content += evt.Content
+		if evt.Content == "" {
+			return
+		}
+		if len(m.Blocks) > 0 && m.Blocks[len(m.Blocks)-1].Type == "text" {
+			m.Blocks[len(m.Blocks)-1].Content += evt.Content
+			m.Content += evt.Content
+		} else {
+			if m.Content != "" && !strings.HasSuffix(m.Content, "\n") {
+				m.Content += "\n\n"
+			}
+			m.Content += evt.Content
+			m.Blocks = append(m.Blocks, store.AIMessageBlock{
+				Type:    "text",
+				Content: evt.Content,
+			})
+		}
 	case "thinking":
+		if evt.Content == "" {
+			return
+		}
 		m.Thinking += evt.Content
+		if len(m.Blocks) > 0 && m.Blocks[len(m.Blocks)-1].Type == "thinking" {
+			m.Blocks[len(m.Blocks)-1].Content += evt.Content
+		} else {
+			m.Blocks = append(m.Blocks, store.AIMessageBlock{
+				Type:    "thinking",
+				Content: evt.Content,
+			})
+		}
 	case "tool_start":
 		id := evt.ToolID
 		if id == "" {
@@ -114,11 +158,17 @@ func applyStreamEvent(m *store.AIMessage, evt StreamEvent) {
 				args[k] = v
 			}
 		}
-		m.Tools = append(m.Tools, store.AIToolTrace{
+		trace := store.AIToolTrace{
 			ID:        id,
 			Name:      evt.ToolName,
 			Arguments: args,
 			Status:    "running",
+		}
+		m.Tools = append(m.Tools, trace)
+		traceCopy := trace
+		m.Blocks = append(m.Blocks, store.AIMessageBlock{
+			Type: "tool",
+			Tool: &traceCopy,
 		})
 	case "tool_result":
 		status := "success"
@@ -136,12 +186,31 @@ func applyStreamEvent(m *store.AIMessage, evt StreamEvent) {
 			}
 		}
 		if !matched {
-			// Fall back to the most recent still-running tool entry.
 			for i := len(m.Tools) - 1; i >= 0; i-- {
 				if m.Tools[i].Status == "running" {
 					m.Tools[i].Result = evt.Result
 					m.Tools[i].Status = status
 					m.Tools[i].DurationMs = evt.DurationMs
+					break
+				}
+			}
+		}
+		blockMatched := false
+		for i := range m.Blocks {
+			if m.Blocks[i].Type == "tool" && m.Blocks[i].Tool != nil && evt.ToolID != "" && m.Blocks[i].Tool.ID == evt.ToolID {
+				m.Blocks[i].Tool.Result = evt.Result
+				m.Blocks[i].Tool.Status = status
+				m.Blocks[i].Tool.DurationMs = evt.DurationMs
+				blockMatched = true
+				break
+			}
+		}
+		if !blockMatched {
+			for i := len(m.Blocks) - 1; i >= 0; i-- {
+				if m.Blocks[i].Type == "tool" && m.Blocks[i].Tool != nil && m.Blocks[i].Tool.Status == "running" {
+					m.Blocks[i].Tool.Result = evt.Result
+					m.Blocks[i].Tool.Status = status
+					m.Blocks[i].Tool.DurationMs = evt.DurationMs
 					break
 				}
 			}
@@ -228,7 +297,7 @@ func (s *Service) GetSession(ctx context.Context, u *store.User, id string) (*Se
 	detail := &SessionDetail{Session: *sess, Messages: msgs}
 	if run := s.getRun(id); run != nil {
 		run.mu.Lock()
-		live := run.message
+		live := cloneAIMessage(run.message)
 		cursor := run.nextSeq
 		running := !run.done
 		run.mu.Unlock()
@@ -275,16 +344,20 @@ func (s *Service) DeleteSession(ctx context.Context, u *store.User, id string) e
 	return s.store.DeleteAISession(ctx, id, u.ID)
 }
 
-// StartSessionMessage persists the user message, creates the assistant message
+// StartSessionMessage persists the user message (with optional attachments), creates the assistant message
 // and starts a background task that is independent of the HTTP request/connection.
-func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessionID, content string, page PageContext) (*SessionSendResult, error) {
+func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessionID, content string, attachments []store.AIAttachment, page PageContext) (*SessionSendResult, error) {
 	cfg := s.LoadConfig(ctx)
 	if cfg.BaseURL == "" || cfg.Model == "" || (cfg.APIKey == "" && cfg.Provider != "ollama") {
 		return nil, ErrAIConfigMissing
 	}
+	cleanAtts, err := ValidateAttachments(attachments)
+	if err != nil {
+		return nil, err
+	}
 	content = strings.TrimSpace(content)
-	if content == "" {
-		return nil, errors.New("消息内容不能为空")
+	if content == "" && len(cleanAtts) == 0 {
+		return nil, errors.New("消息内容或附件不能同时为空")
 	}
 
 	sess, err := s.store.GetAISession(ctx, sessionID)
@@ -303,7 +376,11 @@ func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessio
 
 	title := sess.Title
 	if strings.TrimSpace(title) == "" {
-		title = truncateTitle(content, 48)
+		if content != "" {
+			title = truncateTitle(content, 48)
+		} else if len(cleanAtts) > 0 {
+			title = truncateTitle("[附件] "+cleanAtts[0].Name, 48)
+		}
 	}
 	rawCtx, _ := json.Marshal(page)
 	if err := s.store.UpdateAISessionMeta(ctx, sessionID, title, string(rawCtx)); err != nil {
@@ -313,16 +390,17 @@ func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessio
 	sess.ContextJSON = string(rawCtx)
 
 	userMsg := &store.AIMessage{
-		SessionID: sessionID,
-		Role:      "user",
-		Content:   content,
-		Status:    "done",
+		SessionID:   sessionID,
+		Role:        "user",
+		Content:     content,
+		Attachments: cleanAtts,
+		Status:      "done",
 	}
 	if err := s.store.CreateAIMessage(ctx, userMsg); err != nil {
 		return nil, err
 	}
 
-	// Build conversation history from persisted messages (including the new prompt).
+	// Build conversation history from persisted messages (including the new prompt & attachments).
 	history, err := s.store.ListAIMessages(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -332,10 +410,14 @@ func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessio
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
 		}
-		if strings.TrimSpace(m.Content) == "" {
+		if strings.TrimSpace(m.Content) == "" && len(m.Attachments) == 0 {
 			continue
 		}
-		chatHistory = append(chatHistory, ChatMessage{Role: m.Role, Content: m.Content})
+		chatHistory = append(chatHistory, ChatMessage{
+			Role:        m.Role,
+			Content:     m.Content,
+			Attachments: m.Attachments,
+		})
 	}
 	if len(chatHistory) > 20 {
 		chatHistory = chatHistory[len(chatHistory)-20:]
@@ -418,10 +500,7 @@ func (s *Service) executeRun(run *activeRun, u *store.User, cfg Config, page Pag
 		status = "error"
 		run.message.Status = status
 	}
-	finalMsg := run.message
-	if len(finalMsg.Tools) > 0 {
-		finalMsg.Tools = append([]store.AIToolTrace(nil), finalMsg.Tools...)
-	}
+	finalMsg := cloneAIMessage(run.message)
 	run.mu.Unlock()
 	s.persistMessage(&finalMsg)
 	_ = s.store.TouchAISession(context.Background(), run.sessionID)

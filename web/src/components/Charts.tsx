@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { formatTimeShort } from '@/lib/utils'
+import { formatBytes, formatHourShort, formatMonthDay, formatTimeShort } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 
 export interface SeriesConfig {
@@ -27,6 +27,8 @@ interface TelemetryAreaChartProps {
   yDomain?: [number | 'auto', number | 'auto']
   yUnit?: string
   valueFormatter?: (v: number) => string
+  connectNulls?: boolean
+  emptyText?: string
 }
 
 export function TelemetryAreaChart({
@@ -36,6 +38,8 @@ export function TelemetryAreaChart({
   yDomain,
   yUnit = '',
   valueFormatter,
+  connectNulls = false,
+  emptyText,
 }: TelemetryAreaChartProps) {
   const { t } = useI18n()
 
@@ -45,7 +49,7 @@ export function TelemetryAreaChart({
         style={{ height }}
         className="flex items-center justify-center rounded-lg border border-dashed border-border/70 text-xs text-muted-foreground font-mono"
       >
-        {t('mon.chartCollecting')}
+        {emptyText || t('mon.chartCollecting')}
       </div>
     )
   }
@@ -91,7 +95,10 @@ export function TelemetryAreaChart({
             labelFormatter={(v) => formatTimeShort(Number(v))}
             formatter={(value: any, name: string) => {
               const cfg = series.find((s) => s.label === name || s.key === name)
-              const num = Number(value ?? 0)
+              if (value === null || value === undefined) {
+                return ['—', cfg?.label ?? name]
+              }
+              const num = Number(value)
               const formatted = valueFormatter ? valueFormatter(num) : `${num.toFixed(1)}${cfg?.unit ?? yUnit}`
               return [formatted, cfg?.label ?? name]
             }}
@@ -105,11 +112,98 @@ export function TelemetryAreaChart({
               stroke={s.color}
               strokeWidth={1.75}
               fill={`url(#grad-${s.key})`}
+              connectNulls={connectNulls}
               dot={data.length <= 1 ? { r: 3, strokeWidth: 1.5 } : false}
               isAnimationActive={false}
             />
           ))}
         </AreaChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function TrafficVolumeChart({
+  data,
+  mode,
+  height = 220,
+}: {
+  data: { ts: number; rx_bytes: number; tx_bytes: number }[]
+  mode: 'hourly' | 'daily'
+  height?: number
+}) {
+  const { lang } = useI18n()
+
+  if (!data || data.length === 0) {
+    return (
+      <div
+        style={{ height }}
+        className="flex items-center justify-center rounded-lg border border-dashed border-border/70 text-xs text-muted-foreground font-mono"
+      >
+        {lang === 'zh' ? '正在累计流量统计数据...' : 'Accumulating traffic volume statistics...'}
+      </div>
+    )
+  }
+
+  const fmtTick = (ts: number) => (mode === 'hourly' ? formatHourShort(ts) : formatMonthDay(ts))
+
+  return (
+    <div style={{ width: '100%', height }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data} margin={{ top: 8, right: 16, left: -2, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="rgba(161,161,170,0.12)" vertical={false} />
+          <XAxis
+            dataKey="ts"
+            tickFormatter={(v) => fmtTick(Number(v))}
+            tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'JetBrains Mono' }}
+            axisLine={false}
+            tickLine={false}
+            minTickGap={24}
+          />
+          <YAxis
+            tickFormatter={(v) => formatBytes(Number(v), 0)}
+            tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'JetBrains Mono' }}
+            axisLine={false}
+            tickLine={false}
+            width={72}
+          />
+          <Tooltip
+            contentStyle={{
+              backgroundColor: 'var(--popover)',
+              border: '1px solid var(--border)',
+              borderRadius: '8px',
+              fontSize: '11px',
+              fontFamily: 'JetBrains Mono',
+              boxShadow: '0 10px 30px rgba(0,0,0,0.35)',
+            }}
+            labelFormatter={(v) => {
+              const d = new Date(Number(v) * 1000)
+              return mode === 'hourly'
+                ? `${formatMonthDay(Number(v))} ${formatHourShort(Number(v))}`
+                : d.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', {
+                    year: 'numeric',
+                    month: '2-digit',
+                    day: '2-digit',
+                  })
+            }}
+            formatter={(value: any, name: string) => [formatBytes(Number(value ?? 0), 2), name]}
+          />
+          <Bar
+            dataKey="rx_bytes"
+            name={lang === 'zh' ? '入站流量 (Rx)' : 'Inbound (Rx)'}
+            stackId="traffic"
+            fill="#10b981"
+            isAnimationActive={false}
+          />
+          <Bar
+            dataKey="tx_bytes"
+            name={lang === 'zh' ? '出站流量 (Tx)' : 'Outbound (Tx)'}
+            stackId="traffic"
+            fill="#38bdf8"
+            radius={[3, 3, 0, 0]}
+            isAnimationActive={false}
+          />
+        </BarChart>
       </ResponsiveContainer>
     </div>
   )

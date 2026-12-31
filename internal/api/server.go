@@ -377,6 +377,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/monitoring/stream", s.handleMonitoringStream)
 			r.Get("/monitoring/servers", s.handleListMonitorServers)
 			r.Get("/monitoring/servers/{serverId}", s.handleGetMonitorServer)
+			r.Put("/monitoring/servers/{serverId}/traffic-config", s.handleUpdateServerTrafficConfig)
 			r.Get("/monitoring/services", s.handleServiceMonitoring)
 			r.Get("/monitoring/control-plane", s.handleControlPlaneMonitoring)
 			r.Get("/monitoring/hosts/{nodeId}", s.handleHostMetrics)

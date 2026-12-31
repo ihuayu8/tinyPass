@@ -95,7 +95,7 @@ function AppRoutes() {
             <Route path="/migrate" element={<MigratePage />} />
             <Route path="/services/:id" element={<ServiceDetailPage canDiagnose={canDiagnose} />} />
             <Route path="/monitoring" element={<MonitoringPage />} />
-            <Route path="/monitoring/servers/:serverId" element={<ServerMonitoringDetailPage />} />
+            <Route path="/monitoring/servers/:serverId" element={<ServerMonitoringDetailPage isAdmin={canDiagnose} />} />
             <Route path="/alerts" element={<AlertsPage />} />
             <Route path="/registries" element={<RegistriesPage />} />
             <Route path="/users" element={<UsersPage />} />

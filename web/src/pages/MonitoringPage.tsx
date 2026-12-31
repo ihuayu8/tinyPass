@@ -36,7 +36,7 @@ import {
   type ServiceMonitorGroup,
   type ServiceMonitorSummary,
 } from '@/lib/api'
-import { cn, formatBytes, formatRate, formatRelativeTime, formatUptime } from '@/lib/utils'
+import { cn, formatBytes, formatLatency, formatRate, formatRelativeTime, formatUptime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import {
   Badge,
@@ -470,7 +470,7 @@ export function MonitoringPage() {
             <Card>
               <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
                 <CardTitle className="text-xs text-muted-foreground">
-                  {lang === 'zh' ? '磁盘与总网络带宽' : 'Disk & Network I/O'}
+                  {lang === 'zh' ? '磁盘与全局流量' : 'Disk & Fleet Traffic'}
                 </CardTitle>
                 <HardDrive className="h-4 w-4 text-amber-400" />
               </CardHeader>
@@ -483,6 +483,16 @@ export function MonitoringPage() {
                 <div className="flex justify-between text-[11px] text-muted-foreground pt-0.5">
                   <span>↓ {formatRate(serverSummary?.total_net_rx_bps)}</span>
                   <span>↑ {formatRate(serverSummary?.total_net_tx_bps)}</span>
+                </div>
+                <div className="flex justify-between text-[10px] text-muted-foreground">
+                  <span>
+                    {lang === 'zh' ? '今日' : 'Today'}{' '}
+                    {formatBytes((serverSummary?.today_rx_bytes ?? 0) + (serverSummary?.today_tx_bytes ?? 0))}
+                  </span>
+                  <span>
+                    {lang === 'zh' ? '本周期' : 'Cycle'}{' '}
+                    {formatBytes((serverSummary?.cycle_rx_bytes ?? 0) + (serverSummary?.cycle_tx_bytes ?? 0))}
+                  </span>
                 </div>
               </CardContent>
             </Card>
@@ -565,10 +575,11 @@ export function MonitoringPage() {
                     <TableRow>
                       <TableHead>{lang === 'zh' ? '服务器（集群名-节点名）' : 'Server'}</TableHead>
                       <TableHead>{lang === 'zh' ? '状态 / Agent' : 'Status / Agent'}</TableHead>
-                      <TableHead className="w-36">CPU</TableHead>
-                      <TableHead className="w-44">{lang === 'zh' ? '内存' : 'Memory'}</TableHead>
-                      <TableHead className="w-36">{lang === 'zh' ? '磁盘' : 'Disk'}</TableHead>
-                      <TableHead className="text-right">{lang === 'zh' ? '网络 I/O' : 'Network'}</TableHead>
+                      <TableHead className="w-32">CPU</TableHead>
+                      <TableHead className="w-40">{lang === 'zh' ? '内存' : 'Memory'}</TableHead>
+                      <TableHead className="w-32">{lang === 'zh' ? '磁盘' : 'Disk'}</TableHead>
+                      <TableHead>{lang === 'zh' ? '网络延迟 (电/联/移/BGP)' : 'Latency (CT/CU/CM/BGP)'}</TableHead>
+                      <TableHead className="text-right">{lang === 'zh' ? '带宽 / 流量' : 'Bandwidth / Traffic'}</TableHead>
                       <TableHead className="text-right">{lang === 'zh' ? '容器' : 'Containers'}</TableHead>
                       <TableHead className="text-right">{t('common.action')}</TableHead>
                     </TableRow>
@@ -683,11 +694,82 @@ export function MonitoringPage() {
                             )}
                           </TableCell>
 
+                          <TableCell className="font-mono text-[10px] tabular-nums">
+                            {m &&
+                            ((m.latency_ct_ms ?? 0) !== 0 ||
+                              (m.latency_cu_ms ?? 0) !== 0 ||
+                              (m.latency_cm_ms ?? 0) !== 0 ||
+                              (m.latency_bgp_ms ?? 0) !== 0) ? (
+                              <div className="grid grid-cols-2 gap-x-2.5 gap-y-0.5 whitespace-nowrap">
+                                {[
+                                  {
+                                    tag: lang === 'zh' ? '电' : 'CT',
+                                    val: m.latency_ct_ms ?? 0,
+                                    host: 'gd-ct-dualstack.ip.zstaticcdn.com',
+                                  },
+                                  {
+                                    tag: lang === 'zh' ? '联' : 'CU',
+                                    val: m.latency_cu_ms ?? 0,
+                                    host: 'gd-cu-dualstack.ip.zstaticcdn.com',
+                                  },
+                                  {
+                                    tag: lang === 'zh' ? '移' : 'CM',
+                                    val: m.latency_cm_ms ?? 0,
+                                    host: 'gd-cm-dualstack.ip.zstaticcdn.com',
+                                  },
+                                  {
+                                    tag: 'BGP',
+                                    val: m.latency_bgp_ms ?? 0,
+                                    host: 'lf3-ips.zstaticcdn.com',
+                                  },
+                                ].map((item) => (
+                                  <div key={item.tag} title={`${item.tag}: ${item.host}`} className="flex items-center gap-1">
+                                    <span className="text-muted-foreground">{item.tag}</span>
+                                    <span
+                                      className={
+                                        item.val < 0
+                                          ? 'text-rose-400'
+                                          : item.val === 0
+                                            ? 'text-muted-foreground'
+                                            : item.val < 80
+                                              ? 'text-emerald-400'
+                                              : item.val < 180
+                                                ? 'text-amber-400'
+                                                : 'text-rose-400'
+                                      }
+                                    >
+                                      {item.val < 0
+                                        ? lang === 'zh'
+                                          ? '超时'
+                                          : 'err'
+                                        : item.val === 0
+                                          ? '—'
+                                          : `${item.val < 10 ? item.val.toFixed(1) : item.val.toFixed(0)}ms`}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-muted-foreground" title={formatLatency(0, lang)}>—</span>
+                            )}
+                          </TableCell>
+
                           <TableCell className="text-right font-mono text-[11px] tabular-nums text-muted-foreground">
                             {m ? (
-                              <div>
-                                <div>↓ {formatRate(m.net_rx_bps)}</div>
-                                <div>↑ {formatRate(m.net_tx_bps)}</div>
+                              <div className="space-y-0.5">
+                                <div>
+                                  <span className="text-emerald-400">↓ {formatRate(m.net_rx_bps)}</span>
+                                </div>
+                                <div>
+                                  <span className="text-sky-400">↑ {formatRate(m.net_tx_bps)}</span>
+                                </div>
+                                {srv.traffic_summary && (
+                                  <div className="text-[10px] text-muted-foreground/90">
+                                    {srv.traffic_summary.quota_bytes > 0
+                                      ? `${formatBytes(srv.traffic_summary.cycle_used_bytes, 1)} / ${formatBytes(srv.traffic_summary.quota_bytes, 0)} (${srv.traffic_summary.used_pct.toFixed(0)}%)`
+                                      : `${lang === 'zh' ? '今' : 'Day'} ${formatBytes(srv.traffic_summary.today_rx_bytes + srv.traffic_summary.today_tx_bytes, 1)}`}
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               '—'

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 type NodeCollector struct {
 	docker        *docker.Client
 	publicIP      publicIPCache
+	latency       *latencyProber
 	hostPrivateMu sync.Mutex
 	hostPrivateIP string
 	hostPrivTried bool
@@ -32,11 +34,20 @@ type NodeCollector struct {
 	prevNetTime  time.Time
 	prevNetRx    uint64
 	prevNetTx    uint64
+	prevNetRxPkt uint64
+	prevNetTxPkt uint64
+	prevNICs     map[string]nicIOCounters
 	prevDiskTime time.Time
 	prevDiskRead uint64
 	prevDiskWr   uint64
 
 	prevContainer map[string]containerIOCounters
+}
+
+type nicIOCounters struct {
+	ts      time.Time
+	rxBytes uint64
+	txBytes uint64
 }
 
 type containerIOCounters struct {
@@ -52,6 +63,8 @@ type containerIOCounters struct {
 func NewNodeCollector(dockerClient *docker.Client) *NodeCollector {
 	return &NodeCollector{
 		docker:        dockerClient,
+		latency:       newLatencyProber(),
+		prevNICs:      make(map[string]nicIOCounters),
 		prevContainer: make(map[string]containerIOCounters),
 	}
 }
@@ -177,16 +190,113 @@ func (nc *NodeCollector) CollectHost(ctx context.Context, nodeID string) store.H
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 
-	if ioCounters, err := gnet.IOCountersWithContext(ctx, false); err == nil && len(ioCounters) > 0 {
-		rx, tx := ioCounters[0].BytesRecv, ioCounters[0].BytesSent
-		if !nc.prevNetTime.IsZero() {
-			dt := now.Sub(nc.prevNetTime).Seconds()
-			if dt > 0 && rx >= nc.prevNetRx && tx >= nc.prevNetTx {
-				m.NetRxBps = round2(float64(rx-nc.prevNetRx) / dt)
-				m.NetTxBps = round2(float64(tx-nc.prevNetTx) / dt)
+	if nicCounters, err := gnet.IOCountersWithContext(ctx, true); err == nil && len(nicCounters) > 0 {
+		selected := make([]gnet.IOCountersStat, 0, len(nicCounters))
+		fallbackNonLoop := make([]gnet.IOCountersStat, 0, len(nicCounters))
+		for _, ic := range nicCounters {
+			low := strings.ToLower(strings.TrimSpace(ic.Name))
+			if low == "" || low == "lo" || strings.HasPrefix(low, "lo0") || strings.Contains(low, "loopback") {
+				continue
+			}
+			fallbackNonLoop = append(fallbackNonLoop, ic)
+			if !isVirtualOrLoopbackNIC(ic.Name) {
+				selected = append(selected, ic)
 			}
 		}
-		nc.prevNetRx, nc.prevNetTx, nc.prevNetTime = rx, tx, now
+		if len(selected) == 0 {
+			selected = fallbackNonLoop
+		}
+
+		var totalRx, totalTx, totalRxPkt, totalTxPkt uint64
+		ifaces := make([]store.NetInterfaceMetric, 0, len(selected))
+		seenNIC := make(map[string]struct{}, len(selected))
+		for _, ic := range selected {
+			seenNIC[ic.Name] = struct{}{}
+			totalRx += ic.BytesRecv
+			totalTx += ic.BytesSent
+			totalRxPkt += ic.PacketsRecv
+			totalTxPkt += ic.PacketsSent
+
+			ifaceMetric := store.NetInterfaceMetric{
+				Name:      ic.Name,
+				RxBytes:   ic.BytesRecv,
+				TxBytes:   ic.BytesSent,
+				RxPackets: ic.PacketsRecv,
+				TxPackets: ic.PacketsSent,
+				ErrCount:  ic.Errin + ic.Errout,
+				DropCount: ic.Dropin + ic.Dropout,
+			}
+			if prev, ok := nc.prevNICs[ic.Name]; ok {
+				dt := now.Sub(prev.ts).Seconds()
+				if dt > 0 {
+					if ic.BytesRecv >= prev.rxBytes {
+						ifaceMetric.RxBps = round2(float64(ic.BytesRecv-prev.rxBytes) / dt)
+					}
+					if ic.BytesSent >= prev.txBytes {
+						ifaceMetric.TxBps = round2(float64(ic.BytesSent-prev.txBytes) / dt)
+					}
+				}
+			}
+			nc.prevNICs[ic.Name] = nicIOCounters{ts: now, rxBytes: ic.BytesRecv, txBytes: ic.BytesSent}
+			// Keep interfaces that have traffic or are primary NICs
+			if ic.BytesRecv > 0 || ic.BytesSent > 0 || len(selected) <= 4 {
+				ifaces = append(ifaces, ifaceMetric)
+			}
+		}
+		for name := range nc.prevNICs {
+			if _, ok := seenNIC[name]; !ok {
+				delete(nc.prevNICs, name)
+			}
+		}
+		sort.SliceStable(ifaces, func(i, j int) bool {
+			ti := ifaces[i].RxBytes + ifaces[i].TxBytes
+			tj := ifaces[j].RxBytes + ifaces[j].TxBytes
+			if ti != tj {
+				return ti > tj
+			}
+			return ifaces[i].Name < ifaces[j].Name
+		})
+		if len(ifaces) > 12 {
+			ifaces = ifaces[:12]
+		}
+		m.NetRxBytes = totalRx
+		m.NetTxBytes = totalTx
+		m.NetInterfaces = ifaces
+
+		if !nc.prevNetTime.IsZero() {
+			dt := now.Sub(nc.prevNetTime).Seconds()
+			if dt > 0 {
+				if totalRx >= nc.prevNetRx {
+					m.NetRxBps = round2(float64(totalRx-nc.prevNetRx) / dt)
+				}
+				if totalTx >= nc.prevNetTx {
+					m.NetTxBps = round2(float64(totalTx-nc.prevNetTx) / dt)
+				}
+				if totalRxPkt >= nc.prevNetRxPkt {
+					m.NetRxPPS = round2(float64(totalRxPkt-nc.prevNetRxPkt) / dt)
+				}
+				if totalTxPkt >= nc.prevNetTxPkt {
+					m.NetTxPPS = round2(float64(totalTxPkt-nc.prevNetTxPkt) / dt)
+				}
+			}
+		}
+		nc.prevNetRx, nc.prevNetTx = totalRx, totalTx
+		nc.prevNetRxPkt, nc.prevNetTxPkt = totalRxPkt, totalTxPkt
+		nc.prevNetTime = now
+	}
+
+	// Attach non-blocking 4-line carrier/BGP network latency measurements.
+	if nc.latency != nil {
+		nc.latency.maybeTriggerAsync()
+		lat := nc.latency.snapshot()
+		m.LatencyCTMs = lat.CTMs
+		m.LatencyCUMs = lat.CUMs
+		m.LatencyCMMs = lat.CMMs
+		m.LatencyBGPMs = lat.BGPMs
+		m.LatencyCTLoss = lat.CTLoss
+		m.LatencyCULoss = lat.CULoss
+		m.LatencyCMLoss = lat.CMLoss
+		m.LatencyBGPLoss = lat.BGPLoss
 	}
 
 	if dCounters, err := disk.IOCountersWithContext(ctx); err == nil {

@@ -28,6 +28,41 @@ export function formatRate(bps: number | undefined | null): string {
   return `${formatBytes(bps, 1)}/s`
 }
 
+export function formatBitsRate(bytesPerSec: number | undefined | null): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return '0 bps'
+  const bits = bytesPerSec * 8
+  const k = 1000
+  const units = ['bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps']
+  const i = Math.min(Math.floor(Math.log(bits) / Math.log(k)), units.length - 1)
+  return `${(bits / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+export function formatLatency(ms: number | undefined | null, lang: 'zh' | 'en' = 'zh'): string {
+  if (ms === undefined || ms === null || ms === 0) return '—'
+  if (ms < 0) return lang === 'zh' ? '超时' : 'Timeout'
+  if (ms < 10) return `${ms.toFixed(2)} ms`
+  return `${ms.toFixed(1)} ms`
+}
+
+export function formatPPS(pps: number | undefined | null): string {
+  if (!pps || pps <= 0) return '0 pps'
+  if (pps >= 1_000_000) return `${(pps / 1_000_000).toFixed(1)}M pps`
+  if (pps >= 1_000) return `${(pps / 1_000).toFixed(1)}K pps`
+  return `${pps.toFixed(0)} pps`
+}
+
+export function formatHourShort(tsSec: number): string {
+  if (!tsSec) return '—'
+  const d = new Date(tsSec * 1000)
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+export function formatMonthDay(tsSec: number): string {
+  if (!tsSec) return '—'
+  const d = new Date(tsSec * 1000)
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
 export function formatUptime(sec: number | undefined | null, lang: 'zh' | 'en' = 'zh'): string {
   if (!sec || sec <= 0) return '—'
   const d = Math.floor(sec / 86400)
