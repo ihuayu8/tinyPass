@@ -1410,6 +1410,153 @@ func (h *Hub) RestoreServiceVolumes(ctx context.Context, svc *store.Service, hel
 	return nil
 }
 
+// BackupDatabase streams a gzipped logical dump of a managed database on local or remote node to dst.
+func (h *Hub) BackupDatabase(ctx context.Context, svc *store.Service, dst io.Writer) error {
+	if svc == nil {
+		return errors.New("service is required")
+	}
+	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
+		return h.localExec.BackupDatabase(ctx, svc, dst)
+	}
+	res, err := h.callAgent(ctx, svc.NodeID, MsgBackupDatabase, BackupDatabasePayload{Service: *svc})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return errors.New("目标节点 Agent 版本较旧，暂不支持远端数据库备份；请先在「服务器集群」执行一键更新版本")
+		}
+		return err
+	}
+	var out BackupDatabaseResult
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		return fmt.Errorf("decode remote database backup: %w", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(out.ArchiveBase64)
+	if err != nil {
+		return fmt.Errorf("decode remote database archive: %w", err)
+	}
+	_, err = dst.Write(raw)
+	return err
+}
+
+// RestoreDatabase restores a gzipped logical dump to a managed database on local or remote node.
+func (h *Hub) RestoreDatabase(ctx context.Context, svc *store.Service, archivePath string) error {
+	if svc == nil {
+		return errors.New("service is required")
+	}
+	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
+		return h.localExec.RestoreDatabase(ctx, svc, archivePath)
+	}
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		return err
+	}
+	if info.Size() > maxRemoteVolumeArchiveBytes {
+		return fmt.Errorf("远端数据库恢复文件体积 (%d MB) 超过单次传输上限 (42 MB)", info.Size()/(1024*1024))
+	}
+	raw, err := os.ReadFile(archivePath)
+	if err != nil {
+		return err
+	}
+	_, err = h.callAgent(ctx, svc.NodeID, MsgRestoreDatabase, RestoreDatabasePayload{
+		Service:       *svc,
+		ArchiveBase64: base64.StdEncoding.EncodeToString(raw),
+	})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return errors.New("目标节点 Agent 版本较旧，暂不支持远端数据库恢复；请先在「服务器集群」执行一键更新版本")
+		}
+		return err
+	}
+	return nil
+}
+
+// RunCronJob executes a business cron job on either the local node or a remote Agent node.
+func (h *Hub) RunCronJob(ctx context.Context, nodeID string, req docker.CronExecRequest) (*docker.CronExecResult, error) {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return h.localExec.RunCronJob(ctx, req)
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgRunCronJob, RunCronJobPayload{Request: req})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return nil, errors.New("目标节点 Agent 版本较旧，暂不支持远端定时任务；请先在「服务器集群」执行一键更新版本")
+		}
+		return nil, err
+	}
+	var out docker.CronExecResult
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		return nil, fmt.Errorf("decode remote cron result: %w", err)
+	}
+	return &out, nil
+}
+
+// ListDockerResources returns images, volumes, and networks on the local or remote node.
+func (h *Hub) ListDockerResources(ctx context.Context, nodeID string) (*docker.DockerResourcesSnapshot, error) {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return h.localExec.Client().ListDockerResources(ctx)
+	}
+	res, err := h.callAgent(ctx, nodeID, MsgDockerResources, map[string]any{})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return nil, errors.New("目标节点 Agent 版本较旧，暂不支持 Docker 资源浏览；请先在「服务器集群」执行一键更新版本")
+		}
+		return nil, err
+	}
+	var snap docker.DockerResourcesSnapshot
+	if err := json.Unmarshal(res.Data, &snap); err != nil {
+		return nil, fmt.Errorf("decode remote docker resources: %w", err)
+	}
+	return &snap, nil
+}
+
+// RemoveDockerResource deletes an individual image, volume, or network on the local or remote node.
+func (h *Hub) RemoveDockerResource(ctx context.Context, nodeID, kind, resourceID string, force bool) error {
+	if nodeID == "" || nodeID == h.localNodeID {
+		return h.localExec.Client().RemoveDockerResource(ctx, kind, resourceID, force)
+	}
+	_, err := h.callAgent(ctx, nodeID, MsgDockerRemoveRes, DockerRemoveResourcePayload{
+		Kind:  kind,
+		ID:    resourceID,
+		Force: force,
+	})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return errors.New("目标节点 Agent 版本较旧，暂不支持删除 Docker 资源；请先在「服务器集群」执行一键更新版本")
+		}
+		return err
+	}
+	return nil
+}
+
+// ManageServiceFiles lists/reads/writes/deletes files inside a service container on local or remote node.
+func (h *Hub) ManageServiceFiles(ctx context.Context, svc *store.Service, req docker.ServiceFileRequest) (*docker.ServiceFileResponse, error) {
+	if svc == nil {
+		return nil, errors.New("service is required")
+	}
+	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
+		return h.localExec.ManageServiceFiles(ctx, svc, req)
+	}
+	res, err := h.callAgent(ctx, svc.NodeID, MsgServiceFiles, ServiceFilesPayload{
+		Service: *svc,
+		Request: req,
+	})
+	if err != nil {
+		var unsup *AgentUnsupportedCommandError
+		if errors.As(err, &unsup) {
+			return nil, errors.New("目标节点 Agent 版本较旧，暂不支持远端在线文件管理；请先在「服务器集群」执行一键更新版本")
+		}
+		return nil, err
+	}
+	var out docker.ServiceFileResponse
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		return nil, fmt.Errorf("decode remote file response: %w", err)
+	}
+	return &out, nil
+}
+
 type localTLSRetrier interface {
 	RetryHostCertificates(hosts []string)
 	RetryPendingCertificates()
@@ -1606,6 +1753,15 @@ func (h *Hub) buildNodeRoutePayload(ctx context.Context, nodeID string, retryHos
 			HTTPSEnabled:  d.HTTPSEnabled,
 			ForceHTTPS:    d.ForceHTTPS,
 			CustomHeaders: d.CustomHeaders,
+			CustomCertPEM: d.CustomCertPEM,
+			CustomKeyPEM:  d.CustomKeyPEM,
+			BasicAuthUser: d.BasicAuthUser,
+			BasicAuthPass: d.BasicAuthPass,
+			IPAllowlist:   d.IPAllowlist,
+			IPDenylist:    d.IPDenylist,
+			RateLimitRPS:  d.RateLimitRPS,
+			RedirectURL:   d.RedirectURL,
+			RedirectCode:  d.RedirectCode,
 		}
 		svCopy := sv
 		spec.Service = &svCopy
@@ -1656,6 +1812,15 @@ func (h *Hub) buildNodeRoutePayload(ctx context.Context, nodeID string, retryHos
 					HTTPSEnabled:  d.HTTPSEnabled,
 					ForceHTTPS:    d.ForceHTTPS,
 					CustomHeaders: d.CustomHeaders,
+					CustomCertPEM: d.CustomCertPEM,
+					CustomKeyPEM:  d.CustomKeyPEM,
+					BasicAuthUser: d.BasicAuthUser,
+					BasicAuthPass: d.BasicAuthPass,
+					IPAllowlist:   d.IPAllowlist,
+					IPDenylist:    d.IPDenylist,
+					RateLimitRPS:  d.RateLimitRPS,
+					RedirectURL:   d.RedirectURL,
+					RedirectCode:  d.RedirectCode,
 				}
 				svCopy := sv
 				spec.Service = &svCopy
@@ -1679,11 +1844,16 @@ func (h *Hub) buildNodeRoutePayload(ctx context.Context, nodeID string, retryHos
 	}
 	if h.store != nil {
 		settings := h.store.GetAllSettings(ctx)
-		if settings["acme_email"] != "" || settings["dns01_provider"] != "" || settings["cf_api_token"] != "" {
+		if settings["acme_email"] != "" || settings["dns01_provider"] != "" ||
+			settings["cf_api_token"] != "" || settings["aliyun_access_key_id"] != "" || settings["tencent_secret_id"] != "" {
 			payload.ACME = &ACMEConfigPayload{
-				Email:         settings["acme_email"],
-				DNS01Provider: settings["dns01_provider"],
-				CFAPIToken:    settings["cf_api_token"],
+				Email:                 settings["acme_email"],
+				DNS01Provider:         settings["dns01_provider"],
+				CFAPIToken:            settings["cf_api_token"],
+				AliyunAccessKeyID:     settings["aliyun_access_key_id"],
+				AliyunAccessKeySecret: settings["aliyun_access_key_secret"],
+				TencentSecretID:       settings["tencent_secret_id"],
+				TencentSecretKey:      settings["tencent_secret_key"],
 			}
 		}
 	}

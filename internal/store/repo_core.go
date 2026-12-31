@@ -519,3 +519,55 @@ func (s *Store) GetDefaultEnvironment(ctx context.Context, projectID string) (*E
 	}
 	return &envs[0], nil
 }
+
+func (s *Store) CreateEnvironment(ctx context.Context, e *Environment) error {
+	if e.ID == "" {
+		e.ID = NewID()
+	}
+	if e.CreatedAt == 0 {
+		e.CreatedAt = time.Now().Unix()
+	}
+	enc, err := s.encrypt(e.SharedEnv)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx,
+		`INSERT INTO environments (id, project_id, name, shared_env_enc, created_at) VALUES (?, ?, ?, ?, ?)`,
+		e.ID, e.ProjectID, e.Name, enc, e.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetEnvironmentByID(ctx context.Context, id string) (*Environment, error) {
+	var e Environment
+	var enc string
+	err := s.queryRow(ctx,
+		`SELECT id, project_id, name, shared_env_enc, created_at FROM environments WHERE id = ?`, id,
+	).Scan(&e.ID, &e.ProjectID, &e.Name, &enc, &e.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	e.SharedEnv = s.decrypt(enc)
+	return &e, nil
+}
+
+func (s *Store) UpdateEnvironment(ctx context.Context, id, name, sharedEnv string) error {
+	enc, err := s.encrypt(sharedEnv)
+	if err != nil {
+		return err
+	}
+	if name != "" {
+		_, err = s.exec(ctx, `UPDATE environments SET name = ?, shared_env_enc = ? WHERE id = ?`, name, enc, id)
+		return err
+	}
+	_, err = s.exec(ctx, `UPDATE environments SET shared_env_enc = ? WHERE id = ?`, enc, id)
+	return err
+}
+
+func (s *Store) DeleteEnvironment(ctx context.Context, id string) error {
+	_, err := s.exec(ctx, `DELETE FROM environments WHERE id = ?`, id)
+	return err
+}

@@ -31,6 +31,9 @@ type UpstreamResolver func(ctx context.Context, spec hub.ProxyRouteSpec) (string
 type compiledRoute struct {
 	spec       hub.ProxyRouteSpec
 	pathPrefix string
+	ipAllow    *ipFilter
+	ipDeny     *ipFilter
+	limiter    *perIPRateLimiter
 
 	mu          sync.RWMutex
 	targetURL   *url.URL
@@ -94,8 +97,9 @@ func (c *compiledRoute) refreshUpstream(ctx context.Context, resolver UpstreamRe
 }
 
 type routeTable struct {
-	byHost map[string][]*compiledRoute
-	hosts  []string
+	byHost      map[string][]*compiledRoute
+	hosts       []string
+	customCerts map[string]*tls.Certificate
 }
 
 type domainStats struct {
@@ -287,6 +291,15 @@ func (e *Engine) CertificateStatus(host string) (status string, expiresAt int64,
 	if host == "" {
 		return "pending", 0, ""
 	}
+	if rt := e.table.Load(); rt != nil {
+		if custom := matchCustomCert(rt.customCerts, host); custom != nil && custom.Leaf != nil {
+			exp := custom.Leaf.NotAfter.Unix()
+			if time.Until(custom.Leaf.NotAfter) < 7*24*time.Hour {
+				return "expiring", exp, ""
+			}
+			return "active", exp, ""
+		}
+	}
 	if e.magic != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		cert, err := e.magic.CacheManagedCertificate(ctx, host)
@@ -324,6 +337,7 @@ func (e *Engine) currentIssuer() *certmagic.ACMEIssuer {
 // UpdateRoutes atomically swaps the live routing table and asynchronously provisions HTTPS certificates.
 func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 	byHost := make(map[string][]*compiledRoute)
+	customCerts := make(map[string]*tls.Certificate)
 	httpsHosts := make([]string, 0)
 	seenHTTPS := make(map[string]struct{})
 
@@ -339,6 +353,9 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 		route := &compiledRoute{
 			spec:       sp,
 			pathPrefix: prefix,
+			ipAllow:    parseIPList(sp.IPAllowlist),
+			ipDeny:     parseIPList(sp.IPDenylist),
+			limiter:    newPerIPRateLimiter(sp.RateLimitRPS),
 		}
 		if sp.UpstreamURL != "" {
 			if u, err := url.Parse(sp.UpstreamURL); err == nil {
@@ -346,6 +363,16 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 			}
 		}
 		byHost[host] = append(byHost[host], route)
+		if sp.CustomCertPEM != "" && sp.CustomKeyPEM != "" {
+			if cert, err := parseCustomCertificate(sp.CustomCertPEM, sp.CustomKeyPEM); err == nil {
+				customCerts[host] = cert
+				e.setCertState(host, "")
+				continue
+			} else {
+				e.RecordCertError(host, "自定义证书解析失败: "+err.Error())
+				continue
+			}
+		}
 		if sp.HTTPSEnabled {
 			if isLocalOrIPHost(host) {
 				// ACME cannot issue certificates for IP addresses or localhost.
@@ -364,7 +391,7 @@ func (e *Engine) UpdateRoutes(specs []hub.ProxyRouteSpec) {
 		})
 	}
 
-	e.table.Store(&routeTable{byHost: byHost, hosts: httpsHosts})
+	e.table.Store(&routeTable{byHost: byHost, hosts: httpsHosts, customCerts: customCerts})
 
 	// Reconcile the set of hosts handed to certmagic. Hosts removed from the
 	// routing table are canceled and forgotten so re-adding them triggers a fresh attempt.
@@ -464,7 +491,7 @@ func (e *Engine) manageHostWithErrorCapture(ctx context.Context, host string) {
 
 	if strings.HasPrefix(host, "*.") {
 		if iss := e.currentIssuer(); iss == nil || iss.DNS01Solver == nil {
-			msg := "通配符域名需要配置 Cloudflare DNS-01 凭证（请在系统设置中配置 DNS-01）"
+			msg := "通配符域名需要配置 DNS-01 凭证（支持 Cloudflare / 阿里云 DNS / 腾讯云 DNSPod，请在系统设置中配置）"
 			e.setCertState(host, msg)
 			e.logger.Warn("wildcard TLS requires DNS-01 solver", "host", host)
 			return
@@ -674,6 +701,15 @@ func (e *Engine) Start(ctx context.Context) error {
 	tlsCfg := e.magic.TLSConfig()
 	tlsCfg.MinVersion = tls.VersionTLS12
 	tlsCfg.NextProtos = append([]string{"h2", "http/1.1"}, tlsCfg.NextProtos...)
+	origGetCert := tlsCfg.GetCertificate
+	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if rt := e.table.Load(); rt != nil && hello != nil {
+			if custom := matchCustomCert(rt.customCerts, hello.ServerName); custom != nil {
+				return custom, nil
+			}
+		}
+		return origGetCert(hello)
+	}
 
 	e.httpsSrv = &http.Server{
 		Addr:              e.httpsAddr,
@@ -831,6 +867,11 @@ func (e *Engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil && matched.spec.HTTPSEnabled && matched.spec.ForceHTTPS && (e.httpsAddr == ":443" || strings.HasSuffix(e.httpsAddr, ":443")) {
 		target := "https://" + host + r.URL.RequestURI()
 		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		return
+	}
+
+	// Enforce per-domain IP filter, rate limiting, Basic Auth, and 301/302 redirect rules
+	if matched.enforceSecurityAndRedirect(w, r) {
 		return
 	}
 

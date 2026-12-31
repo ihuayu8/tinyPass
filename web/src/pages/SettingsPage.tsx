@@ -42,6 +42,10 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
   const [acmeEmail, setAcmeEmail] = useState('')
   const [dnsProvider, setDnsProvider] = useState('none')
   const [cfToken, setCfToken] = useState('')
+  const [aliKeyID, setAliKeyID] = useState('')
+  const [aliKeySecret, setAliKeySecret] = useState('')
+  const [txSecretID, setTxSecretID] = useState('')
+  const [txSecretKey, setTxSecretKey] = useState('')
   const [retentionDays, setRetentionDays] = useState('7')
   const [auditRetentionDays, setAuditRetentionDays] = useState('90')
 
@@ -54,6 +58,8 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
   const [s3Prefix, setS3Prefix] = useState('tinypass/')
   const [s3AK, setS3AK] = useState('')
   const [s3SK, setS3SK] = useState('')
+  const [testingS3, setTestingS3] = useState(false)
+  const [testingStorageId, setTestingStorageId] = useState('')
 
   // 2FA TOTP state
   const [totpSecret, setTotpSecret] = useState('')
@@ -91,11 +97,19 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
         acme_email: acmeEmail,
         dns01_provider: dnsProvider,
         cf_api_token: cfToken,
+        aliyun_access_key_id: aliKeyID,
+        aliyun_access_key_secret: aliKeySecret,
+        tencent_secret_id: txSecretID,
+        tencent_secret_key: txSecretKey,
         metrics_retention_days: Math.max(1, Math.min(90, Number(retentionDays) || 7)),
         audit_retention_days: normalizedAuditDays,
       })
       toast.success(lang === 'zh' ? '系统与数据保留配置已保存生效' : 'Settings saved & applied')
       setCfToken('')
+      setAliKeyID('')
+      setAliKeySecret('')
+      setTxSecretID('')
+      setTxSecretKey('')
       await load()
     } catch (err: any) {
       toast.error(err?.message || 'Save failed')
@@ -134,6 +148,40 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
       await load()
     } catch (err: any) {
       toast.error(err?.message || 'Delete failed')
+    }
+  }
+
+  const handleTestS3Draft = async () => {
+    if (!s3Endpoint || !s3Bucket || !s3AK || !s3SK) {
+      toast.error(lang === 'zh' ? '请先完整填写 Endpoint、Bucket、Access Key 与 Secret Key' : 'Fill Endpoint, Bucket, Access Key and Secret Key first')
+      return
+    }
+    setTestingS3(true)
+    try {
+      await api.testBackupStorage({
+        endpoint: s3Endpoint,
+        region: s3Region,
+        bucket: s3Bucket,
+        access_key: s3AK,
+        secret_key: s3SK,
+      })
+      toast.success(lang === 'zh' ? 'S3 存储连通性验证通过！' : 'S3 connection verified!')
+    } catch (err: any) {
+      toast.error(err?.message || (lang === 'zh' ? 'S3 连通性测试失败' : 'S3 test failed'))
+    } finally {
+      setTestingS3(false)
+    }
+  }
+
+  const handleTestSavedS3 = async (id: string) => {
+    setTestingStorageId(id)
+    try {
+      await api.testBackupStorage({ storage_id: id })
+      toast.success(lang === 'zh' ? 'S3 存储连通正常' : 'S3 storage reachable')
+    } catch (err: any) {
+      toast.error(err?.message || 'S3 test failed')
+    } finally {
+      setTestingStorageId('')
     }
   }
 
@@ -259,6 +307,8 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                     <SelectContent>
                       <SelectItem value="none">{lang === 'zh' ? '默认 HTTP-01 / TLS-ALPN-01（无需 DNS Token）' : 'Default HTTP-01 / TLS-ALPN-01'}</SelectItem>
                       <SelectItem value="cloudflare">Cloudflare DNS-01 (支持 *.泛域名)</SelectItem>
+                      <SelectItem value="aliyun">{lang === 'zh' ? '阿里云 DNS / Alidns DNS-01 (支持 *.泛域名)' : 'Aliyun DNS-01 (Wildcard)'}</SelectItem>
+                      <SelectItem value="tencent">{lang === 'zh' ? '腾讯云 DNSPod DNS-01 (支持 *.泛域名)' : 'Tencent Cloud DNSPod DNS-01 (Wildcard)'}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -275,6 +325,58 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                       value={cfToken}
                       onChange={(e) => setCfToken(e.target.value)}
                     />
+                  </div>
+                )}
+                {dnsProvider === 'aliyun' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label>
+                        Aliyun AccessKey ID
+                        {sys?.aliyun_ak_set && <Badge variant="success" className="ml-2 text-[10px]">{lang === 'zh' ? '已配置' : 'Set'}</Badge>}
+                      </Label>
+                      <Input
+                        className="font-mono"
+                        placeholder={sys?.aliyun_ak_set ? '留空保持不变' : 'LTAI5t...'}
+                        value={aliKeyID}
+                        onChange={(e) => setAliKeyID(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>Aliyun AccessKey Secret</Label>
+                      <Input
+                        type="password"
+                        className="font-mono"
+                        placeholder={sys?.aliyun_ak_set ? '留空保持不变' : 'AccessKey Secret'}
+                        value={aliKeySecret}
+                        onChange={(e) => setAliKeySecret(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+                {dnsProvider === 'tencent' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label>
+                        Tencent SecretId
+                        {sys?.tencent_ak_set && <Badge variant="success" className="ml-2 text-[10px]">{lang === 'zh' ? '已配置' : 'Set'}</Badge>}
+                      </Label>
+                      <Input
+                        className="font-mono"
+                        placeholder={sys?.tencent_ak_set ? '留空保持不变' : 'AKID...'}
+                        value={txSecretID}
+                        onChange={(e) => setTxSecretID(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>Tencent SecretKey</Label>
+                      <Input
+                        type="password"
+                        className="font-mono"
+                        placeholder={sys?.tencent_ak_set ? '留空保持不变' : 'SecretKey'}
+                        value={txSecretKey}
+                        onChange={(e) => setTxSecretKey(e.target.value)}
+                      />
+                    </div>
                   </div>
                 )}
 
@@ -403,7 +505,10 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                         <Input type="password" value={s3SK} onChange={(e) => setS3SK(e.target.value)} required />
                       </div>
                     </div>
-                    <DialogFooter>
+                    <DialogFooter className="gap-2">
+                      <Button type="button" variant="outline" disabled={testingS3} onClick={handleTestS3Draft}>
+                        {testingS3 ? (lang === 'zh' ? '测试中...' : 'Testing...') : lang === 'zh' ? '测试连通性' : 'Test Connection'}
+                      </Button>
                       <Button type="submit">{lang === 'zh' ? '保存存储' : 'Save'}</Button>
                     </DialogFooter>
                   </form>
@@ -432,9 +537,20 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                         <TableCell className="font-mono text-muted-foreground">{st.endpoint}</TableCell>
                         <TableCell className="font-mono text-sky-400">{st.bucket}/{st.prefix}</TableCell>
                         <TableCell className="text-right">
-                          <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleDeleteS3(st.id)}>
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-[11px]"
+                              disabled={testingStorageId === st.id}
+                              onClick={() => handleTestSavedS3(st.id)}
+                            >
+                              {testingStorageId === st.id ? '...' : lang === 'zh' ? '测试' : 'Test'}
+                            </Button>
+                            <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleDeleteS3(st.id)}>
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </TableCell>
                       </TableRow>
                     ))}

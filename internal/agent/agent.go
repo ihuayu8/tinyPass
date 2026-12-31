@@ -331,7 +331,15 @@ func (r *Runner) applyRouteSyncPayload(ctx context.Context, p hub.SyncRoutesPayl
 	}
 	acmeChanged := false
 	if p.ACME != nil {
-		acmeChanged = r.proxy.ConfigureACME(p.ACME.Email, p.ACME.DNS01Provider, p.ACME.CFAPIToken)
+		acmeChanged = r.proxy.ConfigureACMEWithConfig(proxy.ACMEProviderConfig{
+			Email:                 p.ACME.Email,
+			Provider:              p.ACME.DNS01Provider,
+			CFToken:               p.ACME.CFAPIToken,
+			AliyunAccessKeyID:     p.ACME.AliyunAccessKeyID,
+			AliyunAccessKeySecret: p.ACME.AliyunAccessKeySecret,
+			TencentSecretID:       p.ACME.TencentSecretID,
+			TencentSecretKey:      p.ACME.TencentSecretKey,
+		})
 	}
 	for i := range p.Routes {
 		if p.Routes[i].UpstreamURL == "" && p.Routes[i].Service != nil {
@@ -710,6 +718,122 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			return
 		}
 		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgBackupDatabase:
+		var p hub.BackupDatabasePayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid backup_database payload"})
+			return
+		}
+		bCtx, bCancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer bCancel()
+		var buf bytes.Buffer
+		if err := r.exec.BackupDatabase(bCtx, &p.Service, &buf); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		if buf.Len() > 42*1024*1024 {
+			reply(hub.CommandResultPayload{OK: false, Error: fmt.Sprintf("数据库备份压缩体积 (%d MB) 超过远端 Agent 单次传输上限 (42 MB)", buf.Len()/(1024*1024))})
+			return
+		}
+		data, _ := json.Marshal(hub.BackupDatabaseResult{
+			ArchiveBase64: base64.StdEncoding.EncodeToString(buf.Bytes()),
+			SizeBytes:     int64(buf.Len()),
+		})
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgRestoreDatabase:
+		var p hub.RestoreDatabasePayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid restore_database payload"})
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(p.ArchiveBase64)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid archive_base64: " + err.Error()})
+			return
+		}
+		tmpFile, err := os.CreateTemp("", "tp-db-restore-*.gz")
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		tmpPath := tmpFile.Name()
+		defer os.Remove(tmpPath)
+		if _, err := tmpFile.Write(raw); err != nil {
+			_ = tmpFile.Close()
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		_ = tmpFile.Close()
+		rCtx, rCancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer rCancel()
+		if err := r.exec.RestoreDatabase(rCtx, &p.Service, tmpPath); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgRunCronJob:
+		var p hub.RunCronJobPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid run_cron_job payload"})
+			return
+		}
+		timeout := p.Request.TimeoutSec
+		if timeout <= 0 {
+			timeout = 300
+		}
+		cCtx, cCancel := context.WithTimeout(ctx, time.Duration(timeout+30)*time.Second)
+		defer cCancel()
+		res, err := r.exec.RunCronJob(cCtx, p.Request)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(res)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgDockerResources:
+		dCtx, dCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer dCancel()
+		snap, err := r.exec.Client().ListDockerResources(dCtx)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(snap)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgDockerRemoveRes:
+		var p hub.DockerRemoveResourcePayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid docker_remove_resource payload"})
+			return
+		}
+		dCtx, dCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer dCancel()
+		if err := r.exec.Client().RemoveDockerResource(dCtx, p.Kind, p.ID, p.Force); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgServiceFiles:
+		var p hub.ServiceFilesPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: "invalid service_files payload"})
+			return
+		}
+		fCtx, fCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer fCancel()
+		res, err := r.exec.ManageServiceFiles(fCtx, &p.Service, p.Request)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, _ := json.Marshal(res)
+		reply(hub.CommandResultPayload{OK: true, Data: data})
 
 	case hub.MsgTerminalOpen:
 		var p hub.TerminalOpenPayload

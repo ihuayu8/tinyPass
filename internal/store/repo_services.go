@@ -71,6 +71,18 @@ func (s *Store) CreateService(ctx context.Context, sv *Service) error {
 	if err != nil {
 		return err
 	}
+	gitSSHKeyEnc, err := s.encrypt(sv.GitSSHKey)
+	if err != nil {
+		return err
+	}
+	buildArgsEnc, err := s.encrypt(sv.BuildArgs)
+	if err != nil {
+		return err
+	}
+	webhookSecretEnc, err := s.encrypt(sv.WebhookSecret)
+	if err != nil {
+		return err
+	}
 	envEnc, err := s.encrypt(sv.EnvVars)
 	if err != nil {
 		return err
@@ -91,20 +103,22 @@ func (s *Store) CreateService(ctx context.Context, sv *Service) error {
 	_, err = s.exec(ctx,
 		`INSERT INTO services (
 			id, environment_id, project_id, node_id, registry_id, name, type, source_type, image,
-			git_url, git_branch, git_token_enc, dockerfile_path, build_context, compose_yaml,
+			git_url, git_branch, git_token_enc, git_ssh_key_enc, build_pack, build_args_enc,
+			dockerfile_path, build_context, compose_path, compose_yaml,
 			env_enc, volumes_json, file_mounts_enc, ports_json, command, workdir, replicas, update_order,
 			cpu_limit, cpu_reservation, mem_limit_mb, mem_reservation_mb, restart_policy,
 			healthcheck_path, healthcheck_port, healthcheck_interval, custom_labels_json,
-			webhook_token, auto_deploy, zero_downtime,
+			webhook_token, webhook_secret_enc, auto_deploy, zero_downtime,
 			db_engine, db_name, db_user, db_password_enc,
 			status, container_id, current_deployment_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sv.ID, sv.EnvironmentID, sv.ProjectID, sv.NodeID, sv.RegistryID, sv.Name, sv.Type, sv.SourceType, sv.Image,
-		sv.GitURL, sv.GitBranch, gitTokenEnc, sv.DockerfilePath, sv.BuildContext, sv.ComposeYAML,
+		sv.GitURL, sv.GitBranch, gitTokenEnc, gitSSHKeyEnc, sv.BuildPack, buildArgsEnc,
+		sv.DockerfilePath, sv.BuildContext, sv.ComposePath, sv.ComposeYAML,
 		envEnc, string(volJSON), fileMountsEnc, string(portJSON), sv.Command, sv.Workdir, sv.Replicas, sv.UpdateOrder,
 		sv.CPULimit, sv.CPUReservation, sv.MemLimitMB, sv.MemReservationMB, sv.RestartPolicy,
 		sv.HealthcheckPath, sv.HealthcheckPort, sv.HealthcheckInterval, string(labelsJSON),
-		sv.WebhookToken, sv.AutoDeploy, sv.ZeroDowntime,
+		sv.WebhookToken, webhookSecretEnc, sv.AutoDeploy, sv.ZeroDowntime,
 		sv.DBEngine, sv.DBName, sv.DBUser, dbPassEnc,
 		sv.Status, sv.ContainerID, sv.CurrentDeploymentID, sv.CreatedAt, sv.UpdatedAt,
 	)
@@ -113,15 +127,16 @@ func (s *Store) CreateService(ctx context.Context, sv *Service) error {
 
 func (s *Store) scanService(scanner interface{ Scan(...any) error }) (*Service, error) {
 	var sv Service
-	var gitTokenEnc, envEnc, dbPassEnc, volJSON, fileMountsEnc, portJSON, labelsJSON string
+	var gitTokenEnc, gitSSHKeyEnc, buildArgsEnc, webhookSecretEnc, envEnc, dbPassEnc, volJSON, fileMountsEnc, portJSON, labelsJSON string
 	err := scanner.Scan(
 		&sv.ID, &sv.EnvironmentID, &sv.ProjectID, &sv.NodeID, &sv.NodeName, &sv.RegistryID,
 		&sv.Name, &sv.Type, &sv.SourceType, &sv.Image,
-		&sv.GitURL, &sv.GitBranch, &gitTokenEnc, &sv.DockerfilePath, &sv.BuildContext, &sv.ComposeYAML,
+		&sv.GitURL, &sv.GitBranch, &gitTokenEnc, &gitSSHKeyEnc, &sv.BuildPack, &buildArgsEnc,
+		&sv.DockerfilePath, &sv.BuildContext, &sv.ComposePath, &sv.ComposeYAML,
 		&envEnc, &volJSON, &fileMountsEnc, &portJSON, &sv.Command, &sv.Workdir, &sv.Replicas, &sv.UpdateOrder,
 		&sv.CPULimit, &sv.CPUReservation, &sv.MemLimitMB, &sv.MemReservationMB, &sv.RestartPolicy,
 		&sv.HealthcheckPath, &sv.HealthcheckPort, &sv.HealthcheckInterval, &labelsJSON,
-		&sv.WebhookToken, &sv.AutoDeploy, &sv.ZeroDowntime,
+		&sv.WebhookToken, &webhookSecretEnc, &sv.AutoDeploy, &sv.ZeroDowntime,
 		&sv.DBEngine, &sv.DBName, &sv.DBUser, &dbPassEnc,
 		&sv.Status, &sv.ContainerID, &sv.CurrentDeploymentID,
 		&sv.CreatedAt, &sv.UpdatedAt,
@@ -130,6 +145,10 @@ func (s *Store) scanService(scanner interface{ Scan(...any) error }) (*Service, 
 		return nil, err
 	}
 	sv.GitToken = s.decrypt(gitTokenEnc)
+	sv.GitSSHKey = s.decrypt(gitSSHKeyEnc)
+	sv.GitSSHKeySet = sv.GitSSHKey != ""
+	sv.BuildArgs = s.decrypt(buildArgsEnc)
+	sv.WebhookSecret = s.decrypt(webhookSecretEnc)
 	sv.EnvVars = s.decrypt(envEnc)
 	sv.DBPassword = s.decrypt(dbPassEnc)
 	_ = json.Unmarshal([]byte(volJSON), &sv.Volumes)
@@ -162,11 +181,12 @@ func (s *Store) scanService(scanner interface{ Scan(...any) error }) (*Service, 
 const serviceSelectSQL = `
 	SELECT sv.id, sv.environment_id, sv.project_id, sv.node_id, COALESCE(n.name, ''), sv.registry_id,
 	       sv.name, sv.type, sv.source_type, sv.image,
-	       sv.git_url, sv.git_branch, sv.git_token_enc, sv.dockerfile_path, sv.build_context, sv.compose_yaml,
+	       sv.git_url, sv.git_branch, sv.git_token_enc, sv.git_ssh_key_enc, sv.build_pack, sv.build_args_enc,
+	       sv.dockerfile_path, sv.build_context, sv.compose_path, sv.compose_yaml,
 	       sv.env_enc, sv.volumes_json, sv.file_mounts_enc, sv.ports_json, sv.command, sv.workdir, sv.replicas, sv.update_order,
 	       sv.cpu_limit, sv.cpu_reservation, sv.mem_limit_mb, sv.mem_reservation_mb, sv.restart_policy,
 	       sv.healthcheck_path, sv.healthcheck_port, sv.healthcheck_interval, sv.custom_labels_json,
-	       sv.webhook_token, sv.auto_deploy, sv.zero_downtime,
+	       sv.webhook_token, sv.webhook_secret_enc, sv.auto_deploy, sv.zero_downtime,
 	       sv.db_engine, sv.db_name, sv.db_user, sv.db_password_enc,
 	       sv.status, sv.container_id, sv.current_deployment_id,
 	       sv.created_at, sv.updated_at
@@ -279,6 +299,18 @@ func (s *Store) UpdateService(ctx context.Context, sv *Service) error {
 	if err != nil {
 		return err
 	}
+	gitSSHKeyEnc, err := s.encrypt(sv.GitSSHKey)
+	if err != nil {
+		return err
+	}
+	buildArgsEnc, err := s.encrypt(sv.BuildArgs)
+	if err != nil {
+		return err
+	}
+	webhookSecretEnc, err := s.encrypt(sv.WebhookSecret)
+	if err != nil {
+		return err
+	}
 	envEnc, err := s.encrypt(sv.EnvVars)
 	if err != nil {
 		return err
@@ -293,19 +325,21 @@ func (s *Store) UpdateService(ctx context.Context, sv *Service) error {
 	}
 	_, err = s.exec(ctx,
 		`UPDATE services SET
-			node_id = ?, registry_id = ?, name = ?, source_type = ?, image = ?, git_url = ?, git_branch = ?,
-			git_token_enc = ?, dockerfile_path = ?, build_context = ?, compose_yaml = ?,
+			environment_id = ?, node_id = ?, registry_id = ?, name = ?, source_type = ?, image = ?, git_url = ?, git_branch = ?,
+			git_token_enc = ?, git_ssh_key_enc = ?, build_pack = ?, build_args_enc = ?,
+			dockerfile_path = ?, build_context = ?, compose_path = ?, compose_yaml = ?,
 			env_enc = ?, volumes_json = ?, file_mounts_enc = ?, ports_json = ?, command = ?, workdir = ?,
 			replicas = ?, update_order = ?, cpu_limit = ?, cpu_reservation = ?, mem_limit_mb = ?, mem_reservation_mb = ?,
 			restart_policy = ?, healthcheck_path = ?, healthcheck_port = ?, healthcheck_interval = ?, custom_labels_json = ?,
-			auto_deploy = ?, zero_downtime = ?, updated_at = ?
+			webhook_secret_enc = ?, auto_deploy = ?, zero_downtime = ?, updated_at = ?
 		 WHERE id = ?`,
-		sv.NodeID, sv.RegistryID, sv.Name, sv.SourceType, sv.Image, sv.GitURL, sv.GitBranch,
-		gitTokenEnc, sv.DockerfilePath, sv.BuildContext, sv.ComposeYAML,
+		sv.EnvironmentID, sv.NodeID, sv.RegistryID, sv.Name, sv.SourceType, sv.Image, sv.GitURL, sv.GitBranch,
+		gitTokenEnc, gitSSHKeyEnc, sv.BuildPack, buildArgsEnc,
+		sv.DockerfilePath, sv.BuildContext, sv.ComposePath, sv.ComposeYAML,
 		envEnc, string(volJSON), fileMountsEnc, string(portJSON), sv.Command, sv.Workdir,
 		sv.Replicas, sv.UpdateOrder, sv.CPULimit, sv.CPUReservation, sv.MemLimitMB, sv.MemReservationMB,
 		sv.RestartPolicy, sv.HealthcheckPath, sv.HealthcheckPort, sv.HealthcheckInterval, string(labelsJSON),
-		sv.AutoDeploy, sv.ZeroDowntime, sv.UpdatedAt, sv.ID,
+		webhookSecretEnc, sv.AutoDeploy, sv.ZeroDowntime, sv.UpdatedAt, sv.ID,
 	)
 	return err
 }
@@ -489,36 +523,71 @@ func (s *Store) CreateDomain(ctx context.Context, d *Domain) error {
 	d.CreatedAt = now
 	d.UpdatedAt = now
 	headersJSON, _ := json.Marshal(d.CustomHeaders)
-	_, err := s.exec(ctx,
-		`INSERT INTO domains (id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ServiceID, d.NodeID, d.TargetService, d.TargetPort, d.Host, d.PathPrefix, d.HTTPSEnabled, d.ForceHTTPS, d.TLSStatus, d.TLSExpiresAt, d.TLSLastError, string(headersJSON), d.CreatedAt, d.UpdatedAt,
+	certEnc, err := s.encrypt(d.CustomCertPEM)
+	if err != nil {
+		return err
+	}
+	keyEnc, err := s.encrypt(d.CustomKeyPEM)
+	if err != nil {
+		return err
+	}
+	passEnc, err := s.encrypt(d.BasicAuthPass)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx,
+		`INSERT INTO domains (
+			id, service_id, node_id, target_service, target_port, host, path_prefix,
+			https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json,
+			custom_cert_pem_enc, custom_key_pem_enc, basic_auth_user, basic_auth_pass_enc,
+			ip_allowlist, ip_denylist, rate_limit_rps, redirect_url, redirect_code,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ServiceID, d.NodeID, d.TargetService, d.TargetPort, d.Host, d.PathPrefix,
+		d.HTTPSEnabled, d.ForceHTTPS, d.TLSStatus, d.TLSExpiresAt, d.TLSLastError, string(headersJSON),
+		certEnc, keyEnc, d.BasicAuthUser, passEnc,
+		d.IPAllowlist, d.IPDenylist, d.RateLimitRPS, d.RedirectURL, d.RedirectCode,
+		d.CreatedAt, d.UpdatedAt,
 	)
 	return err
 }
+
+const domainSelectCols = `id, service_id, node_id, target_service, target_port, host, path_prefix,
+	https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json,
+	custom_cert_pem_enc, custom_key_pem_enc, basic_auth_user, basic_auth_pass_enc,
+	ip_allowlist, ip_denylist, rate_limit_rps, redirect_url, redirect_code,
+	created_at, updated_at`
 
 func (s *Store) scanDomains(rows *sql.Rows) ([]Domain, error) {
 	out := make([]Domain, 0)
 	for rows.Next() {
 		var d Domain
-		var hdrJSON string
-		if err := rows.Scan(&d.ID, &d.ServiceID, &d.NodeID, &d.TargetService, &d.TargetPort, &d.Host, &d.PathPrefix, &d.HTTPSEnabled, &d.ForceHTTPS, &d.TLSStatus, &d.TLSExpiresAt, &d.TLSLastError, &hdrJSON, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		var hdrJSON, certEnc, keyEnc, passEnc string
+		if err := rows.Scan(
+			&d.ID, &d.ServiceID, &d.NodeID, &d.TargetService, &d.TargetPort, &d.Host, &d.PathPrefix,
+			&d.HTTPSEnabled, &d.ForceHTTPS, &d.TLSStatus, &d.TLSExpiresAt, &d.TLSLastError, &hdrJSON,
+			&certEnc, &keyEnc, &d.BasicAuthUser, &passEnc,
+			&d.IPAllowlist, &d.IPDenylist, &d.RateLimitRPS, &d.RedirectURL, &d.RedirectCode,
+			&d.CreatedAt, &d.UpdatedAt,
+		); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(hdrJSON), &d.CustomHeaders)
 		if d.CustomHeaders == nil {
 			d.CustomHeaders = map[string]string{}
 		}
+		d.CustomCertPEM = s.decrypt(certEnc)
+		d.CustomKeyPEM = s.decrypt(keyEnc)
+		d.HasCustomCert = d.CustomCertPEM != "" && d.CustomKeyPEM != ""
+		d.BasicAuthPass = s.decrypt(passEnc)
+		d.HasBasicAuth = d.BasicAuthUser != "" && d.BasicAuthPass != ""
 		out = append(out, d)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) ListDomainsByService(ctx context.Context, serviceID string) ([]Domain, error) {
-	rows, err := s.query(ctx,
-		`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
-		   FROM domains WHERE service_id = ? ORDER BY created_at ASC`, serviceID,
-	)
+	rows, err := s.query(ctx, `SELECT `+domainSelectCols+` FROM domains WHERE service_id = ? ORDER BY created_at ASC`, serviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -532,15 +601,9 @@ func (s *Store) ListDomainsByNode(ctx context.Context, nodeID string) ([]Domain,
 		err  error
 	)
 	if nodeID != "" {
-		rows, err = s.query(ctx,
-			`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
-			   FROM domains WHERE node_id = ? ORDER BY created_at ASC`, nodeID,
-		)
+		rows, err = s.query(ctx, `SELECT `+domainSelectCols+` FROM domains WHERE node_id = ? ORDER BY created_at ASC`, nodeID)
 	} else {
-		rows, err = s.query(ctx,
-			`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
-			   FROM domains ORDER BY created_at ASC`,
-		)
+		rows, err = s.query(ctx, `SELECT `+domainSelectCols+` FROM domains ORDER BY created_at ASC`)
 	}
 	if err != nil {
 		return nil, err
@@ -550,10 +613,7 @@ func (s *Store) ListDomainsByNode(ctx context.Context, nodeID string) ([]Domain,
 }
 
 func (s *Store) GetDomainByID(ctx context.Context, id string) (*Domain, error) {
-	rows, err := s.query(ctx,
-		`SELECT id, service_id, node_id, target_service, target_port, host, path_prefix, https_enabled, force_https, tls_status, tls_expires_at, tls_error, custom_headers_json, created_at, updated_at
-		   FROM domains WHERE id = ?`, id,
-	)
+	rows, err := s.query(ctx, `SELECT `+domainSelectCols+` FROM domains WHERE id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -566,6 +626,39 @@ func (s *Store) GetDomainByID(ctx context.Context, id string) (*Domain, error) {
 		return nil, ErrNotFound
 	}
 	return &list[0], nil
+}
+
+func (s *Store) UpdateDomain(ctx context.Context, d *Domain) error {
+	d.UpdatedAt = time.Now().Unix()
+	if d.CustomHeaders == nil {
+		d.CustomHeaders = map[string]string{}
+	}
+	headersJSON, _ := json.Marshal(d.CustomHeaders)
+	certEnc, err := s.encrypt(d.CustomCertPEM)
+	if err != nil {
+		return err
+	}
+	keyEnc, err := s.encrypt(d.CustomKeyPEM)
+	if err != nil {
+		return err
+	}
+	passEnc, err := s.encrypt(d.BasicAuthPass)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx,
+		`UPDATE domains SET
+			target_service = ?, target_port = ?, path_prefix = ?, https_enabled = ?, force_https = ?,
+			custom_headers_json = ?, custom_cert_pem_enc = ?, custom_key_pem_enc = ?,
+			basic_auth_user = ?, basic_auth_pass_enc = ?, ip_allowlist = ?, ip_denylist = ?,
+			rate_limit_rps = ?, redirect_url = ?, redirect_code = ?, updated_at = ?
+		 WHERE id = ?`,
+		d.TargetService, d.TargetPort, d.PathPrefix, d.HTTPSEnabled, d.ForceHTTPS,
+		string(headersJSON), certEnc, keyEnc,
+		d.BasicAuthUser, passEnc, d.IPAllowlist, d.IPDenylist,
+		d.RateLimitRPS, d.RedirectURL, d.RedirectCode, d.UpdatedAt, d.ID,
+	)
+	return err
 }
 
 func (s *Store) UpdateDomainTLS(ctx context.Context, id, tlsStatus string, expiresAt int64) error {

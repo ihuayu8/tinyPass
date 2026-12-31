@@ -146,13 +146,26 @@ func (s *CloudflareDNS01Solver) findZoneID(ctx context.Context, fqdn string) (st
 	return "", fmt.Errorf("no matching cloudflare zone found")
 }
 
-// ConfigureACME dynamically updates the ACME contact email and optional DNS-01 solver (e.g. Cloudflare for *.wildcard certs).
-// Returns true if the effective ACME configuration actually changed.
+// ConfigureACME dynamically updates the ACME contact email and optional Cloudflare DNS-01 solver.
 func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) bool {
-	email = strings.TrimSpace(email)
-	dnsProvider = strings.TrimSpace(dnsProvider)
-	cfToken = strings.TrimSpace(cfToken)
-	sig := email + "|" + dnsProvider + "|" + cfToken
+	return e.ConfigureACMEWithConfig(ACMEProviderConfig{
+		Email:    email,
+		Provider: dnsProvider,
+		CFToken:  cfToken,
+	})
+}
+
+// ConfigureACMEWithConfig dynamically updates the ACME email and DNS-01 solver (Cloudflare / Aliyun / Tencent DNSPod).
+// Returns true if the effective ACME configuration actually changed.
+func (e *Engine) ConfigureACMEWithConfig(cfg ACMEProviderConfig) bool {
+	email := strings.TrimSpace(cfg.Email)
+	dnsProvider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	cfToken := strings.TrimSpace(cfg.CFToken)
+	aliID := strings.TrimSpace(cfg.AliyunAccessKeyID)
+	aliSecret := strings.TrimSpace(cfg.AliyunAccessKeySecret)
+	txID := strings.TrimSpace(cfg.TencentSecretID)
+	txKey := strings.TrimSpace(cfg.TencentSecretKey)
+	sig := strings.Join([]string{email, dnsProvider, cfToken, aliID, aliSecret, txID, txKey}, "|")
 
 	e.issuerMu.Lock()
 	defer e.issuerMu.Unlock()
@@ -179,14 +192,33 @@ func (e *Engine) ConfigureACME(email, dnsProvider, cfToken string) bool {
 		template.Email = e.acmeEmail
 	}
 
-	if dnsProvider == "cloudflare" && cfToken != "" {
-		template.DNS01Solver = NewCloudflareDNS01Solver(cfToken)
-		e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "cloudflare")
-	} else {
-		template.DNS01Solver = nil
-		if dnsProvider == "cloudflare" {
+	switch dnsProvider {
+	case "cloudflare":
+		if cfToken != "" {
+			template.DNS01Solver = NewCloudflareDNS01Solver(cfToken)
+			e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "cloudflare")
+		} else {
+			template.DNS01Solver = nil
 			e.logger.Warn("ACME DNS-01 provider cloudflare selected but API token is empty; DNS-01 disabled")
 		}
+	case "aliyun":
+		if aliID != "" && aliSecret != "" {
+			template.DNS01Solver = NewAliyunDNS01Solver(aliID, aliSecret)
+			e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "aliyun")
+		} else {
+			template.DNS01Solver = nil
+			e.logger.Warn("ACME DNS-01 provider aliyun selected but AccessKey is incomplete; DNS-01 disabled")
+		}
+	case "tencent", "dnspod":
+		if txID != "" && txKey != "" {
+			template.DNS01Solver = NewTencentDNSPodSolver(txID, txKey)
+			e.logger.Info("ACME DNS-01 wildcard certificate solver enabled", "provider", "tencent_dnspod")
+		} else {
+			template.DNS01Solver = nil
+			e.logger.Warn("ACME DNS-01 provider tencent selected but SecretId/SecretKey is incomplete; DNS-01 disabled")
+		}
+	default:
+		template.DNS01Solver = nil
 	}
 
 	// certmagic only consults cfg.Issuers; swap in a fresh issuer so the new

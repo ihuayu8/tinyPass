@@ -224,8 +224,30 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 		}
 	}
 
+	out.LoopbackAdvertiseWarning = out.ManagerAdvertisesLoopback()
 	out.NetworkMode = DetectSwarmNetworkMode(out)
 	return out, nil
+}
+
+// SelfManagerAddr returns Docker's actual ManagerStatus.Addr for this node.
+// Status.Addr, a generated join address, or a different manager's address
+// cannot establish which endpoint this Raft member advertises.
+func (info *SwarmClusterInfo) SelfManagerAddr() string {
+	for _, sn := range info.SwarmNodes {
+		if sn.IsSelf || (info.NodeID != "" && sn.ID == info.NodeID) {
+			return strings.TrimSpace(sn.ManagerAddr)
+		}
+	}
+	return ""
+}
+
+// ManagerAdvertisesLoopback prefers the local Raft endpoint over warnings
+// inferred from /info by agents that may be running an older version.
+func (info *SwarmClusterInfo) ManagerAdvertisesLoopback() bool {
+	if addr := info.SelfManagerAddr(); addr != "" {
+		return netutil.IsLoopbackOrUnspecified(addr)
+	}
+	return info.LoopbackAdvertiseWarning
 }
 
 // SwarmNodeEffectiveIP returns a Swarm node's reachable IP address, falling back to
@@ -268,7 +290,7 @@ func DetectSwarmNetworkMode(info *SwarmClusterInfo) string {
 	if info == nil || info.LocalNodeState != "active" {
 		return ""
 	}
-	if info.LoopbackAdvertiseWarning {
+	if info.ManagerAdvertisesLoopback() {
 		return "loopback"
 	}
 

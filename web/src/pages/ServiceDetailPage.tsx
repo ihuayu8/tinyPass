@@ -4,8 +4,10 @@ import { toast } from 'sonner'
 import {
   Activity,
   ArrowLeft,
+  Clock,
   Database,
   ExternalLink,
+  FolderOpen,
   Globe,
   HardDrive,
   History,
@@ -46,6 +48,8 @@ import { ServiceLogsTab } from '@/components/ServiceLogsTab'
 import { ServiceMonitoringTab } from '@/components/ServiceMonitoringTab'
 import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
 import { ServiceConfigTab } from '@/components/ServiceConfigTab'
+import { ServiceCronJobsPanel } from '@/components/ServiceCronJobsPanel'
+import { ServiceFilesTab } from '@/components/ServiceFilesTab'
 import { AuditLogsPanel } from '@/components/AuditLogsPanel'
 
 export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
@@ -207,6 +211,16 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
   const node = nodes.find((n) => n.id === svc.node_id)
   const portHost = node?.public_ip ?? ''
 
+  const handleCancelDeploy = async (depId: string) => {
+    try {
+      await api.cancelDeployment(depId)
+      toast.success(lang === 'zh' ? '部署任务已取消' : 'Deployment cancelled')
+      await loadAll()
+    } catch (err: any) {
+      toast.error(err?.message || 'Cancel failed')
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Top Service Header */}
@@ -317,6 +331,9 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <TabsTrigger value="terminal">
             <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" /> {lang === 'zh' ? '交互终端' : 'Terminal'}
           </TabsTrigger>
+          <TabsTrigger value="files">
+            <FolderOpen className="h-3.5 w-3.5 text-amber-400" /> {lang === 'zh' ? '文件管理' : 'Files'}
+          </TabsTrigger>
           <TabsTrigger value="backups">
             {svc.type === 'database' ? (
               <Database className="h-3.5 w-3.5 text-sky-400" />
@@ -336,6 +353,9 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           </TabsTrigger>
           <TabsTrigger value="config">
             <Settings className="h-3.5 w-3.5" /> {t('svc.tabConfig')}
+          </TabsTrigger>
+          <TabsTrigger value="cron">
+            <Clock className="h-3.5 w-3.5 text-amber-400" /> {lang === 'zh' ? '定时任务' : 'Cron Jobs'}
           </TabsTrigger>
           <TabsTrigger value="audit">
             <ScrollText className="h-3.5 w-3.5" /> {lang === 'zh' ? '审计记录' : 'Audit'}
@@ -403,6 +423,19 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
                           )}
                         </span>
                         <div className="flex items-center gap-1.5">
+                          {(d.status === 'queued' || d.status === 'building') && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-[10px] text-rose-400 hover:text-rose-300"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleCancelDeploy(d.id)
+                              }}
+                            >
+                              <Square className="h-2.5 w-2.5" /> {lang === 'zh' ? '取消' : 'Cancel'}
+                            </Button>
+                          )}
                           {svc.type === 'app' && d.status === 'success' && d.image_tag && d.id !== svc.current_deployment_id && (
                             <Button
                               size="sm"
@@ -481,6 +514,10 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           </Card>
         </TabsContent>
 
+        <TabsContent value="files">
+          <ServiceFilesTab svc={svc} />
+        </TabsContent>
+
         <TabsContent value="backups">
           <DatabaseBackupsPanel svc={svc} onOpenConfig={() => setTab('config')} />
         </TabsContent>
@@ -497,6 +534,10 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
             onReload={loadAll}
             onDeploy={handleDeploy}
           />
+        </TabsContent>
+
+        <TabsContent value="cron">
+          <ServiceCronJobsPanel projectId={svc.project_id} serviceId={svc.id} />
         </TabsContent>
 
         <TabsContent value="audit">

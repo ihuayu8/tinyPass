@@ -1,14 +1,20 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { Globe, Lock, Network, Plus, RefreshCw, Rocket, Save, Trash2 } from 'lucide-react'
-import { api, ApiError, type DomainDNSCheck, type NodeItem, type PortMapping, type Service } from '@/lib/api'
+import { Globe, Lock, Network, Plus, RefreshCw, Rocket, Save, Shield, Trash2 } from 'lucide-react'
+import { api, ApiError, type Domain, type DomainDNSCheck, type NodeItem, type PortMapping, type Service } from '@/lib/api'
 import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
 import { formatDateTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { DomainDNSHelp } from '@/components/DomainDNSHelp'
 import { DomainLink, portAddress, PublishedPortLink } from '@/components/ServiceLinks'
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch, Textarea } from '@/components/ui/primitives'
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Select,
   SelectContent,
   SelectItem,
@@ -20,6 +26,10 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
 } from '@/components/ui/overlays'
 
 interface ServiceNetworkTabProps {
@@ -44,6 +54,79 @@ export function ServiceNetworkTab({ svc, diagnosticNode, portHost, onReload, onD
   const [checkingId, setCheckingId] = useState('')
   const [retryingTlsId, setRetryingTlsId] = useState('')
   const [dnsHelp, setDNSHelp] = useState<{ check: DomainDNSCheck; domainId?: string } | null>(null)
+
+  // Advanced domain security & custom cert modal state
+  const [editingDom, setEditingDom] = useState<Domain | null>(null)
+  const [domCustomCert, setDomCustomCert] = useState('')
+  const [domCustomKey, setDomCustomKey] = useState('')
+  const [domBasicUser, setDomBasicUser] = useState('')
+  const [domBasicPass, setDomBasicPass] = useState('')
+  const [domIPAllow, setDomIPAllow] = useState('')
+  const [domIPDeny, setDomIPDeny] = useState('')
+  const [domRateLimit, setDomRateLimit] = useState('0')
+  const [domRedirectURL, setDomRedirectURL] = useState('')
+  const [domRedirectCode, setDomRedirectCode] = useState('301')
+  const [domHeadersText, setDomHeadersText] = useState('')
+  const [savingDom, setSavingDom] = useState(false)
+
+  const openAdvancedDomain = (d: Domain) => {
+    setEditingDom(d)
+    setDomCustomCert(d.custom_cert_pem || '')
+    setDomCustomKey('')
+    setDomBasicUser(d.basic_auth_user || '')
+    setDomBasicPass('')
+    setDomIPAllow(d.ip_allowlist || '')
+    setDomIPDeny(d.ip_denylist || '')
+    setDomRateLimit(String(d.rate_limit_rps || 0))
+    setDomRedirectURL(d.redirect_url || '')
+    setDomRedirectCode(String(d.redirect_code || 301))
+    setDomHeadersText(
+      Object.entries(d.custom_headers || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('\n'),
+    )
+  }
+
+  const parseHeadersText = (raw: string): Record<string, string> => {
+    const out: Record<string, string> = {}
+    for (const line of raw.split('\n')) {
+      const idx = line.indexOf(':')
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim()
+        const v = line.slice(idx + 1).trim()
+        if (k) out[k] = v
+      }
+    }
+    return out
+  }
+
+  const handleSaveAdvancedDomain = async (opts?: { clearCert?: boolean; clearAuth?: boolean }) => {
+    if (!editingDom) return
+    setSavingDom(true)
+    try {
+      await api.updateDomain(editingDom.id, {
+        custom_cert_pem: opts?.clearCert ? '' : (domCustomCert.trim() || undefined),
+        custom_key_pem: opts?.clearCert ? '' : (domCustomKey.trim() || undefined),
+        clear_custom_cert: opts?.clearCert,
+        basic_auth_user: opts?.clearAuth ? '' : domBasicUser.trim(),
+        basic_auth_pass: opts?.clearAuth ? '' : (domBasicPass || undefined),
+        clear_basic_auth: opts?.clearAuth,
+        ip_allowlist: domIPAllow.trim(),
+        ip_denylist: domIPDeny.trim(),
+        rate_limit_rps: Math.max(0, Number(domRateLimit) || 0),
+        redirect_url: domRedirectURL.trim(),
+        redirect_code: Number(domRedirectCode) || 301,
+        custom_headers: parseHeadersText(domHeadersText),
+      })
+      toast.success(lang === 'zh' ? '域名安全策略与证书已热更新生效' : 'Domain security & TLS settings applied')
+      setEditingDom(null)
+      await onReload()
+    } catch (err: any) {
+      toast.error(err?.message || 'Save failed')
+    } finally {
+      setSavingDom(false)
+    }
+  }
 
   // Port mapping state
   const [ports, setPorts] = useState<PortMapping[]>(svc.ports ?? [])
@@ -240,6 +323,13 @@ export function ServiceNetworkTab({ svc, diagnosticNode, portHost, onReload, onD
                         <div className="flex flex-col items-start gap-1">
                           <DomainLink domain={d} publicIP={portHost} ports={svc.ports}
                             className="inline-flex items-center gap-1 text-sky-400 underline-offset-4 hover:underline" />
+                          <div className="flex flex-wrap gap-1">
+                            {d.has_custom_cert && <Badge variant="info" className="text-[9px] px-1 py-0">{lang === 'zh' ? '自定义证书' : 'Custom SSL'}</Badge>}
+                            {d.has_basic_auth && <Badge variant="warning" className="text-[9px] px-1 py-0">BasicAuth</Badge>}
+                            {(d.rate_limit_rps ?? 0) > 0 && <Badge variant="secondary" className="text-[9px] px-1 py-0">{d.rate_limit_rps} RPS</Badge>}
+                            {(d.ip_allowlist || d.ip_denylist) && <Badge variant="secondary" className="text-[9px] px-1 py-0">IP ACL</Badge>}
+                            {d.redirect_url && <Badge variant="outline" className="text-[9px] px-1 py-0">{d.redirect_code || 301} →</Badge>}
+                          </div>
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-muted-foreground">
@@ -294,6 +384,10 @@ export function ServiceNetworkTab({ svc, diagnosticNode, portHost, onReload, onD
                             {lang === 'zh' ? '重试签发' : 'Retry TLS'}
                           </Button>
                         )}
+                        <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={() => openAdvancedDomain(d)}>
+                          <Shield className="h-3 w-3 text-emerald-400" />
+                          {lang === 'zh' ? '证书/安全' : 'Security'}
+                        </Button>
                         <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={!!checkingId || binding} onClick={() => handleCheckDomain(d.id)}>
                           <RefreshCw className={checkingId === d.id ? 'animate-spin' : ''} />
                           {lang === 'zh' ? '检测解析' : 'Check DNS'}
@@ -365,6 +459,139 @@ export function ServiceNetworkTab({ svc, diagnosticNode, portHost, onReload, onD
         onRetry={() => dnsHelp?.domainId ? handleCheckDomain(dnsHelp.domainId) : handleAddDomain()}
         onSkip={dnsHelp?.domainId ? undefined : () => handleAddDomain(true)}
       />
+
+      {/* Domain Security, Custom SSL, Rate Limit & Redirect Dialog */}
+      <Dialog open={!!editingDom} onOpenChange={(o) => !o && setEditingDom(null)}>
+        <DialogContent className="max-w-xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Shield className="h-4 w-4 text-emerald-400" />
+              {editingDom?.host} — {lang === 'zh' ? '自定义证书与反代安全策略' : 'Custom SSL & Proxy Security'}
+            </DialogTitle>
+            <DialogDescription>
+              {lang === 'zh'
+                ? '所有策略修改保存后立即热加载至内置 Go 反向代理（含集群全部节点），零中断生效。'
+                : 'Applied live to the built-in Go reverse proxy across cluster nodes without downtime.'}
+            </DialogDescription>
+          </DialogHeader>
+
+          <Tabs defaultValue="security" className="space-y-3">
+            <TabsList className="w-full">
+              <TabsTrigger value="security" className="flex-1">{lang === 'zh' ? '访问控制与限流' : 'Auth / IP / Rate'}</TabsTrigger>
+              <TabsTrigger value="ssl" className="flex-1">{lang === 'zh' ? '自定义 SSL 证书' : 'Custom SSL'}</TabsTrigger>
+              <TabsTrigger value="routing" className="flex-1">{lang === 'zh' ? '重定向与请求头' : 'Redirect & Headers'}</TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="security" className="space-y-3.5">
+              <div className="rounded-lg border border-border/70 p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-medium">HTTP Basic Auth {editingDom?.has_basic_auth && <Badge variant="success" className="ml-1.5 text-[10px]">{lang === 'zh' ? '已启用' : 'Enabled'}</Badge>}</Label>
+                  {editingDom?.has_basic_auth && (
+                    <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs text-rose-400" onClick={() => handleSaveAdvancedDomain({ clearAuth: true })}>
+                      {lang === 'zh' ? '清除密码保护' : 'Clear Auth'}
+                    </Button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <Input placeholder={lang === 'zh' ? '用户名' : 'Username'} value={domBasicUser} onChange={(e) => setDomBasicUser(e.target.value)} />
+                  <Input
+                    type="password"
+                    placeholder={editingDom?.has_basic_auth ? (lang === 'zh' ? '留空保持原密码不变' : 'Leave blank to keep') : (lang === 'zh' ? '密码' : 'Password')}
+                    value={domBasicPass}
+                    onChange={(e) => setDomBasicPass(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? 'IP 白名单（逗号或换行分隔，支持 CIDR）' : 'IP Allowlist (CIDR supported)'}</Label>
+                  <Textarea className="font-mono text-xs min-h-[72px]" placeholder={"10.0.0.0/8\n1.2.3.4"} value={domIPAllow} onChange={(e) => setDomIPAllow(e.target.value)} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? 'IP 黑名单（逗号或换行分隔，支持 CIDR）' : 'IP Denylist (CIDR supported)'}</Label>
+                  <Textarea className="font-mono text-xs min-h-[72px]" placeholder={"203.0.113.0/24"} value={domIPDeny} onChange={(e) => setDomIPDeny(e.target.value)} />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>{lang === 'zh' ? '单 IP 速率限制 (RPS，0 = 不限流)' : 'Per-IP Rate Limit (RPS, 0 = disabled)'}</Label>
+                <Input type="number" min="0" className="font-mono max-w-[180px]" value={domRateLimit} onChange={(e) => setDomRateLimit(e.target.value)} />
+              </div>
+            </TabsContent>
+
+            <TabsContent value="ssl" className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-xs text-muted-foreground">
+                  {lang === 'zh'
+                    ? '上传自有商业证书或企业内网证书（PEM 格式），启用后将优先替代自动 Let\'s Encrypt 证书。'
+                    : 'Upload PEM certificate & private key to override automatic Let\'s Encrypt TLS.'}
+                </div>
+                {editingDom?.has_custom_cert && (
+                  <Button type="button" size="sm" variant="outline" className="shrink-0 text-rose-400" onClick={() => handleSaveAdvancedDomain({ clearCert: true })}>
+                    {lang === 'zh' ? '移除并切回 ACME' : 'Remove Custom Cert'}
+                  </Button>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                <Label>{lang === 'zh' ? '证书全文 / Fullchain (PEM)' : 'Certificate / Fullchain PEM'}</Label>
+                <Textarea
+                  className="font-mono text-[11px] min-h-[100px]"
+                  placeholder="-----BEGIN CERTIFICATE-----"
+                  value={domCustomCert}
+                  onChange={(e) => setDomCustomCert(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label>{lang === 'zh' ? '私钥 (PEM，AES-256-GCM 加密落盘)' : 'Private Key PEM'}</Label>
+                <Textarea
+                  className="font-mono text-[11px] min-h-[90px]"
+                  placeholder={editingDom?.has_custom_cert ? (lang === 'zh' ? '留空保持已保存的私钥不变' : 'Leave blank to keep saved key') : '-----BEGIN PRIVATE KEY-----'}
+                  value={domCustomKey}
+                  onChange={(e) => setDomCustomKey(e.target.value)}
+                />
+              </div>
+            </TabsContent>
+
+            <TabsContent value="routing" className="space-y-3.5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label>{lang === 'zh' ? 'URL 重定向目标（留空表示正常反代）' : 'Redirect Target URL (optional)'}</Label>
+                  <Input className="font-mono" placeholder="https://www.example.com" value={domRedirectURL} onChange={(e) => setDomRedirectURL(e.target.value)} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>{lang === 'zh' ? '状态码' : 'HTTP Code'}</Label>
+                  <Select value={domRedirectCode} onValueChange={setDomRedirectCode}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="301">301 (永久)</SelectItem>
+                      <SelectItem value="302">302 (临时)</SelectItem>
+                      <SelectItem value="307">307</SelectItem>
+                      <SelectItem value="308">308</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{lang === 'zh' ? '自定义上游请求头（每行 Key: Value）' : 'Custom Upstream Headers (Key: Value per line)'}</Label>
+                <Textarea
+                  className="font-mono text-xs min-h-[100px]"
+                  placeholder={"X-Frame-Options: SAMEORIGIN\nX-App-Source: tinypass"}
+                  value={domHeadersText}
+                  onChange={(e) => setDomHeadersText(e.target.value)}
+                />
+              </div>
+            </TabsContent>
+          </Tabs>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditingDom(null)}>{lang === 'zh' ? '取消' : 'Cancel'}</Button>
+            <Button disabled={savingDom} onClick={() => handleSaveAdvancedDomain()}>
+              <Save className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存并热生效' : 'Save & Apply'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Section 2: Direct Port Mapping (Docker Swarm EndpointSpec Ports) */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">

@@ -19,6 +19,7 @@ import (
 	"github.com/tinypass/tinypass/internal/docker"
 	"github.com/tinypass/tinypass/internal/hub"
 	"github.com/tinypass/tinypass/internal/monitor"
+	"github.com/tinypass/tinypass/internal/notify"
 	"github.com/tinypass/tinypass/internal/proxy"
 	"github.com/tinypass/tinypass/internal/queue"
 	"github.com/tinypass/tinypass/internal/store"
@@ -90,11 +91,14 @@ func main() {
 	}
 	nodeHub := hub.New(st, localNode.ID, dockerExec, localProxy, logger)
 
+	notifySvc := notify.NewService(st, logger)
+
 	var proxySrc monitor.ProxyTelemetrySource
 	if proxyEngine != nil {
 		proxySrc = proxyEngine
 	}
 	monSvc := monitor.NewService(st, localNode.ID, collector, proxySrc, version, logger)
+	monSvc.SetNotifyService(notifySvc)
 	monSvc.SetServiceHealedHook(func(hCtx context.Context, nodeID string) {
 		_ = nodeHub.SyncNodeRoutes(hCtx, nodeID)
 	})
@@ -102,10 +106,12 @@ func main() {
 	monSvc.Start(ctx)
 
 	deployQueue := queue.NewManager(st, nodeHub, cfg.DataDir, cfg.BuildWorkers, logger)
+	deployQueue.SetNotifyHook(notifySvc.DispatchEvent)
 	deployQueue.Start(ctx)
 
 	backupSvc := backup.NewService(st, dockerExec, cfg.DataDir, logger)
 	backupSvc.SetVolumeRunner(nodeHub, cfg.AgentImage)
+	backupSvc.SetNotifyHook(notifySvc.DispatchEvent)
 	backupSvc.Start(ctx)
 
 	if dockerAvail {
@@ -138,7 +144,15 @@ func main() {
 		})
 		savedSettings := st.GetAllSettings(ctx)
 		if savedSettings["acme_email"] != "" || savedSettings["dns01_provider"] != "" {
-			proxyEngine.ConfigureACME(savedSettings["acme_email"], savedSettings["dns01_provider"], savedSettings["cf_api_token"])
+			proxyEngine.ConfigureACMEWithConfig(proxy.ACMEProviderConfig{
+				Email:                 savedSettings["acme_email"],
+				Provider:              savedSettings["dns01_provider"],
+				CFToken:               savedSettings["cf_api_token"],
+				AliyunAccessKeyID:     savedSettings["aliyun_access_key_id"],
+				AliyunAccessKeySecret: savedSettings["aliyun_access_key_secret"],
+				TencentSecretID:       savedSettings["tencent_secret_id"],
+				TencentSecretKey:      savedSettings["tencent_secret_key"],
+			})
 		}
 		_ = nodeHub.SyncNodeRoutes(ctx, localNode.ID)
 		go func() {
@@ -154,6 +168,7 @@ func main() {
 	}
 
 	apiServer := api.NewServer(cfg, version, st, authSvc, nodeHub, deployQueue, monSvc, backupSvc, proxyEngine, webFS, logger)
+	apiServer.SetNotifyService(notifySvc)
 	apiServer.StartBackgroundTasks(ctx)
 	httpSrv := &http.Server{
 		Addr:              cfg.PanelAddr,

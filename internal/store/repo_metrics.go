@@ -399,16 +399,16 @@ func (s *Store) CreateAlertRule(ctx context.Context, r *AlertRule) error {
 		return err
 	}
 	_, err = s.exec(ctx,
-		`INSERT INTO alert_rules (id, name, scope, target_id, metric_type, operator, threshold, duration_sec, cooldown_sec, channel_type, webhook_url_enc, enabled, last_fired_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.Name, r.Scope, r.TargetID, r.MetricType, r.Operator, r.Threshold, r.DurationSec, r.CooldownSec, r.ChannelType, urlEnc, r.Enabled, r.LastFiredAt, r.CreatedAt,
+		`INSERT INTO alert_rules (id, name, scope, target_id, metric_type, operator, threshold, duration_sec, cooldown_sec, channel_id, channel_type, webhook_url_enc, enabled, last_fired_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.Name, r.Scope, r.TargetID, r.MetricType, r.Operator, r.Threshold, r.DurationSec, r.CooldownSec, r.ChannelID, r.ChannelType, urlEnc, r.Enabled, r.LastFiredAt, r.CreatedAt,
 	)
 	return err
 }
 
 func (s *Store) ListAlertRules(ctx context.Context) ([]AlertRule, error) {
 	rows, err := s.query(ctx,
-		`SELECT id, name, scope, target_id, metric_type, operator, threshold, duration_sec, cooldown_sec, channel_type, webhook_url_enc, enabled, last_fired_at, created_at
+		`SELECT id, name, scope, target_id, metric_type, operator, threshold, duration_sec, cooldown_sec, channel_id, channel_type, webhook_url_enc, enabled, last_fired_at, created_at
 		   FROM alert_rules ORDER BY created_at DESC`,
 	)
 	if err != nil {
@@ -419,13 +419,34 @@ func (s *Store) ListAlertRules(ctx context.Context) ([]AlertRule, error) {
 	for rows.Next() {
 		var r AlertRule
 		var urlEnc string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Scope, &r.TargetID, &r.MetricType, &r.Operator, &r.Threshold, &r.DurationSec, &r.CooldownSec, &r.ChannelType, &urlEnc, &r.Enabled, &r.LastFiredAt, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Scope, &r.TargetID, &r.MetricType, &r.Operator, &r.Threshold, &r.DurationSec, &r.CooldownSec, &r.ChannelID, &r.ChannelType, &urlEnc, &r.Enabled, &r.LastFiredAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.WebhookURL = s.decrypt(urlEnc)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) UpdateAlertRule(ctx context.Context, r *AlertRule) error {
+	if r.Operator == "" {
+		r.Operator = "gt"
+	}
+	if r.CooldownSec <= 0 {
+		r.CooldownSec = 300
+	}
+	if r.ChannelType == "" {
+		r.ChannelType = "webhook"
+	}
+	urlEnc, err := s.encrypt(r.WebhookURL)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx,
+		`UPDATE alert_rules SET name = ?, scope = ?, target_id = ?, metric_type = ?, operator = ?, threshold = ?, cooldown_sec = ?, channel_id = ?, channel_type = ?, webhook_url_enc = ?, enabled = ? WHERE id = ?`,
+		r.Name, r.Scope, r.TargetID, r.MetricType, r.Operator, r.Threshold, r.CooldownSec, r.ChannelID, r.ChannelType, urlEnc, r.Enabled, r.ID,
+	)
+	return err
 }
 
 func (s *Store) UpdateAlertRuleEnabled(ctx context.Context, id string, enabled bool) error {

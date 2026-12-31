@@ -82,9 +82,13 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
   const [gitUrl, setGitUrl] = useState(svc.git_url)
   const [gitBranch, setGitBranch] = useState(svc.git_branch || 'main')
   const [gitToken, setGitToken] = useState('')
+  const [gitSSHKey, setGitSSHKey] = useState('')
+  const [buildPack, setBuildPack] = useState<'auto' | 'dockerfile' | 'nixpacks'>((svc.build_pack as any) || 'auto')
+  const [buildArgs, setBuildArgs] = useState(svc.build_args || '')
   const [dockerfilePath, setDockerfilePath] = useState(svc.dockerfile_path || 'Dockerfile')
   const [buildContext, setBuildContext] = useState(svc.build_context || '.')
   const [composeYaml, setComposeYaml] = useState(svc.compose_yaml)
+  const [composePath, setComposePath] = useState(svc.compose_path || 'docker-compose.yml')
   const [command, setCommand] = useState(svc.command || '')
   const [workdir, setWorkdir] = useState(svc.workdir || '')
 
@@ -122,6 +126,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
 
   // Advanced: Webhook + Custom Docker Labels
   const [autoDeploy, setAutoDeploy] = useState(svc.auto_deploy)
+  const [webhookSecret, setWebhookSecret] = useState(svc.webhook_secret || '')
   const [labelRows, setLabelRows] = useState<{ key: string; value: string }[]>(() =>
     Object.entries(svc.custom_labels ?? {}).map(([k, v]) => ({ key: k, value: v })),
   )
@@ -134,9 +139,12 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
     setRegistryId(svc.registry_id || 'none')
     setGitUrl(svc.git_url)
     setGitBranch(svc.git_branch || 'main')
+    setBuildPack((svc.build_pack as any) || 'auto')
+    setBuildArgs(svc.build_args || '')
     setDockerfilePath(svc.dockerfile_path || 'Dockerfile')
     setBuildContext(svc.build_context || '.')
     setComposeYaml(svc.compose_yaml)
+    setComposePath(svc.compose_path || 'docker-compose.yml')
     setCommand(svc.command || '')
     setWorkdir(svc.workdir || '')
     setEnvRaw(svc.env_vars || '')
@@ -155,6 +163,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
     setHealthPort(String(svc.healthcheck_port || 0))
     setHealthInterval(String(svc.healthcheck_interval || 30))
     setAutoDeploy(svc.auto_deploy)
+    setWebhookSecret(svc.webhook_secret || '')
     setLabelRows(Object.entries(svc.custom_labels ?? {}).map(([k, v]) => ({ key: k, value: v })))
   }, [svc.id, svc.updated_at])
 
@@ -222,9 +231,13 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
         git_url: gitUrl,
         git_branch: gitBranch,
         git_token: gitToken || undefined,
+        git_ssh_key: gitSSHKey || undefined,
+        build_pack: buildPack,
+        build_args: buildArgs,
         dockerfile_path: dockerfilePath,
         build_context: buildContext,
         compose_yaml: composeYaml,
+        compose_path: composePath,
         command,
         workdir,
         env_vars: finalEnv,
@@ -242,6 +255,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
         healthcheck_port: Number(healthPort) || 0,
         healthcheck_interval: Number(healthInterval) || 30,
         auto_deploy: autoDeploy,
+        webhook_secret: webhookSecret || undefined,
         custom_labels: labelsMap,
       })
 
@@ -251,6 +265,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
           : lang === 'zh' ? '配置已保存（点击「部署」生效）' : 'Configuration saved',
       )
       setGitToken('')
+      setGitSSHKey('')
       await onReload()
       if (andDeploy) {
         await onDeploy()
@@ -416,6 +431,17 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div className="space-y-1.5">
+                        <Label>{lang === 'zh' ? '构建模式 (Build Pack)' : 'Build Pack'}</Label>
+                        <Select value={buildPack} onValueChange={(v) => setBuildPack(v as any)}>
+                          <SelectTrigger><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="auto">{lang === 'zh' ? '自动（优先 Dockerfile，缺失则自动识别）' : 'Auto (Dockerfile / Detect)'}</SelectItem>
+                            <SelectItem value="dockerfile">Dockerfile</SelectItem>
+                            <SelectItem value="nixpacks">{lang === 'zh' ? '零配置 Buildpack / Nixpacks' : 'Nixpacks / Zero-Config'}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
                         <Label>{t('project.dockerfilePath')}</Label>
                         <Input className="font-mono" value={dockerfilePath} onChange={(e) => setDockerfilePath(e.target.value)} />
                       </div>
@@ -423,18 +449,97 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                         <Label>{lang === 'zh' ? '构建上下文目录' : 'Build Context'}</Label>
                         <Input className="font-mono" value={buildContext} onChange={(e) => setBuildContext(e.target.value)} />
                       </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="space-y-1.5">
-                        <Label>{lang === 'zh' ? '私有 Git Token（可选）' : 'Git Token (opt)'}</Label>
-                        <Input type="password" className="font-mono" placeholder="留空保持不变" value={gitToken} onChange={(e) => setGitToken(e.target.value)} />
+                        <Label>{lang === 'zh' ? '私有 Git HTTPS Token（可选）' : 'Git Token (opt)'}</Label>
+                        <Input type="password" className="font-mono" placeholder={lang === 'zh' ? '留空保持不变' : 'Leave blank to keep'} value={gitToken} onChange={(e) => setGitToken(e.target.value)} />
                       </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <Label>{lang === 'zh' ? 'SSH Deploy Key 私钥（可选）' : 'SSH Deploy Key (opt)'}</Label>
+                          {svc.git_ssh_key_set && <Badge variant="success" className="text-[10px]">{lang === 'zh' ? '已配置' : 'Set'}</Badge>}
+                        </div>
+                        <Textarea
+                          className="font-mono text-[11px] min-h-[58px]"
+                          placeholder={svc.git_ssh_key_set ? (lang === 'zh' ? '留空保持已保存的 SSH 私钥不变' : 'Leave blank to keep saved key') : '-----BEGIN OPENSSH PRIVATE KEY-----'}
+                          value={gitSSHKey}
+                          onChange={(e) => setGitSSHKey(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? '构建期独立参数 Build Args（每行 KEY=VALUE，配置后不再向镜像层注入运行时环境变量）' : 'Dedicated Docker Build Args (KEY=VALUE per line)'}</Label>
+                      <Textarea
+                        className="font-mono text-xs min-h-[72px]"
+                        placeholder={"VITE_API_BASE=https://api.example.com\nNODE_OPTIONS=--max-old-space-size=2048"}
+                        value={buildArgs}
+                        onChange={(e) => setBuildArgs(e.target.value)}
+                      />
                     </div>
                   </div>
                 )}
 
                 {svc.type === 'compose' && (
-                  <div className="space-y-1.5">
-                    <Label>{t('project.composeYaml')}</Label>
-                    <Textarea className="font-mono text-xs min-h-[260px]" value={composeYaml} onChange={(e) => setComposeYaml(e.target.value)} />
+                  <div className="space-y-3.5">
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? 'Compose 来源模式' : 'Compose Source'}</Label>
+                      <div className="grid grid-cols-2 gap-2 max-w-sm">
+                        {(['raw_compose', 'git_compose'] as const).map((st) => (
+                          <button
+                            type="button"
+                            key={st}
+                            onClick={() => setSourceType(st)}
+                            className={`rounded-lg border py-2 text-xs font-medium cursor-pointer transition-colors ${
+                              sourceType === st ? 'border-foreground bg-accent text-foreground' : 'border-border text-muted-foreground'
+                            }`}
+                          >
+                            {st === 'raw_compose' ? (lang === 'zh' ? '在线 YAML 编辑' : 'Inline YAML') : (lang === 'zh' ? 'Git 仓库同步' : 'Git Repository')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {sourceType === 'git_compose' ? (
+                      <div className="space-y-3 rounded-lg border border-border/70 bg-secondary/20 p-3.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="space-y-1.5 sm:col-span-2">
+                            <Label>{t('project.gitUrl')}</Label>
+                            <Input className="font-mono" placeholder="https://github.com/org/stack.git" value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label>{t('project.gitBranch')}</Label>
+                            <Input className="font-mono" value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1.5">
+                            <Label>{lang === 'zh' ? '仓库内 Compose 文件路径' : 'Compose File Path'}</Label>
+                            <Input className="font-mono" placeholder="docker-compose.yml" value={composePath} onChange={(e) => setComposePath(e.target.value)} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label>{lang === 'zh' ? '私有 Git Token（可选）' : 'Git Token (opt)'}</Label>
+                            <Input type="password" className="font-mono" placeholder={lang === 'zh' ? '留空保持不变' : 'Leave blank to keep'} value={gitToken} onChange={(e) => setGitToken(e.target.value)} />
+                          </div>
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <Label>{lang === 'zh' ? 'SSH Deploy Key 私钥（可选）' : 'SSH Deploy Key (opt)'}</Label>
+                            {svc.git_ssh_key_set && <Badge variant="success" className="text-[10px]">{lang === 'zh' ? '已配置' : 'Set'}</Badge>}
+                          </div>
+                          <Textarea
+                            className="font-mono text-[11px] min-h-[58px]"
+                            placeholder={svc.git_ssh_key_set ? (lang === 'zh' ? '留空保持已保存的 SSH 私钥不变' : 'Leave blank to keep saved key') : '-----BEGIN OPENSSH PRIVATE KEY-----'}
+                            value={gitSSHKey}
+                            onChange={(e) => setGitSSHKey(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <Label>{t('project.composeYaml')}</Label>
+                        <Textarea className="font-mono text-xs min-h-[260px]" value={composeYaml} onChange={(e) => setComposeYaml(e.target.value)} />
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -847,6 +952,16 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                   </div>
                   <div className="rounded-md border border-border bg-black/50 p-2.5 font-mono text-[11px] break-all text-zinc-300">
                     {webhookURL}
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{lang === 'zh' ? 'Webhook 签名密钥 Secret（可选，用于校验 GitHub X-Hub-Signature-256 / GitLab X-Gitlab-Token）' : 'Webhook HMAC Secret (optional)'}</Label>
+                    <Input
+                      type="password"
+                      className="font-mono"
+                      placeholder={lang === 'zh' ? '留空表示仅验证 URL Token' : 'Optional shared secret for HMAC verification'}
+                      value={webhookSecret}
+                      onChange={(e) => setWebhookSecret(e.target.value)}
+                    />
                   </div>
                   <div className="flex items-center gap-2">
                     <Button

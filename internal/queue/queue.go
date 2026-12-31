@@ -22,16 +22,24 @@ type job struct {
 	overrideImageTag string
 }
 
+// NotifyHook dispatches system notifications (deploy_success / deploy_failed).
+type NotifyHook func(ctx context.Context, eventType, title, body, severity string)
+
 // Manager runs an in-process bounded worker pool for service deployments & rollbacks
 // with live SSE log fan-out, zero-downtime route cutover, and persistent log files.
 type Manager struct {
-	store   *store.Store
-	hub     *hub.Hub
-	dataDir string
-	workers int
-	logger  *slog.Logger
+	store      *store.Store
+	hub        *hub.Hub
+	dataDir    string
+	workers    int
+	logger     *slog.Logger
+	notifyHook NotifyHook
 
 	ch chan job
+
+	runMu          sync.Mutex
+	runningCancels map[string]context.CancelFunc
+	cancelled      map[string]bool
 
 	logMu   sync.RWMutex
 	logSubs map[string]map[chan string]struct{}
@@ -42,14 +50,27 @@ func NewManager(st *store.Store, h *hub.Hub, dataDir string, workers int, logger
 		workers = 1
 	}
 	return &Manager{
-		store:   st,
-		hub:     h,
-		dataDir: dataDir,
-		workers: workers,
-		logger:  logger,
-		ch:      make(chan job, 64),
-		logSubs: make(map[string]map[chan string]struct{}),
+		store:          st,
+		hub:            h,
+		dataDir:        dataDir,
+		workers:        workers,
+		logger:         logger,
+		ch:             make(chan job, 64),
+		runningCancels: make(map[string]context.CancelFunc),
+		cancelled:      make(map[string]bool),
+		logSubs:        make(map[string]map[chan string]struct{}),
 	}
+}
+
+func (m *Manager) SetNotifyHook(fn NotifyHook) {
+	m.notifyHook = fn
+}
+
+func (m *Manager) notifyDeploy(eventType, title, body, severity string) {
+	if m.notifyHook == nil {
+		return
+	}
+	go m.notifyHook(context.Background(), eventType, title, body, severity)
 }
 
 func (m *Manager) Start(ctx context.Context) {
@@ -157,9 +178,65 @@ func (m *Manager) worker(ctx context.Context) {
 	}
 }
 
+// Cancel aborts a queued or currently executing deployment cleanly.
+func (m *Manager) Cancel(ctx context.Context, deploymentID string) error {
+	dep, err := m.store.GetDeploymentByID(ctx, deploymentID)
+	if err != nil {
+		return err
+	}
+	if dep.Status == "success" || dep.Status == "failed" || dep.Status == "cancelled" {
+		return fmt.Errorf("deployment already finished (%s)", dep.Status)
+	}
+
+	m.runMu.Lock()
+	m.cancelled[deploymentID] = true
+	cancelFn := m.runningCancels[deploymentID]
+	m.runMu.Unlock()
+
+	logPath := filepath.Join(m.dataDir, "logs", "deployments", deploymentID+".log")
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		m.emitLog(deploymentID, f, "==> Deployment cancelled by user")
+		_ = f.Close()
+	} else {
+		m.emitLog(deploymentID, nil, "==> Deployment cancelled by user")
+	}
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	_ = m.store.UpdateDeployment(ctx, deploymentID, "cancelled", dep.ImageTag, dep.CommitSHA, "cancelled by user", time.Now().Unix())
+	if svc, serr := m.store.GetServiceByID(ctx, dep.ServiceID); serr == nil && svc != nil && svc.Status == "deploying" {
+		nextSt := "idle"
+		if svc.ContainerID != "" {
+			nextSt = "running"
+		}
+		_ = m.store.UpdateServiceRuntime(ctx, svc.ID, nextSt, svc.ContainerID, "")
+	}
+	return nil
+}
+
+func (m *Manager) isCancelled(deploymentID string) bool {
+	m.runMu.Lock()
+	defer m.runMu.Unlock()
+	return m.cancelled[deploymentID]
+}
+
 func (m *Manager) runJob(ctx context.Context, j job) {
+	if m.isCancelled(j.deploymentID) {
+		return
+	}
 	depCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
-	defer cancel()
+	m.runMu.Lock()
+	m.runningCancels[j.deploymentID] = cancel
+	m.runMu.Unlock()
+	defer func() {
+		cancel()
+		m.runMu.Lock()
+		delete(m.runningCancels, j.deploymentID)
+		delete(m.cancelled, j.deploymentID)
+		m.runMu.Unlock()
+	}()
 
 	svc, err := m.store.GetServiceByID(depCtx, j.serviceID)
 	if err != nil {
@@ -242,8 +319,19 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		},
 	}
 
-	cid, imageTag, commitSHA, err := m.hub.DeployService(depCtx, svc, j.deploymentID, opts, logFn)
+	deploySvc := m.prepareServiceForDeploy(depCtx, svc, logFn)
+	cid, imageTag, commitSHA, err := m.hub.DeployService(depCtx, deploySvc, j.deploymentID, opts, logFn)
 	if err != nil {
+		if m.isCancelled(j.deploymentID) {
+			logFn("==> Deployment aborted due to cancellation")
+			_ = m.store.UpdateDeployment(context.Background(), j.deploymentID, "cancelled", imageTag, commitSHA, "cancelled by user", time.Now().Unix())
+			nextStatus := "idle"
+			if svc.ContainerID != "" {
+				nextStatus = "running"
+			}
+			_ = m.store.UpdateServiceRuntime(context.Background(), svc.ID, nextStatus, svc.ContainerID, "")
+			return
+		}
 		logFn("ERROR: " + err.Error())
 		_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "failed", imageTag, commitSHA, err.Error(), time.Now().Unix())
 
@@ -275,6 +363,12 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 			_ = m.hub.SyncNodeRoutes(depCtx, svc.NodeID)
 		}
 		m.logger.Error("deployment failed", "deployment", j.deploymentID, "service", svc.Name, "effective_status", nextStatus, "err", err)
+		m.notifyDeploy(
+			"deploy_failed",
+			fmt.Sprintf("服务「%s」部署失败", svc.Name),
+			fmt.Sprintf("部署 ID: %s\n节点: %s\n错误: %s", j.deploymentID, svc.NodeID, err.Error()),
+			"critical",
+		)
 		return
 	}
 
@@ -287,4 +381,10 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 	_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "success", imageTag, commitSHA, "", time.Now().Unix())
 	logFn("==> Deployment succeeded!")
 	m.logger.Info("deployment succeeded", "deployment", j.deploymentID, "service", svc.Name)
+	m.notifyDeploy(
+		"deploy_success",
+		fmt.Sprintf("服务「%s」部署成功", svc.Name),
+		fmt.Sprintf("部署 ID: %s\n镜像: %s\n节点: %s", j.deploymentID, imageTag, svc.NodeID),
+		"info",
+	)
 }

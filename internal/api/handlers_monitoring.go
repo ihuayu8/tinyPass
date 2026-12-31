@@ -1067,19 +1067,103 @@ func (s *Server) handleToggleAlertRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Name        *string  `json:"name"`
+		Scope       *string  `json:"scope"`
+		TargetID    *string  `json:"target_id"`
+		MetricType  *string  `json:"metric_type"`
+		Operator    *string  `json:"operator"`
+		Threshold   *float64 `json:"threshold"`
+		DurationSec *int     `json:"duration_sec"`
+		CooldownSec *int     `json:"cooldown_sec"`
+		ChannelID   *string  `json:"channel_id"`
+		ChannelType *string  `json:"channel_type"`
+		WebhookURL  *string  `json:"webhook_url"`
+		Enabled     *bool    `json:"enabled"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if err := s.store.UpdateAlertRuleEnabled(r.Context(), id, req.Enabled); err != nil {
+	hasFieldEdits := req.Name != nil || req.Scope != nil || req.TargetID != nil || req.MetricType != nil ||
+		req.Operator != nil || req.Threshold != nil || req.DurationSec != nil || req.CooldownSec != nil ||
+		req.ChannelID != nil || req.ChannelType != nil || req.WebhookURL != nil
+	if !hasFieldEdits {
+		enabled := false
+		if req.Enabled != nil {
+			enabled = *req.Enabled
+		}
+		if err := s.store.UpdateAlertRuleEnabled(r.Context(), id, enabled); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.audit(r, "alert_rule.toggle", "alert_rule", id, map[string]any{"enabled": enabled})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled})
+		return
+	}
+
+	rules, err := s.store.ListAlertRules(r.Context())
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "alert_rule.toggle", "alert_rule", id, map[string]any{"enabled": req.Enabled})
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": req.Enabled})
+	var existing *store.AlertRule
+	for i := range rules {
+		if rules[i].ID == id {
+			cp := rules[i]
+			existing = &cp
+			break
+		}
+	}
+	if existing == nil {
+		writeErr(w, http.StatusNotFound, "alert rule not found")
+		return
+	}
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		existing.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Scope != nil && strings.TrimSpace(*req.Scope) != "" {
+		existing.Scope = strings.TrimSpace(*req.Scope)
+	}
+	if req.TargetID != nil {
+		existing.TargetID = strings.TrimSpace(*req.TargetID)
+		if existing.TargetID == "" {
+			existing.TargetID = "*"
+		}
+	}
+	if req.MetricType != nil && strings.TrimSpace(*req.MetricType) != "" {
+		existing.MetricType = strings.TrimSpace(*req.MetricType)
+	}
+	if req.Operator != nil && strings.TrimSpace(*req.Operator) != "" {
+		existing.Operator = strings.TrimSpace(*req.Operator)
+	}
+	if req.Threshold != nil {
+		existing.Threshold = *req.Threshold
+	}
+	if req.DurationSec != nil {
+		existing.DurationSec = *req.DurationSec
+	}
+	if req.CooldownSec != nil {
+		existing.CooldownSec = *req.CooldownSec
+	}
+	if req.ChannelID != nil {
+		existing.ChannelID = strings.TrimSpace(*req.ChannelID)
+	}
+	if req.ChannelType != nil {
+		existing.ChannelType = strings.TrimSpace(*req.ChannelType)
+	}
+	if req.WebhookURL != nil {
+		existing.WebhookURL = strings.TrimSpace(*req.WebhookURL)
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+	if err := s.store.UpdateAlertRule(r.Context(), existing); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "alert_rule.update", "alert_rule", existing.ID, map[string]any{"name": existing.Name, "scope": existing.Scope, "target_id": existing.TargetID})
+	writeJSON(w, http.StatusOK, existing)
 }
 
 func (s *Server) handleDeleteAlertRule(w http.ResponseWriter, r *http.Request) {

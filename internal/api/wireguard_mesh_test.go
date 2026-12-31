@@ -461,6 +461,35 @@ func TestWireGuardSafetyGateBlocksSwarmSwitchWhenTunnelFails(t *testing.T) {
 }
 
 func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "down"})
+}
+
+func TestWireGuardRepairLoopbackManagerWithReadyWorkers(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready"})
+}
+
+func TestWireGuardRepairStopsIfManagerStillAdvertisesLoopback(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", keepLoopback: true})
+}
+
+func TestWireGuardRepairSkipsHealthyManagerDespiteOldAgentWarning(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", healthy: true})
+}
+
+func TestWireGuardRepairRechecksManagerAfterWorkersRejoin(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", revertAfterRejoin: true})
+}
+
+type managerRepairScenario struct {
+	workerState       string
+	keepLoopback      bool
+	healthy           bool
+	revertAfterRejoin bool
+}
+
+func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
+	t.Helper()
+	workerState := scenario.workerState
 	s, st, _, _, owner := setupNodeVisibilityServer(t, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -532,8 +561,29 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 		},
 	}
 
+	wantDown := 2
+	if workerState == "ready" {
+		// Only ManagerStatus.Addr is broken. Even /info and the other
+		// Swarm addresses look correct, and all tunnels are working.
+		sw.NodeAddr = "10.200.0.1"
+		sw.RemoteManagers = []string{"10.200.0.1:2377"}
+		sw.SwarmNodes[0].Addr = sw.NodeAddr
+		sw.SwarmNodes[1].State = workerState
+		sw.SwarmNodes[2].State = workerState
+		wantDown = 0
+	}
+	if scenario.healthy {
+		// An older agent can flag NodeAddr even with a valid Raft endpoint.
+		sw.NodeAddr = "127.0.0.1"
+		sw.SwarmNodes[0].Addr = sw.NodeAddr
+		sw.SwarmNodes[0].ManagerAddr = "10.200.0.1:2377"
+		sw.LoopbackAdvertiseWarning = true
+	}
+
 	wgApplied := map[string]docker.WireGuardSetupRequest{}
 	dataPathSeen := map[string]string{}
+	var initRequest docker.SwarmActionRequest
+	var initCount, removed int
 	var wg sync.WaitGroup
 	agentCtx, stopAgents := context.WithCancel(ctx)
 	defer wg.Wait()
@@ -614,17 +664,29 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 					mu.Lock()
 					switch req.Action {
 					case "init":
+						initRequest = req
+						initCount++
 						dataPathSeen[hostname] = req.DataPathAddr
 						sw.NodeAddr = req.AdvertiseAddr
 						sw.RemoteManagers = []string{req.AdvertiseAddr + ":2377"}
 						sw.SwarmNodes[0].Addr = req.AdvertiseAddr
-						sw.SwarmNodes[0].ManagerAddr = req.AdvertiseAddr + ":2377"
+						if !scenario.keepLoopback {
+							sw.SwarmNodes[0].ManagerAddr = req.AdvertiseAddr + ":2377"
+							if workerState == "ready" {
+								sw.SwarmNodes[1].State = "unknown"
+								sw.SwarmNodes[2].State = "unknown"
+							}
+						}
 					case "rejoin":
 						dataPathSeen[hostname] = req.DataPathAddr
 						sw.SwarmNodes = append(sw.SwarmNodes, docker.SwarmNodeInfo{
 							ID: "new-" + swarmID, Hostname: hostname, Role: "worker", State: "ready", Availability: "active", Addr: req.AdvertiseAddr,
 						})
 					case "remove_node":
+						removed++
+						if scenario.revertAfterRejoin {
+							sw.SwarmNodes[0].ManagerAddr = "127.0.0.1:2377"
+						}
 						var kept []docker.SwarmNodeInfo
 						for _, sn := range sw.SwarmNodes {
 							if sn.ID != req.SwarmNodeID {
@@ -667,7 +729,7 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 	connectNode("w73omnqqx4hr", "ip-172-26-9-71", "54.252.10.20", "172.26.9.71", false)
 	time.Sleep(100 * time.Millisecond)
 
-	// 1. Inspect Swarm: must flag NeedsRepair=true, Active=false, DownOnlineAgents=2.
+	// 1. Inspect Swarm: a loopback Raft endpoint always requires repair.
 	swReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+mgrNode.ID+"/swarm", nil)
 	swReq.Header.Set("Authorization", "Bearer "+owner)
 	swRec := httptest.NewRecorder()
@@ -679,11 +741,17 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 	if err := json.Unmarshal(swRec.Body.Bytes(), &swInfo); err != nil {
 		t.Fatal(err)
 	}
-	if swInfo.WireGuardMesh == nil || !swInfo.WireGuardMesh.NeedsRepair || swInfo.WireGuardMesh.Active || swInfo.WireGuardMesh.DownOnlineAgents != 2 {
-		t.Fatalf("expected wireguard needs_repair=true, active=false, down_online_agents=2; got %+v", swInfo.WireGuardMesh)
+	wantMode := "loopback"
+	if scenario.healthy {
+		wantMode = "private"
+	}
+	wantRepair := !scenario.healthy
+	if swInfo.NetworkMode != wantMode || swInfo.LoopbackAdvertiseWarning != wantRepair || swInfo.WireGuardMesh == nil ||
+		swInfo.WireGuardMesh.NeedsRepair != wantRepair || swInfo.WireGuardMesh.Active != scenario.healthy || swInfo.WireGuardMesh.DownOnlineAgents != wantDown {
+		t.Fatalf("expected %s manager and %d down workers, got mode=%s summary=%+v", wantMode, wantDown, swInfo.NetworkMode, swInfo.WireGuardMesh)
 	}
 
-	// 2. WireGuard plan must include Manager + both down-but-online workers (3 members, excluding dead-ghost-1)
+	// 2. WireGuard plan must include Manager + both online workers (3 members, excluding dead-ghost-1)
 	// and automatically pick up Worker 1's new live public IP 13.239.97.149.
 	planReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/plan", nil)
 	planReq.Header.Set("Authorization", "Bearer "+owner)
@@ -696,22 +764,24 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 	if err := json.Unmarshal(planRec.Body.Bytes(), &plan); err != nil {
 		t.Fatal(err)
 	}
-	if !plan.NeedsRepair || len(plan.Members) != 3 {
-		t.Fatalf("expected needs_repair=true and 3 recoverable members, got needs_repair=%v len=%d members=%+v", plan.NeedsRepair, len(plan.Members), plan.Members)
+	if plan.NeedsRepair != wantRepair || len(plan.Members) != 3 {
+		t.Fatalf("unexpected repair plan: needs_repair=%v len=%d members=%+v", plan.NeedsRepair, len(plan.Members), plan.Members)
+	}
+	if !scenario.healthy && !strings.Contains(plan.RepairReason, "127.0.0.1:2377") {
+		t.Fatalf("missing actual ManagerStatus.Addr in repair plan: %q", plan.RepairReason)
 	}
 	byHost := map[string]WireGuardMeshMemberPlan{}
 	for _, m := range plan.Members {
 		byHost[m.Hostname] = m
 	}
-	if byHost["ip-172-26-5-187"].EndpointIP != "13.239.97.149" || byHost["ip-172-26-5-187"].MeshIP != "10.200.0.2" || byHost["ip-172-26-5-187"].State != "down" {
+	if byHost["ip-172-26-5-187"].EndpointIP != "13.239.97.149" || byHost["ip-172-26-5-187"].MeshIP != "10.200.0.2" || byHost["ip-172-26-5-187"].State != workerState {
 		t.Fatalf("unexpected worker1 plan: %+v", byHost["ip-172-26-5-187"])
 	}
-	if byHost["ip-172-26-9-71"].EndpointIP != "54.252.10.20" || byHost["ip-172-26-9-71"].MeshIP != "10.200.0.3" || byHost["ip-172-26-9-71"].State != "down" {
+	if byHost["ip-172-26-9-71"].EndpointIP != "54.252.10.20" || byHost["ip-172-26-9-71"].MeshIP != "10.200.0.3" || byHost["ip-172-26-9-71"].State != workerState {
 		t.Fatalf("unexpected worker2 plan: %+v", byHost["ip-172-26-9-71"])
 	}
 
-	// 3. Apply WireGuard repair: rebuilds Manager on 10.200.0.1, rejoins both down workers with DataPathAddr,
-	// removes old down/ghost entries, and clears NeedsRepair!
+	// 3. Apply WireGuard repair and verify the manager before rejoining any workers.
 	body := `{"interface_name":"tpwg0","subnet_cidr":"10.200.0.0/24","listen_port":51820,"mtu":1420,"auto_switch_swarm":true}`
 	applyReq := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/apply", strings.NewReader(body))
 	applyReq.Header.Set("Authorization", "Bearer "+owner)
@@ -740,21 +810,45 @@ func TestWireGuardRepairRecoversLoopbackManagerAndDownOnlineWorkers(t *testing.T
 		time.Sleep(150 * time.Millisecond)
 	}
 
+	mu.Lock()
+	defer mu.Unlock()
+	if scenario.healthy {
+		if initCount != 0 || len(dataPathSeen) != 0 || removed != 0 || job.Status != "completed" || !job.SwarmSwitched || job.SwarmSwitchJob != nil {
+			t.Fatalf("healthy cluster should skip rebuild and rejoin, got job=%+v", job)
+		}
+		return
+	}
+	if initCount != 1 || !initRequest.ForceNewCluster || initRequest.AdvertiseAddr != "10.200.0.1" || initRequest.DataPathAddr != "10.200.0.1" {
+		t.Fatalf("expected one manager rebuild on 10.200.0.1, got count=%d request=%+v logs=%v", initCount, initRequest, job.Logs)
+	}
+	if scenario.keepLoopback || scenario.revertAfterRejoin {
+		if job.Status != "partial" || !job.TunnelVerified || job.SwarmSwitched || !strings.Contains(job.Error, "127.0.0.1:2377") || !strings.Contains(job.Error, "10.200.0.1:2377") {
+			t.Fatalf("stale Raft address must fail verification: status=%s switched=%t err=%q logs=%v", job.Status, job.SwarmSwitched, job.Error, job.Logs)
+		}
+		if job.SwarmSwitchJob == nil || job.Swarm == nil || job.Swarm.WireGuardMesh == nil || !job.Swarm.WireGuardMesh.NeedsRepair {
+			t.Fatalf("missing failed Manager status: %+v", job)
+		}
+		if scenario.keepLoopback && (len(dataPathSeen) != 1 || removed != 0 || job.SwarmSwitchJob.Status != "failed") {
+			t.Fatalf("must keep workers intact, actions=%v removed=%d status=%s", dataPathSeen, removed, job.SwarmSwitchJob.Status)
+		}
+		if scenario.revertAfterRejoin && (len(dataPathSeen) != 3 || removed == 0 || job.SwarmSwitchJob.Status != "partial") {
+			t.Fatalf("expected failed final verification, actions=%v removed=%d status=%s", dataPathSeen, removed, job.SwarmSwitchJob.Status)
+		}
+		return
+	}
 	if job.Status != "completed" || !job.TunnelVerified || !job.SwarmSwitched {
 		t.Fatalf("expected completed repair job, got status=%s verified=%v switched=%v err=%q logs=%v", job.Status, job.TunnelVerified, job.SwarmSwitched, job.Error, job.Logs)
 	}
-	mu.Lock()
 	dpMgr := dataPathSeen["ip-172-26-5-22"]
 	dpW1 := dataPathSeen["ip-172-26-5-187"]
 	dpW2 := dataPathSeen["ip-172-26-9-71"]
-	mu.Unlock()
 	if dpMgr != "10.200.0.1" || dpW1 != "10.200.0.2" || dpW2 != "10.200.0.3" {
 		t.Fatalf("expected explicit DataPathAddr for all nodes, got mgr=%q w1=%q w2=%q", dpMgr, dpW1, dpW2)
 	}
 	if job.Swarm == nil || job.Swarm.WireGuardMesh == nil || !job.Swarm.WireGuardMesh.SwarmUsingWG || job.Swarm.WireGuardMesh.NeedsRepair {
 		t.Fatalf("expected healed Swarm WireGuard status with needs_repair=false, got %+v", job.Swarm)
 	}
-	if len(job.Swarm.SwarmNodes) != 3 {
+	if len(job.Swarm.SwarmNodes) != 3 || job.Swarm.SwarmNodes[0].ManagerAddr != "10.200.0.1:2377" {
 		t.Fatalf("expected 3 healthy nodes after cleanup of old down/ghost entries, got %+v", job.Swarm.SwarmNodes)
 	}
 }

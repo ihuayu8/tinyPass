@@ -473,6 +473,22 @@ func TestEnsureSwarmNodeAgentService_CreateNoopAndRemove(t *testing.T) {
 }
 
 func TestDetectSwarmNetworkMode_ManagerStatusAddrQuirk(t *testing.T) {
+	// A usable node address and another reachable manager cannot fix this
+	// manager's own Raft endpoint.
+	for _, endpoint := range []string{"127.0.0.1:2377", "0.0.0.0:2377", "[::1]:2377", "[::]:2377"} {
+		info := &SwarmClusterInfo{
+			LocalNodeState: "active", ControlAvailable: true, NodeID: "mgr-1", NodeAddr: "10.200.0.1",
+			RemoteManagers: []string{"10.200.0.2:2377"},
+			SwarmNodes: []SwarmNodeInfo{
+				{ID: "mgr-1", Role: "manager", State: "ready", IsSelf: true, Addr: "10.200.0.1", ManagerAddr: endpoint},
+				{ID: "mgr-2", Role: "manager", State: "ready", Addr: "10.200.0.2", ManagerAddr: "10.200.0.2:2377"},
+			},
+		}
+		if got := DetectSwarmNetworkMode(info); got != "loopback" {
+			t.Errorf("ManagerStatus.Addr=%q: expected loopback, got %q", endpoint, got)
+		}
+	}
+
 	// Leader reports Status.Addr=0.0.0.0 or 127.0.0.1 while ManagerAddr is 10.200.0.1:2377
 	// and remote workers are ready on WireGuard IPs -> must classify as "private", not "loopback".
 	for _, rawAddr := range []string{"0.0.0.0", "127.0.0.1"} {

@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1275,7 +1277,7 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "service name is required")
 		return
 	}
-	env, err := s.store.GetDefaultEnvironment(r.Context(), projectID)
+	env, err := s.resolveProjectEnvironment(r.Context(), projectID, req.EnvironmentID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "project environment not found")
 		return
@@ -1318,6 +1320,8 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 			sv.WebhookToken = tok
 		}
 	}
+	sv.GitToken = ""
+	sv.GitSSHKey = ""
 	writeJSON(w, http.StatusOK, sv)
 }
 
@@ -1335,13 +1339,23 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 	req := *existing
 	prevGitToken := existing.GitToken
+	prevGitSSHKey := existing.GitSSHKey
+	prevWebhookSecret := existing.WebhookSecret
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	req.ID = existing.ID
 	req.ProjectID = existing.ProjectID
-	req.EnvironmentID = existing.EnvironmentID
+	if req.EnvironmentID != "" && req.EnvironmentID != existing.EnvironmentID {
+		if env, err := s.resolveProjectEnvironment(r.Context(), existing.ProjectID, req.EnvironmentID); err == nil && env != nil {
+			req.EnvironmentID = env.ID
+		} else {
+			req.EnvironmentID = existing.EnvironmentID
+		}
+	} else {
+		req.EnvironmentID = existing.EnvironmentID
+	}
 	if req.NodeID == "" {
 		req.NodeID = existing.NodeID
 	}
@@ -1350,6 +1364,12 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.GitToken == "" {
 		req.GitToken = prevGitToken
+	}
+	if req.GitSSHKey == "" {
+		req.GitSSHKey = prevGitSSHKey
+	}
+	if req.WebhookSecret == "" {
+		req.WebhookSecret = prevWebhookSecret
 	}
 	if req.Replicas <= 0 {
 		req.Replicas = existing.Replicas
@@ -1370,6 +1390,10 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "service.update", "service", id, map[string]any{"name": req.Name})
 	updated, _ := s.store.GetServiceByID(r.Context(), id)
+	if updated != nil {
+		updated.GitToken = ""
+		updated.GitSSHKey = ""
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -1536,6 +1560,157 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "domain.create", "domain", req.ID, map[string]any{"host": req.Host, "service_id": sv.ID, "skip_dns_check": req.SkipDNSCheck})
 	writeJSON(w, http.StatusCreated, req.Domain)
+}
+
+func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	dom, err := s.store.GetDomainByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sv, err := s.store.GetServiceByID(r.Context(), dom.ServiceID)
+	if err == nil && !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+
+	var req struct {
+		TargetService   *string           `json:"target_service"`
+		TargetPort      *int              `json:"target_port"`
+		PathPrefix      *string           `json:"path_prefix"`
+		HTTPSEnabled    *bool             `json:"https_enabled"`
+		ForceHTTPS      *bool             `json:"force_https"`
+		CustomHeaders   map[string]string `json:"custom_headers"`
+		CustomCertPEM   *string           `json:"custom_cert_pem"`
+		CustomKeyPEM    *string           `json:"custom_key_pem"`
+		ClearCustomCert bool              `json:"clear_custom_cert"`
+		BasicAuthUser   *string           `json:"basic_auth_user"`
+		BasicAuthPass   *string           `json:"basic_auth_pass"`
+		ClearBasicAuth  bool              `json:"clear_basic_auth"`
+		IPAllowlist     *string           `json:"ip_allowlist"`
+		IPDenylist      *string           `json:"ip_denylist"`
+		RateLimitRPS    *int              `json:"rate_limit_rps"`
+		RedirectURL     *string           `json:"redirect_url"`
+		RedirectCode    *int              `json:"redirect_code"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.TargetService != nil {
+		dom.TargetService = strings.TrimSpace(*req.TargetService)
+	}
+	if req.TargetPort != nil && *req.TargetPort > 0 {
+		dom.TargetPort = *req.TargetPort
+	}
+	if req.PathPrefix != nil {
+		p := strings.TrimSpace(*req.PathPrefix)
+		if p == "" {
+			p = "/"
+		}
+		dom.PathPrefix = p
+	}
+	if req.HTTPSEnabled != nil {
+		dom.HTTPSEnabled = *req.HTTPSEnabled
+	}
+	if req.ForceHTTPS != nil {
+		dom.ForceHTTPS = *req.ForceHTTPS
+	}
+	if req.CustomHeaders != nil {
+		dom.CustomHeaders = req.CustomHeaders
+	}
+	if req.ClearCustomCert {
+		dom.CustomCertPEM = ""
+		dom.CustomKeyPEM = ""
+		dom.HasCustomCert = false
+	} else {
+		if req.CustomCertPEM != nil && strings.TrimSpace(*req.CustomCertPEM) != "" {
+			dom.CustomCertPEM = strings.TrimSpace(*req.CustomCertPEM)
+		}
+		if req.CustomKeyPEM != nil && strings.TrimSpace(*req.CustomKeyPEM) != "" {
+			dom.CustomKeyPEM = strings.TrimSpace(*req.CustomKeyPEM)
+		}
+	}
+
+	var customCertExp int64
+	var customCertStatus string
+	if dom.CustomCertPEM != "" || dom.CustomKeyPEM != "" {
+		if dom.CustomCertPEM == "" || dom.CustomKeyPEM == "" {
+			writeErr(w, http.StatusBadRequest, "自定义证书必须同时提供 PEM 证书与私钥")
+			return
+		}
+		pair, perr := tls.X509KeyPair([]byte(dom.CustomCertPEM), []byte(dom.CustomKeyPEM))
+		if perr != nil {
+			writeErr(w, http.StatusBadRequest, "证书与私钥不匹配或 PEM 格式无效: "+perr.Error())
+			return
+		}
+		dom.HasCustomCert = true
+		dom.HTTPSEnabled = true
+		if len(pair.Certificate) > 0 {
+			if leaf, xerr := x509.ParseCertificate(pair.Certificate[0]); xerr == nil {
+				customCertExp = leaf.NotAfter.Unix()
+				if time.Until(leaf.NotAfter) < 7*24*time.Hour {
+					customCertStatus = "expiring"
+				} else {
+					customCertStatus = "active"
+				}
+			}
+		}
+	}
+
+	if req.ClearBasicAuth {
+		dom.BasicAuthUser = ""
+		dom.BasicAuthPass = ""
+		dom.HasBasicAuth = false
+	} else {
+		if req.BasicAuthUser != nil {
+			dom.BasicAuthUser = strings.TrimSpace(*req.BasicAuthUser)
+		}
+		if req.BasicAuthPass != nil && *req.BasicAuthPass != "" {
+			dom.BasicAuthPass = *req.BasicAuthPass
+		}
+		dom.HasBasicAuth = dom.BasicAuthUser != "" && dom.BasicAuthPass != ""
+	}
+	if req.IPAllowlist != nil {
+		dom.IPAllowlist = strings.TrimSpace(*req.IPAllowlist)
+	}
+	if req.IPDenylist != nil {
+		dom.IPDenylist = strings.TrimSpace(*req.IPDenylist)
+	}
+	if req.RateLimitRPS != nil && *req.RateLimitRPS >= 0 {
+		dom.RateLimitRPS = *req.RateLimitRPS
+	}
+	if req.RedirectURL != nil {
+		dom.RedirectURL = strings.TrimSpace(*req.RedirectURL)
+	}
+	if req.RedirectCode != nil {
+		dom.RedirectCode = *req.RedirectCode
+	}
+
+	if err := s.store.UpdateDomain(r.Context(), dom); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if customCertStatus != "" {
+		_ = s.store.UpdateDomainTLSWithError(r.Context(), dom.ID, customCertStatus, customCertExp, "")
+		dom.TLSStatus = customCertStatus
+		dom.TLSExpiresAt = customCertExp
+		dom.TLSLastError = ""
+	}
+	_ = s.hub.SyncNodeRoutes(r.Context(), dom.NodeID)
+	s.audit(r, "domain.update", "domain", dom.ID, map[string]any{
+		"host":            dom.Host,
+		"has_custom_cert": dom.HasCustomCert,
+		"has_basic_auth":  dom.HasBasicAuth,
+		"rate_limit_rps":  dom.RateLimitRPS,
+		"redirect_url":    dom.RedirectURL,
+	})
+	writeJSON(w, http.StatusOK, dom)
 }
 
 func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {

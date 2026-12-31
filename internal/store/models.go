@@ -241,8 +241,13 @@ type Service struct {
 	GitURL              string        `json:"git_url"`
 	GitBranch           string        `json:"git_branch"`
 	GitToken            string        `json:"git_token,omitempty"`
+	GitSSHKey           string        `json:"git_ssh_key,omitempty"`
+	GitSSHKeySet        bool          `json:"git_ssh_key_set,omitempty"`
+	BuildPack           string        `json:"build_pack,omitempty"` // dockerfile | auto | nixpacks
+	BuildArgs           string        `json:"build_args,omitempty"`
 	DockerfilePath      string        `json:"dockerfile_path"`
 	BuildContext        string        `json:"build_context"`
+	ComposePath         string        `json:"compose_path,omitempty"`
 	ComposeYAML         string        `json:"compose_yaml"`
 	EnvVars             string            `json:"env_vars"` // KEY=VALUE lines
 	Volumes             []VolumeMount     `json:"volumes"`
@@ -262,6 +267,7 @@ type Service struct {
 	HealthcheckInterval int               `json:"healthcheck_interval"`
 	CustomLabels        map[string]string `json:"custom_labels"`
 	WebhookToken        string            `json:"webhook_token"`
+	WebhookSecret       string            `json:"webhook_secret,omitempty"`
 	AutoDeploy          bool          `json:"auto_deploy"`
 	ZeroDowntime        bool          `json:"zero_downtime"`
 	DBEngine            string        `json:"db_engine,omitempty"` // postgres | mysql | mariadb | redis | mongo
@@ -306,6 +312,17 @@ type Domain struct {
 	TLSExpiresAt  int64             `json:"tls_expires_at"`
 	TLSLastError  string            `json:"tls_error,omitempty"`
 	CustomHeaders map[string]string `json:"custom_headers"`
+	CustomCertPEM string            `json:"custom_cert_pem,omitempty"`
+	CustomKeyPEM  string            `json:"-"`
+	HasCustomCert bool              `json:"has_custom_cert,omitempty"`
+	BasicAuthUser string            `json:"basic_auth_user,omitempty"`
+	BasicAuthPass string            `json:"-"`
+	HasBasicAuth  bool              `json:"has_basic_auth,omitempty"`
+	IPAllowlist   string            `json:"ip_allowlist,omitempty"`
+	IPDenylist    string            `json:"ip_denylist,omitempty"`
+	RateLimitRPS  int               `json:"rate_limit_rps,omitempty"`
+	RedirectURL   string            `json:"redirect_url,omitempty"`
+	RedirectCode  int               `json:"redirect_code,omitempty"`
 	CreatedAt     int64             `json:"created_at"`
 	UpdatedAt     int64             `json:"updated_at"`
 }
@@ -414,11 +431,56 @@ type AlertRule struct {
 	Threshold   float64 `json:"threshold"`
 	DurationSec int     `json:"duration_sec"`
 	CooldownSec int     `json:"cooldown_sec"`
-	ChannelType string  `json:"channel_type"` // webhook | telegram | feishu | dingtalk | discord
+	ChannelID   string  `json:"channel_id,omitempty"`
+	ChannelType string  `json:"channel_type"` // webhook | telegram | feishu | dingtalk | wecom | slack | discord | email
 	WebhookURL  string  `json:"webhook_url"`
 	Enabled     bool    `json:"enabled"`
 	LastFiredAt int64   `json:"last_fired_at"`
 	CreatedAt   int64   `json:"created_at"`
+}
+
+type NotificationChannel struct {
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Type      string            `json:"type"` // webhook | feishu | dingtalk | wecom | telegram | slack | discord | email
+	Config    map[string]string `json:"config"`
+	Events    []string          `json:"events"` // deploy_success | deploy_failed | backup_failed | cert_expiring | cron_failed | alert_fired
+	Enabled   bool              `json:"enabled"`
+	CreatedAt int64             `json:"created_at"`
+	UpdatedAt int64             `json:"updated_at"`
+}
+
+type CronJob struct {
+	ID           string `json:"id"`
+	ProjectID    string `json:"project_id"`
+	ServiceID    string `json:"service_id,omitempty"`
+	ServiceName  string `json:"service_name,omitempty"`
+	NodeID       string `json:"node_id"`
+	Name         string `json:"name"`
+	Mode         string `json:"mode"` // exec | container
+	CronExpr     string `json:"cron_expr"`
+	Command      string `json:"command"`
+	Image        string `json:"image,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	TimeoutSec   int    `json:"timeout_sec"`
+	NotifyOnFail bool   `json:"notify_on_fail"`
+	LastRunAt    int64  `json:"last_run_at"`
+	LastStatus   string `json:"last_status"` // idle | running | success | failed
+	NextRunAt    int64  `json:"next_run_at"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type CronRun struct {
+	ID         string `json:"id"`
+	JobID      string `json:"job_id"`
+	Status     string `json:"status"` // running | success | failed
+	ExitCode   int    `json:"exit_code"`
+	Output     string `json:"output"`
+	ErrorMsg   string `json:"error_msg,omitempty"`
+	StartedAt  int64  `json:"started_at"`
+	FinishedAt int64  `json:"finished_at"`
+	DurationMs int64  `json:"duration_ms"`
 }
 
 type AlertEvent struct {

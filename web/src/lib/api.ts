@@ -853,6 +853,15 @@ export interface Domain {
   tls_expires_at: number
   tls_error?: string
   custom_headers: Record<string, string>
+  custom_cert_pem?: string
+  has_custom_cert?: boolean
+  basic_auth_user?: string
+  has_basic_auth?: boolean
+  ip_allowlist?: string
+  ip_denylist?: string
+  rate_limit_rps?: number
+  redirect_url?: string
+  redirect_code?: number
   created_at: number
 }
 
@@ -900,6 +909,14 @@ export interface Registry {
   created_at: number
 }
 
+export interface Environment {
+  id: string
+  project_id: string
+  name: string
+  shared_env: string
+  created_at: number
+}
+
 export interface Service {
   id: string
   environment_id: string
@@ -909,14 +926,19 @@ export interface Service {
   registry_id: string
   name: string
   type: 'app' | 'compose' | 'database'
-  source_type: 'image' | 'git' | 'raw_compose'
+  source_type: 'image' | 'git' | 'raw_compose' | 'git_compose'
   image: string
   git_url: string
   git_branch: string
   git_token?: string
+  git_ssh_key?: string
+  git_ssh_key_set?: boolean
+  build_pack?: 'auto' | 'dockerfile' | 'nixpacks' | string
+  build_args?: string
   dockerfile_path: string
   build_context: string
   compose_yaml: string
+  compose_path?: string
   env_vars: string
   volumes: VolumeMount[]
   file_mounts: FileMount[]
@@ -935,6 +957,7 @@ export interface Service {
   healthcheck_interval: number
   custom_labels: Record<string, string>
   webhook_token: string
+  webhook_secret?: string
   auto_deploy: boolean
   zero_downtime: boolean
   db_engine?: string
@@ -970,15 +993,102 @@ export interface AlertRule {
   scope: 'node' | 'container' | 'app'
   target_id: string
   metric_type: string
-  operator: 'gt' | 'lt' | 'eq'
+  operator: 'gt' | 'gte' | 'lt' | 'lte' | 'eq'
   threshold: number
   duration_sec: number
   cooldown_sec: number
-  channel_type: 'webhook' | 'feishu' | 'dingtalk' | 'discord' | 'telegram'
+  channel_id?: string
+  channel_type: 'webhook' | 'feishu' | 'dingtalk' | 'wecom' | 'slack' | 'discord' | 'telegram' | 'email'
   webhook_url: string
   enabled: boolean
   last_fired_at: number
   created_at: number
+}
+
+export interface NotificationChannel {
+  id: string
+  name: string
+  type: 'webhook' | 'feishu' | 'dingtalk' | 'wecom' | 'telegram' | 'slack' | 'discord' | 'email'
+  config: Record<string, string>
+  events: string[]
+  enabled: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface CronJob {
+  id: string
+  project_id: string
+  service_id: string
+  service_name?: string
+  node_id: string
+  name: string
+  mode: 'exec' | 'container'
+  cron_expr: string
+  command: string
+  image: string
+  enabled: boolean
+  timeout_sec: number
+  notify_on_fail: boolean
+  last_run_at: number
+  last_status: string
+  next_run_at: number
+  created_at: number
+  updated_at: number
+}
+
+export interface CronRun {
+  id: string
+  job_id: string
+  status: 'running' | 'success' | 'failed' | string
+  exit_code: number
+  output: string
+  error_msg: string
+  started_at: number
+  finished_at: number
+  duration_ms: number
+}
+
+export interface DockerImageItem {
+  id: string
+  repo_tags: string[]
+  size: number
+  created: number
+  in_use: boolean
+}
+
+export interface DockerVolumeItem {
+  name: string
+  driver: string
+  mountpoint: string
+  created_at: string
+  in_use: boolean
+}
+
+export interface DockerNetworkItem {
+  id: string
+  name: string
+  driver: string
+  scope: string
+  internal: boolean
+  containers: number
+  protected: boolean
+}
+
+export interface DockerResourcesSnapshot {
+  images: DockerImageItem[]
+  volumes: DockerVolumeItem[]
+  networks: DockerNetworkItem[]
+}
+
+export interface ServiceFileEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  is_link?: boolean
+  size: number
+  mode: string
+  mod_time: string
 }
 
 export interface AlertEvent {
@@ -1066,6 +1176,8 @@ export interface SystemSettings {
   acme_email: string
   dns01_provider: string
   cf_token_set: boolean
+  aliyun_ak_set?: boolean
+  tencent_ak_set?: boolean
   template_feed: string
   metrics_retention_days: number
   audit_retention_days: number
@@ -1322,6 +1434,10 @@ export const api = {
     acme_email?: string
     dns01_provider?: string
     cf_api_token?: string
+    aliyun_access_key_id?: string
+    aliyun_access_key_secret?: string
+    tencent_secret_id?: string
+    tencent_secret_key?: string
     metrics_retention_days?: number
     audit_retention_days?: number
   }) =>
@@ -1343,6 +1459,8 @@ export const api = {
   listBackupStorages: () => request<BackupStorage[]>('/api/v1/backups/storages'),
   createBackupStorage: (body: Partial<BackupStorage>) =>
     request<BackupStorage>('/api/v1/backups/storages', { method: 'POST', body: JSON.stringify(body) }),
+  testBackupStorage: (body: { storage_id?: string; endpoint?: string; region?: string; bucket?: string; access_key?: string; secret_key?: string }) =>
+    request<{ ok: boolean; bucket: string }>('/api/v1/backups/storages/test', { method: 'POST', body: JSON.stringify(body) }),
   deleteBackupStorage: (id: string) => request<{ status: string }>(`/api/v1/backups/storages/${id}`, { method: 'DELETE' }),
   listBackupPolicies: (serviceId?: string) =>
     request<BackupPolicy[]>(serviceId ? `/api/v1/backups/policies?service_id=${serviceId}` : '/api/v1/backups/policies'),
@@ -1353,6 +1471,7 @@ export const api = {
   deleteBackupPolicy: (id: string) => request<{ status: string }>(`/api/v1/backups/policies/${id}`, { method: 'DELETE' }),
   listBackupRecords: (serviceId?: string) =>
     request<BackupRecord[]>(serviceId ? `/api/v1/backups/records?service_id=${serviceId}` : '/api/v1/backups/records'),
+  deleteBackupRecord: (id: string) => request<{ status: string }>(`/api/v1/backups/records/${id}`, { method: 'DELETE' }),
   runBackupNow: (serviceId: string, storageId = '') =>
     request<BackupRecord>(`/api/v1/services/${serviceId}/backups/run`, {
       method: 'POST',
@@ -1570,7 +1689,23 @@ export const api = {
   updateProject: (id: string, body: { name: string; description: string }) =>
     request<{ status: string }>(`/api/v1/projects/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getProject: (id: string) =>
-    request<{ project: Project; services: Service[]; members: ProjectMember[] }>(`/api/v1/projects/${id}`),
+    request<{ project: Project; environments?: Environment[]; services: Service[]; members: ProjectMember[] }>(`/api/v1/projects/${id}`),
+  listEnvironments: (projectId: string) => request<Environment[]>(`/api/v1/projects/${projectId}/environments`),
+  createEnvironment: (
+    projectId: string,
+    body: { name: string; shared_env?: string; clone_from_env_id?: string; clone_services?: boolean },
+  ) =>
+    request<{ environment: Environment; cloned_services: number }>(`/api/v1/projects/${projectId}/environments`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateEnvironment: (projectId: string, envId: string, body: { name?: string; shared_env?: string }) =>
+    request<Environment>(`/api/v1/projects/${projectId}/environments/${envId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteEnvironment: (projectId: string, envId: string) =>
+    request<{ status: string }>(`/api/v1/projects/${projectId}/environments/${envId}`, { method: 'DELETE' }),
   deleteProject: (id: string) => request<{ status: string }>(`/api/v1/projects/${id}`, { method: 'DELETE' }),
   upsertProjectMember: (projectId: string, body: { user_id: string; role: string }) =>
     request<{ status: string }>(`/api/v1/projects/${projectId}/members`, {
@@ -1612,8 +1747,19 @@ export const api = {
   serviceAction: (id: string, action: 'start' | 'stop' | 'restart') =>
     request<{ status: string }>(`/api/v1/services/${id}/actions/${action}`, { method: 'POST' }),
   listServiceDeployments: (id: string) => request<Deployment[]>(`/api/v1/services/${id}/deployments`),
+  cancelDeployment: (deploymentId: string) =>
+    request<{ status: string }>(`/api/v1/deployments/${deploymentId}/cancel`, { method: 'POST' }),
   createDomain: (serviceId: string, body: Partial<Domain> & { skip_dns_check?: boolean }) =>
     request<Domain>(`/api/v1/services/${serviceId}/domains`, { method: 'POST', body: JSON.stringify(body) }),
+  updateDomain: (
+    id: string,
+    body: Partial<Domain> & {
+      custom_key_pem?: string
+      clear_custom_cert?: boolean
+      basic_auth_pass?: string
+      clear_basic_auth?: boolean
+    },
+  ) => request<Domain>(`/api/v1/domains/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   checkDomainDNS: (id: string) =>
     request<{ status: 'matched'; host: string; matched_ip?: string; expected_ips?: string[] }>(`/api/v1/domains/${id}/dns`),
   retryDomainTLS: (id: string) =>
@@ -1671,14 +1817,81 @@ export const api = {
     }>(`/api/v1/monitoring/apps?${qs.toString()}`)
   },
 
-  // Alerts
+  // Alerts & Notification Channels
   listAlertRules: () => request<AlertRule[]>('/api/v1/alerts/rules'),
   createAlertRule: (body: Partial<AlertRule>) =>
     request<AlertRule>('/api/v1/alerts/rules', { method: 'POST', body: JSON.stringify(body) }),
+  updateAlertRule: (id: string, body: Partial<AlertRule>) =>
+    request<AlertRule>(`/api/v1/alerts/rules/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   toggleAlertRule: (id: string, enabled: boolean) =>
     request<{ enabled: boolean }>(`/api/v1/alerts/rules/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
   deleteAlertRule: (id: string) => request<{ status: string }>(`/api/v1/alerts/rules/${id}`, { method: 'DELETE' }),
   listAlertEvents: () => request<AlertEvent[]>('/api/v1/alerts/events'),
+
+  listNotificationChannels: () => request<NotificationChannel[]>('/api/v1/notifications/channels'),
+  createNotificationChannel: (body: Partial<NotificationChannel>) =>
+    request<NotificationChannel>('/api/v1/notifications/channels', { method: 'POST', body: JSON.stringify(body) }),
+  updateNotificationChannel: (id: string, body: Partial<NotificationChannel>) =>
+    request<NotificationChannel>(`/api/v1/notifications/channels/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteNotificationChannel: (id: string) =>
+    request<{ status: string }>(`/api/v1/notifications/channels/${id}`, { method: 'DELETE' }),
+  testNotificationChannel: (body: { id?: string; name?: string; type?: string; config?: Record<string, string> }) =>
+    request<{ ok: boolean; message?: string; error?: string }>('/api/v1/notifications/channels/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Business Cron Jobs
+  listCronJobs: (params?: { project_id?: string; service_id?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.project_id) qs.set('project_id', params.project_id)
+    if (params?.service_id) qs.set('service_id', params.service_id)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<CronJob[]>(`/api/v1/cron-jobs${suffix}`)
+  },
+  createCronJob: (body: Partial<CronJob>) =>
+    request<CronJob>('/api/v1/cron-jobs', { method: 'POST', body: JSON.stringify(body) }),
+  updateCronJob: (id: string, body: Partial<CronJob>) =>
+    request<CronJob>(`/api/v1/cron-jobs/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteCronJob: (id: string) => request<{ status: string }>(`/api/v1/cron-jobs/${id}`, { method: 'DELETE' }),
+  runCronJobNow: (id: string) => request<CronRun>(`/api/v1/cron-jobs/${id}/run`, { method: 'POST' }),
+  listCronRuns: (id: string) => request<CronRun[]>(`/api/v1/cron-jobs/${id}/runs`),
+
+  // Node Docker Resources Browser
+  listNodeDockerResources: (nodeId: string) =>
+    request<DockerResourcesSnapshot>(`/api/v1/nodes/${nodeId}/docker/resources`),
+  removeNodeDockerResource: (nodeId: string, kind: 'image' | 'volume' | 'network', resourceId: string, force = false) =>
+    request<{ status: string }>(
+      `/api/v1/nodes/${nodeId}/docker/${kind}?id=${encodeURIComponent(resourceId)}${force ? '&force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+
+  // Service Online File Manager
+  listServiceFiles: (serviceId: string, dirPath = '/') =>
+    request<{ path: string; entries: ServiceFileEntry[] }>(
+      `/api/v1/services/${serviceId}/files?path=${encodeURIComponent(dirPath)}`,
+    ),
+  readServiceFile: (serviceId: string, filePath: string) =>
+    request<{ path: string; size: number; is_binary: boolean; content: string; content_base64: string }>(
+      `/api/v1/services/${serviceId}/files/content?path=${encodeURIComponent(filePath)}`,
+    ),
+  getServiceFileDownloadUrl: (serviceId: string, filePath: string) =>
+    `/api/v1/services/${serviceId}/files/content?path=${encodeURIComponent(filePath)}&download=1`,
+  writeServiceFile: (serviceId: string, body: { path: string; content?: string; content_base64?: string }) =>
+    request<{ path: string; size: number }>(`/api/v1/services/${serviceId}/files/content`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  mkdirServiceFile: (serviceId: string, dirPath: string) =>
+    request<{ path: string }>(`/api/v1/services/${serviceId}/files/mkdir`, {
+      method: 'POST',
+      body: JSON.stringify({ path: dirPath }),
+    }),
+  deleteServiceFile: (serviceId: string, targetPath: string) =>
+    request<{ status: string; path: string }>(
+      `/api/v1/services/${serviceId}/files?path=${encodeURIComponent(targetPath)}`,
+      { method: 'DELETE' },
+    ),
 
   // Users, Tokens & Audit
   listUsers: () => request<User[]>('/api/v1/users'),

@@ -139,6 +139,7 @@ func (s *Server) loadServiceForLiveWS(ctx context.Context, serviceID string) (*s
 	domains, _ := s.store.ListDomainsByService(ctx, sv.ID)
 	sv.Domains = domains
 	sv.GitToken = ""
+	sv.GitSSHKey = ""
 	return sv, nil
 }
 

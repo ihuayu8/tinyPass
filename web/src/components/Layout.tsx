@@ -7,6 +7,7 @@ import {
   Bell,
   Bot,
   Boxes,
+  ChevronDown,
   Command as CommandIcon,
   Container,
   Cpu,
@@ -40,19 +41,62 @@ interface LayoutProps {
   onLogout: () => void
 }
 
-const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<{ className?: string }>; end?: boolean }[] = [
-  { to: '/', key: 'nav.overview', icon: LayoutDashboard, end: true },
-  { to: '/projects', key: 'nav.projects', icon: FolderKanban },
-  { to: '/templates', key: 'nav.templates', icon: Sparkles },
-  { to: '/migrate', key: 'nav.migrate', icon: ArrowRightLeft },
-  { to: '/nodes', key: 'nav.nodes', icon: Server },
-  { to: '/monitoring', key: 'nav.monitoring', icon: Activity },
-  { to: '/alerts', key: 'nav.alerts', icon: Bell },
-  { to: '/registries', key: 'nav.registries', icon: Container },
-  { to: '/users', key: 'nav.users', icon: ShieldCheck },
-  { to: '/audit', key: 'nav.audit', icon: ScrollText },
-  { to: '/settings', key: 'nav.settings', icon: Settings },
+interface NavItem {
+  to: string
+  key: TranslationKey
+  icon: React.ComponentType<{ className?: string }>
+  end?: boolean
+  adminOnly?: boolean
+  matchPrefixes?: string[]
+}
+
+interface NavGroup {
+  id: string
+  labelKey: TranslationKey
+  items: NavItem[]
+}
+
+const navGroups: NavGroup[] = [
+  {
+    id: 'workspace',
+    labelKey: 'nav.group.workspace',
+    items: [
+      { to: '/', key: 'nav.overview', icon: LayoutDashboard, end: true },
+      { to: '/projects', key: 'nav.projects', icon: FolderKanban, matchPrefixes: ['/services/'] },
+      { to: '/templates', key: 'nav.templates', icon: Sparkles },
+      { to: '/migrate', key: 'nav.migrate', icon: ArrowRightLeft, adminOnly: true },
+    ],
+  },
+  {
+    id: 'infra',
+    labelKey: 'nav.group.infra',
+    items: [
+      { to: '/nodes', key: 'nav.nodes', icon: Server },
+      { to: '/registries', key: 'nav.registries', icon: Container },
+    ],
+  },
+  {
+    id: 'observability',
+    labelKey: 'nav.group.observability',
+    items: [
+      { to: '/monitoring', key: 'nav.monitoring', icon: Activity },
+      { to: '/alerts', key: 'nav.alerts', icon: Bell },
+    ],
+  },
+  {
+    id: 'system',
+    labelKey: 'nav.group.system',
+    items: [
+      { to: '/users', key: 'nav.users', icon: ShieldCheck, adminOnly: true },
+      { to: '/audit', key: 'nav.audit', icon: ScrollText, adminOnly: true },
+      { to: '/settings', key: 'nav.settings', icon: Settings },
+    ],
+  },
 ]
+
+const navItems: NavItem[] = navGroups.flatMap((g) => g.items)
+
+const COLLAPSED_GROUPS_KEY = 'tinypass_nav_collapsed_groups'
 
 export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
   const navigate = useNavigate()
@@ -64,6 +108,32 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [projects, setProjects] = useState<Project[]>([])
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY)
+      return raw ? JSON.parse(raw) : {}
+    } catch {
+      return {}
+    }
+  })
+
+  const toggleGroup = (groupId: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupId]: !prev[groupId] }
+      try {
+        localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next))
+      } catch {}
+      return next
+    })
+  }
+
+  const isItemVisible = (item: NavItem) => !(item.adminOnly && user.global_role === 'member')
+
+  const isItemActive = (item: NavItem, navLinkActive: boolean) => {
+    if (navLinkActive) return true
+    if (item.matchPrefixes?.some((prefix) => location.pathname.startsWith(prefix))) return true
+    return false
+  }
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -84,9 +154,28 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
     return () => document.removeEventListener('keydown', down)
   }, [])
 
-  // Close the mobile drawer whenever the route changes
+  // Close the mobile drawer whenever the route changes and ensure the active group is expanded
   useEffect(() => {
     setMobileNavOpen(false)
+    const activeGroup = navGroups.find((g) =>
+      g.items.some((item) => {
+        if (item.end) return location.pathname === item.to
+        return (
+          location.pathname === item.to ||
+          location.pathname.startsWith(item.to + '/') ||
+          Boolean(item.matchPrefixes?.some((p) => location.pathname.startsWith(p)))
+        )
+      }),
+    )
+    if (activeGroup && collapsedGroups[activeGroup.id]) {
+      setCollapsedGroups((prev) => {
+        const next = { ...prev, [activeGroup.id]: false }
+        try {
+          localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next))
+        } catch {}
+        return next
+      })
+    }
   }, [location.pathname])
 
   // Lock page scroll while the mobile drawer is open
@@ -173,32 +262,54 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
         </button>
       </div>
 
-      {/* Primary Nav */}
-      <nav className="flex-1 space-y-0.5 overflow-y-auto px-3 py-2">
-        <div className="px-2 pb-1.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-          {t('nav.section')}
-        </div>
-        {navItems.map((item) => {
-          if ((item.to === '/users' || item.to === '/migrate' || item.to === '/audit') && user.global_role === 'member') return null
-          const Icon = item.icon
+      {/* Categorized Primary Nav */}
+      <nav className="flex-1 space-y-3.5 overflow-y-auto px-3 py-2.5">
+        {navGroups.map((group, idx) => {
+          const visibleItems = group.items.filter(isItemVisible)
+          if (visibleItems.length === 0) return null
+          const collapsed = Boolean(collapsedGroups[group.id])
           return (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end}
-              onClick={onNavigate}
-              className={({ isActive }) =>
-                cn(
-                  'flex items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[13px] font-medium transition-all duration-150 lg:py-2',
-                  isActive
-                    ? 'bg-accent text-foreground shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]'
-                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
-                )
-              }
-            >
-              <Icon className="h-4 w-4 shrink-0 opacity-85" />
-              <span>{t(item.key)}</span>
-            </NavLink>
+            <div key={group.id} className={cn(idx > 0 && 'border-t border-border/50 pt-3')}>
+              <button
+                type="button"
+                onClick={() => toggleGroup(group.id)}
+                className="group mb-1 flex w-full cursor-pointer items-center justify-between px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70 transition-colors hover:text-muted-foreground"
+              >
+                <span>{t(group.labelKey)}</span>
+                <ChevronDown
+                  className={cn(
+                    'h-3 w-3 opacity-50 transition-transform duration-150 group-hover:opacity-100',
+                    collapsed && '-rotate-90',
+                  )}
+                />
+              </button>
+              {!collapsed && (
+                <div className="space-y-0.5">
+                  {visibleItems.map((item) => {
+                    const Icon = item.icon
+                    return (
+                      <NavLink
+                        key={item.to}
+                        to={item.to}
+                        end={item.end}
+                        onClick={onNavigate}
+                        className={({ isActive }) =>
+                          cn(
+                            'flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150 lg:py-1.5',
+                            isItemActive(item, isActive)
+                              ? 'bg-accent text-foreground shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]'
+                              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                          )
+                        }
+                      >
+                        <Icon className="h-4 w-4 shrink-0 opacity-85" />
+                        <span>{t(item.key)}</span>
+                      </NavLink>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
           )
         })}
       </nav>
@@ -317,7 +428,7 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
                 <Command.Empty className="py-6 text-center text-muted-foreground">{t('nav.cmdEmpty')}</Command.Empty>
                 <Command.Group heading={t('nav.cmdNavGroup')} className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   {navItems
-                    .filter((item) => !(user.global_role === 'member' && (item.to === '/users' || item.to === '/migrate' || item.to === '/audit')))
+                    .filter(isItemVisible)
                     .map((item) => (
                     <Command.Item
                       key={item.to}

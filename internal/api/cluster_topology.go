@@ -77,9 +77,11 @@ func (s *Server) StartBackgroundTasks(ctx context.Context) {
 
 		clusterTicker := time.NewTicker(30 * time.Second)
 		svcTicker := time.NewTicker(15 * time.Second)
+		cronTicker := time.NewTicker(30 * time.Second)
 		pruneTicker := time.NewTicker(10 * time.Minute)
 		defer clusterTicker.Stop()
 		defer svcTicker.Stop()
+		defer cronTicker.Stop()
 		defer pruneTicker.Stop()
 		for {
 			select {
@@ -89,6 +91,8 @@ func (s *Server) StartBackgroundTasks(ctx context.Context) {
 				s.refreshAllSwarmClusters(ctx)
 			case <-svcTicker.C:
 				s.reconcileErrorServices(ctx)
+			case <-cronTicker.C:
+				s.runDueCronJobs(ctx)
 			case <-pruneTicker.C:
 				s.maybeRunScheduledClusterPrune(ctx)
 			}

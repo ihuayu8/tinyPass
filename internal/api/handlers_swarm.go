@@ -320,6 +320,8 @@ func enrichSwarmClusterInfo(info *docker.SwarmClusterInfo, node *store.Node) {
 	}
 
 	info.RebuildJoinCommands()
+	// Older agents can miss a loopback ManagerStatus.Addr when NodeAddr is valid.
+	info.LoopbackAdvertiseWarning = info.ManagerAdvertisesLoopback()
 	info.NetworkMode = docker.DetectSwarmNetworkMode(info)
 }
 

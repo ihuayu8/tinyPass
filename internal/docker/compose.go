@@ -690,28 +690,41 @@ func (e *Executor) ListServiceTasks(ctx context.Context, svc *store.Service) ([]
 	return e.client.ListSwarmServiceTasks(ctx, ContainerNameForService(svc))
 }
 
-func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTag string, logFn func(string)) (string, error) {
-	workDir := filepath.Join(e.dataDir, "builds", svc.ID)
+func (e *Executor) cloneGitRepo(ctx context.Context, svc *store.Service, workDir string, logFn func(string)) (string, error) {
 	_ = os.RemoveAll(workDir)
 	if err := os.MkdirAll(filepath.Dir(workDir), 0o755); err != nil {
 		return "", err
 	}
 
-	cloneURL := svc.GitURL
-	if svc.GitToken != "" {
-		if u, err := url.Parse(svc.GitURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+	cloneURL := strings.TrimSpace(svc.GitURL)
+	if cloneURL == "" {
+		return "", fmt.Errorf("git_url is required")
+	}
+	var gitEnv []string
+	if strings.TrimSpace(svc.GitSSHKey) != "" {
+		sshEnv, cleanup, err := prepareGitSSHKey(svc.GitSSHKey)
+		if err != nil {
+			return "", fmt.Errorf("prepare git ssh key: %w", err)
+		}
+		defer cleanup()
+		if sshEnv != "" {
+			gitEnv = append(gitEnv, sshEnv)
+			logFn("==> Using configured Git SSH Deploy Key")
+		}
+	} else if svc.GitToken != "" {
+		if u, err := url.Parse(cloneURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 			u.User = url.UserPassword("oauth2", svc.GitToken)
 			cloneURL = u.String()
 		}
 	}
 
-	branch := svc.GitBranch
+	branch := strings.TrimSpace(svc.GitBranch)
 	if branch == "" {
 		branch = "main"
 	}
 
 	logFn(fmt.Sprintf("==> Cloning %s (branch: %s) ...", svc.GitURL, branch))
-	if err := runStreamedCommand(ctx, "", nil, logFn, "git", "clone", "--depth", "1", "--branch", branch, cloneURL, workDir); err != nil {
+	if err := runStreamedCommand(ctx, "", gitEnv, logFn, "git", "clone", "--depth", "1", "--branch", branch, cloneURL, workDir); err != nil {
 		return "", fmt.Errorf("git clone failed: %w", err)
 	}
 
@@ -720,16 +733,67 @@ func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTa
 	if commitSHA != "" {
 		logFn("==> Checked out commit " + commitSHA)
 	}
+	return commitSHA, nil
+}
+
+func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTag string, logFn func(string)) (string, error) {
+	workDir := filepath.Join(e.dataDir, "builds", svc.ID)
+	commitSHA, err := e.cloneGitRepo(ctx, svc, workDir, logFn)
+	if err != nil {
+		return "", err
+	}
 
 	buildCtx := filepath.Join(workDir, filepath.Clean(svc.BuildContext))
-	dockerfile := filepath.Join(workDir, filepath.Clean(svc.DockerfilePath))
+	dockerfileName := strings.TrimSpace(svc.DockerfilePath)
+	if dockerfileName == "" {
+		dockerfileName = "Dockerfile"
+	}
+	dockerfile := filepath.Join(workDir, filepath.Clean(dockerfileName))
 	if !strings.HasPrefix(buildCtx, workDir) || !strings.HasPrefix(dockerfile, workDir) {
 		return commitSHA, fmt.Errorf("invalid build context or dockerfile path")
 	}
 
+	// Choose build arguments: dedicated BuildArgs prevent leaking runtime secrets into image layers;
+	// fallback to EnvVars only when BuildArgs is blank for backward compatibility.
+	buildArgsSource := svc.BuildArgs
+	if strings.TrimSpace(buildArgsSource) == "" {
+		buildArgsSource = svc.EnvVars
+	}
+	buildArgs := ParseEnvLines(buildArgsSource)
+
+	pack := strings.ToLower(strings.TrimSpace(svc.BuildPack))
+	_, dfStatErr := os.Stat(dockerfile)
+	needAutoBuild := pack == "nixpacks" || (dfStatErr != nil && (pack == "" || pack == "auto"))
+
+	if needAutoBuild {
+		if nixpacksBin, lookErr := exec.LookPath("nixpacks"); lookErr == nil && nixpacksBin != "" {
+			logFn(fmt.Sprintf("==> Building with Nixpacks (%s) ...", imageTag))
+			nArgs := []string{"build", buildCtx, "--name", imageTag}
+			for _, kv := range buildArgs {
+				nArgs = append(nArgs, "--env", kv)
+			}
+			if err := runStreamedCommand(ctx, workDir, []string{"DOCKER_BUILDKIT=1"}, logFn, nixpacksBin, nArgs...); err != nil {
+				return commitSHA, fmt.Errorf("nixpacks build failed: %w", err)
+			}
+			return commitSHA, nil
+		}
+
+		fw, generatedDF, detErr := DetectAndGenerateDockerfile(buildCtx)
+		if detErr != nil {
+			return commitSHA, detErr
+		}
+		dockerfile = filepath.Join(buildCtx, ".tinypass.auto.Dockerfile")
+		if werr := os.WriteFile(dockerfile, []byte(generatedDF), 0o644); werr != nil {
+			return commitSHA, fmt.Errorf("write auto-generated Dockerfile: %w", werr)
+		}
+		logFn(fmt.Sprintf("==> No Dockerfile found — auto-detected %s project and generated production Dockerfile", fw))
+	} else if dfStatErr != nil {
+		return commitSHA, fmt.Errorf("Dockerfile not found at %q (切换构建方式为 auto/nixpacks 可自动识别框架)", dockerfileName)
+	}
+
 	logFn(fmt.Sprintf("==> Building Docker image %s ...", imageTag))
 	args := []string{"build", "-f", dockerfile, "-t", imageTag}
-	for _, kv := range ParseEnvLines(svc.EnvVars) {
+	for _, kv := range buildArgs {
 		args = append(args, "--build-arg", kv)
 	}
 	args = append(args, buildCtx)
@@ -740,20 +804,51 @@ func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTa
 }
 
 func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts DeployOptions, logFn func(string)) (string, string, string, error) {
-	if strings.TrimSpace(svc.ComposeYAML) == "" {
-		return "", "", "", fmt.Errorf("compose_yaml is required for compose services")
-	}
 	stackDir := filepath.Join(e.dataDir, "stacks", svc.ID)
-	if err := os.MkdirAll(stackDir, 0o755); err != nil {
-		return "", "", "", err
+	isGitCompose := svc.SourceType == "git_compose" || (strings.TrimSpace(svc.GitURL) != "" && strings.TrimSpace(svc.ComposeYAML) == "")
+
+	var composeFile string
+	var composeContent string
+	var commitSHA string
+
+	if isGitCompose {
+		sha, err := e.cloneGitRepo(ctx, svc, stackDir, logFn)
+		if err != nil {
+			return "", "", "", err
+		}
+		commitSHA = sha
+		relPath := strings.TrimSpace(svc.ComposePath)
+		if relPath == "" {
+			relPath = "docker-compose.yml"
+		}
+		composeFile = filepath.Join(stackDir, filepath.Clean(relPath))
+		if !strings.HasPrefix(composeFile, stackDir) {
+			return "", "", commitSHA, fmt.Errorf("invalid compose_path %q", relPath)
+		}
+		rawBytes, err := os.ReadFile(composeFile)
+		if err != nil {
+			return "", "", commitSHA, fmt.Errorf("读取仓库内 Compose 文件 %q 失败: %w", relPath, err)
+		}
+		composeContent = string(rawBytes)
+		logFn(fmt.Sprintf("==> Loaded Compose file from Git repository: %s", relPath))
+	} else {
+		if strings.TrimSpace(svc.ComposeYAML) == "" {
+			return "", "", "", fmt.Errorf("compose_yaml is required for compose services")
+		}
+		if err := os.MkdirAll(stackDir, 0o755); err != nil {
+			return "", "", "", err
+		}
+		composeFile = filepath.Join(stackDir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte(svc.ComposeYAML), 0o644); err != nil {
+			return "", "", "", err
+		}
+		composeContent = svc.ComposeYAML
 	}
-	composeFile := filepath.Join(stackDir, "docker-compose.yml")
-	if err := os.WriteFile(composeFile, []byte(svc.ComposeYAML), 0o644); err != nil {
-		return "", "", "", err
-	}
-	envFile := filepath.Join(stackDir, ".env")
+
+	composeWorkDir := filepath.Dir(composeFile)
+	envFile := filepath.Join(composeWorkDir, ".env")
 	if err := os.WriteFile(envFile, []byte(svc.EnvVars), 0o600); err != nil {
-		return "", "", "", err
+		return "", "", commitSHA, err
 	}
 
 	// Attach Compose services to tinyPass's shared attachable Swarm overlay network(s) so
@@ -799,8 +894,10 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 
 	proj := composeProjectName(svc)
 	args := []string{"compose", "-p", proj, "-f", composeFile}
-	if overrideYAML, ok := buildComposeOverrideYAML(svc, sharedNets); ok {
-		overrideFile := filepath.Join(stackDir, "docker-compose.tinypass.yml")
+	svcForOverride := *svc
+	svcForOverride.ComposeYAML = composeContent
+	if overrideYAML, ok := buildComposeOverrideYAML(&svcForOverride, sharedNets); ok {
+		overrideFile := filepath.Join(composeWorkDir, "docker-compose.tinypass.yml")
 		if err := os.WriteFile(overrideFile, overrideYAML, 0o644); err == nil {
 			args = append(args, "-f", overrideFile)
 		}
@@ -808,11 +905,11 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 	args = append(args, "up", "-d", "--remove-orphans", "--build")
 
 	logFn(fmt.Sprintf("==> Deploying Compose stack %s (shared network: %s) ...", proj, strings.Join(sharedNets, "+")))
-	if err := runStreamedCommand(ctx, stackDir, extraEnv, logFn, "docker", args...); err != nil {
-		return "", "", "", fmt.Errorf("docker compose up failed: %w", err)
+	if err := runStreamedCommand(ctx, composeWorkDir, extraEnv, logFn, "docker", args...); err != nil {
+		return "", "", commitSHA, fmt.Errorf("docker compose up failed: %w", err)
 	}
 	logFn("==> Compose stack is up")
-	return proj, "compose:" + proj, "", nil
+	return proj, "compose:" + proj, commitSHA, nil
 }
 
 // buildComposeLabelsOverrideYAML keeps backward compatibility for callers/tests without explicit shared networks.

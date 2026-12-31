@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -523,6 +524,25 @@ func buildManualRejoinCommand(token, memberAddr, dataPathAddr, managerAddr strin
 	return strings.Join(parts, " ")
 }
 
+// verifySwarmManager checks Docker's own Raft endpoint. The node IP and a
+// usable join token can both look correct while Raft still has an old address.
+// Require a specific port only when we set one during a switch.
+func verifySwarmManager(info *docker.SwarmClusterInfo, target string) error {
+	if info == nil || info.LocalNodeState != "active" || !info.ControlAvailable {
+		return errors.New("未能确认 Swarm Manager 已就绪")
+	}
+	addr := info.SelfManagerAddr()
+	if addr == "" {
+		return fmt.Errorf("Docker 未返回本机 ManagerStatus.Addr，无法验证目标地址 %s", target)
+	}
+	endpoint, err := netip.ParseAddrPort(addr)
+	if err != nil || endpoint.Port() == 0 || netutil.IsLoopbackOrUnspecified(addr) ||
+		(endpoint.String() != target && endpoint.Addr().String() != target) {
+		return fmt.Errorf("Docker 返回的 ManagerStatus.Addr 为 %s，期望 %s", addr, target)
+	}
+	return nil
+}
+
 func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node, plan *SwarmSwitchPlan, preSwarm *docker.SwarmClusterInfo) {
 	update := func(fn func(j *SwarmSwitchJob)) {
 		s.swarmSwitches.mu.Lock()
@@ -599,7 +619,7 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 		return
 	}
 
-	// Wait briefly for Raft leader election and fetch fresh join tokens.
+	// Let Raft settle before telling workers to leave their current cluster.
 	var rebuilt *docker.SwarmClusterInfo
 	var inspectErr error
 	for attempt := 0; attempt < 6; attempt++ {
@@ -607,23 +627,38 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 		iCtx, iCancel := context.WithTimeout(context.Background(), 12*time.Second)
 		rebuilt, inspectErr = s.hub.InspectNodeSwarm(iCtx, clusterNode.ID)
 		iCancel()
-		if inspectErr == nil && rebuilt != nil && rebuilt.LocalNodeState == "active" && rebuilt.WorkerToken != "" {
-			break
-		}
-	}
-	if inspectErr != nil || rebuilt == nil || rebuilt.WorkerToken == "" {
-		msg := "Manager 重建后未能读取新的 Join Token"
 		if inspectErr != nil {
-			msg += ": " + inspectErr.Error()
+			continue
+		}
+		if inspectErr = verifySwarmManager(rebuilt, mgrEndpoint); inspectErr != nil {
+			continue
+		}
+		if rebuilt.WorkerToken == "" {
+			inspectErr = errors.New("Manager 重建后未能读取新的 Join Token")
+			continue
+		}
+		break
+	}
+	if inspectErr != nil {
+		msg := "Manager 重建后校验失败，未执行成员重连或清理。"
+		if rebuilt != nil {
+			enrichSwarmClusterInfo(rebuilt, clusterNode)
+			s.attachSwarmWireGuardAndNAT(context.Background(), clusterNode, rebuilt)
+			s.cacheSwarmClusterInfo(clusterNode.ID, rebuilt)
 		}
 		update(func(j *SwarmSwitchJob) {
 			j.Status = "failed"
 			j.ProgressPct = 100
-			j.Error = msg
+			j.Error = inspectErr.Error()
 			j.Message = msg
+			j.Swarm = rebuilt
 			j.Members[mgrIdx].Status = "failed"
-			j.Members[mgrIdx].Error = msg
-			j.Logs = append(j.Logs, "ERROR: "+msg)
+			j.Members[mgrIdx].Error = j.Error
+			j.Members[mgrIdx].Message = "Manager 地址或加入令牌校验失败"
+			if rebuilt != nil {
+				j.Members[mgrIdx].ActualAddr = stripPortFromIP(rebuilt.SelfManagerAddr())
+			}
+			j.Logs = append(j.Logs, "ERROR: "+msg+j.Error)
 			j.FinishedAt = time.Now().Unix()
 		})
 		return
@@ -637,9 +672,9 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 		j.ProgressPct = 40
 		j.Members[mgrIdx].Status = "succeeded"
 		j.Members[mgrIdx].NewNodeID = rebuilt.NodeID
-		j.Members[mgrIdx].ActualAddr = rebuilt.NodeAddr
-		j.Members[mgrIdx].Message = fmt.Sprintf("Manager 已切换至 %s", rebuilt.NodeAddr)
-		j.Logs = append(j.Logs, fmt.Sprintf("[1/4] Manager 重建完成：NodeAddr=%s，已获取新加入令牌", rebuilt.NodeAddr))
+		j.Members[mgrIdx].ActualAddr = mgrIP
+		j.Members[mgrIdx].Message = fmt.Sprintf("Manager 已切换至 %s", rebuilt.SelfManagerAddr())
+		j.Logs = append(j.Logs, fmt.Sprintf("[1/4] Manager 重建完成，已验证 ManagerStatus.Addr=%s 并获取新加入令牌", rebuilt.SelfManagerAddr()))
 	})
 
 	// ---- Step 2: Rejoin all other cluster members via their Agents in parallel ----
@@ -844,12 +879,17 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 	}
 
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 25*time.Second)
-	finalInfo, _ := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
+	finalInfo, finalErr := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
+	if finalErr == nil {
+		finalErr = verifySwarmManager(finalInfo, mgrEndpoint)
+	}
 	if finalInfo != nil {
 		enrichSwarmClusterInfo(finalInfo, clusterNode)
 		s.attachSwarmWireGuardAndNAT(finalCtx, clusterNode, finalInfo)
 		s.cacheSwarmClusterInfo(clusterNode.ID, finalInfo)
-		_, _ = s.reconcileSwarmMemberAgentsForNodeOpts(finalCtx, clusterNode.ID, finalInfo, true)
+		if finalErr == nil {
+			_, _ = s.reconcileSwarmMemberAgentsForNodeOpts(finalCtx, clusterNode.ID, finalInfo, true)
+		}
 	}
 	_ = s.hub.SyncNodeRoutesWithTLSRetry(finalCtx, clusterNode.ID, nil, true)
 	finalCancel()
@@ -868,7 +908,18 @@ func (s *Server) runSwarmSwitchJob(job *SwarmSwitchJob, clusterNode *store.Node,
 		j.CleanedOldIDs = cleaned
 		j.Swarm = finalInfo
 		j.FinishedAt = time.Now().Unix()
-		if hasIncomplete {
+		if finalErr != nil {
+			j.Status = "partial"
+			j.Error = finalErr.Error()
+			j.Message = "Swarm 最终校验失败，请检查 Manager 管理地址。"
+			m := j.Members[mgrIdx]
+			m.Status, m.Message, m.Error = "failed", "Manager 最终校验失败", j.Error
+			m.ActualAddr = ""
+			if finalInfo != nil {
+				m.ActualAddr = stripPortFromIP(finalInfo.SelfManagerAddr())
+			}
+			j.Logs = append(j.Logs, "ERROR: "+j.Error)
+		} else if hasIncomplete {
 			j.Status = "partial"
 			j.Message = fmt.Sprintf("Manager 已切换为%s (%s)，部分成员节点需按提示手动执行重连命令", modeLabelZh(plan.TargetMode), mgrIP)
 			j.Logs = append(j.Logs, "[完成] Manager 切换成功，部分成员节点待手动补齐")

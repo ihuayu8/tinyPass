@@ -46,6 +46,13 @@ type LiveSnapshot struct {
 	ControlPlane *ControlPlaneMetric         `json:"control_plane,omitempty"`
 }
 
+// NotificationDispatcher abstracts global notification channel delivery (implemented by notify.Service).
+type NotificationDispatcher interface {
+	DispatchEvent(ctx context.Context, eventType, title, body, severity string)
+	DispatchEventExcluding(ctx context.Context, eventType, excludeChannelID, title, body, severity string)
+	DispatchByChannelID(ctx context.Context, channelID, title, body, severity string) error
+}
+
 // Service coordinates 3-tier monitoring (Host + Container + Application),
 // real-time SSE broadcasting, 1-minute downsampling persistence, uptime probing, and alerting.
 type Service struct {
@@ -53,6 +60,7 @@ type Service struct {
 	localNodeID  string
 	collector    *NodeCollector
 	proxySrc     ProxyTelemetrySource
+	notify       NotificationDispatcher
 	controlPlane *ControlPlaneCollector
 	version      string
 	logger       *slog.Logger
@@ -65,6 +73,7 @@ type Service struct {
 	appRing        map[string][]store.AppMetric       // domainID -> recent points
 	latestApp      map[string]store.AppMetric         // domainID -> latest point
 	latestTLS      map[string]map[string]hub.DomainTLSReport // nodeID -> host -> latest cert status
+	certAlerted    map[string]int64                   // domainID -> last cert_expiring notification unix sec
 	requestSamples []store.RequestSample
 
 	subMu       sync.RWMutex
@@ -101,8 +110,16 @@ func NewService(st *store.Store, localNodeID string, collector *NodeCollector, p
 		appRing:      make(map[string][]store.AppMetric),
 		latestApp:    make(map[string]store.AppMetric),
 		latestTLS:    make(map[string]map[string]hub.DomainTLSReport),
+		certAlerted:  make(map[string]int64),
 		subscribers:  make(map[chan LiveSnapshot]struct{}),
 	}
+}
+
+// SetNotifyService registers the global notification dispatcher for alert rules and cert expiry events.
+func (s *Service) SetNotifyService(n NotificationDispatcher) {
+	s.mu.Lock()
+	s.notify = n
+	s.mu.Unlock()
 }
 
 // SetServiceHealedHook registers an optional callback invoked when live container telemetry
@@ -294,8 +311,9 @@ func (s *Service) HandleContainerEvent(nodeID string, evt docker.ContainerEvent)
 	if err != nil {
 		return
 	}
+	notifiedAny := false
 	for _, rule := range rules {
-		if !rule.Enabled || rule.Scope != "container" || rule.WebhookURL == "" {
+		if !rule.Enabled || rule.Scope != "container" || (rule.ChannelID == "" && rule.WebhookURL == "") {
 			continue
 		}
 		if rule.MetricType != "container_down" && rule.MetricType != "restart_count" {
@@ -308,8 +326,64 @@ func (s *Service) HandleContainerEvent(nodeID string, evt docker.ContainerEvent)
 			continue
 		}
 		_ = s.store.MarkAlertRuleFired(ctx, rule.ID, now)
-		go dispatchAlertWebhook(rule, *alertEvt)
+		notifiedAny = true
+		s.dispatchRuleNotification(rule, *alertEvt)
 	}
+	if !notifiedAny && s.notify != nil {
+		s.notify.DispatchEvent(ctx, "alert_fired", alertEvt.RuleName, alertEvt.Message, alertEvt.Severity)
+	}
+}
+
+func (s *Service) dispatchRuleNotification(rule store.AlertRule, evt store.AlertEvent) {
+	s.mu.RLock()
+	notifier := s.notify
+	s.mu.RUnlock()
+
+	if rule.ChannelID != "" && notifier != nil {
+		go func() {
+			nCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			_ = notifier.DispatchByChannelID(nCtx, rule.ChannelID, evt.RuleName, evt.Message, evt.Severity)
+		}()
+		notifier.DispatchEventExcluding(context.Background(), "alert_fired", rule.ChannelID, evt.RuleName, evt.Message, evt.Severity)
+		return
+	}
+	if rule.WebhookURL != "" {
+		go dispatchAlertWebhook(rule, evt)
+	}
+	if notifier != nil {
+		notifier.DispatchEvent(context.Background(), "alert_fired", evt.RuleName, evt.Message, evt.Severity)
+	}
+}
+
+func (s *Service) maybeNotifyCertExpiring(ctx context.Context, d store.Domain, status string, exp int64) {
+	if status != "expiring" || exp <= 0 {
+		return
+	}
+	now := time.Now().Unix()
+	s.mu.Lock()
+	notifier := s.notify
+	if last, ok := s.certAlerted[d.ID]; ok && now-last < 24*3600 {
+		s.mu.Unlock()
+		return
+	}
+	s.certAlerted[d.ID] = now
+	s.mu.Unlock()
+	if notifier == nil {
+		return
+	}
+	daysLeft := int((exp - now) / 86400)
+	if daysLeft < 0 {
+		daysLeft = 0
+	}
+	notifier.DispatchEvent(
+		ctx,
+		"cert_expiring",
+		fmt.Sprintf("域名证书即将过期：%s", d.Host),
+		fmt.Sprintf("域名 %s 的 TLS 证书将于 %s 过期（剩余约 %d 天），请检查自动续签或更新自定义证书。",
+			d.Host, time.Unix(exp, 0).Format("2006-01-02 15:04"), daysLeft),
+		"warning",
+	)
 }
 
 // RefreshDomainCertificates immediately refreshes TLS certificate statuses for all HTTPS domains.
@@ -351,6 +425,9 @@ func (s *Service) checkDomainCertificates(ctx context.Context) {
 		}
 		if status == "active" || status == "expiring" {
 			errMsg = ""
+		}
+		if status == "expiring" {
+			s.maybeNotifyCertExpiring(ctx, d, status, exp)
 		}
 		if status != d.TLSStatus || exp != d.TLSExpiresAt || errMsg != d.TLSLastError {
 			_ = s.store.UpdateDomainTLSWithError(ctx, d.ID, status, exp, errMsg)
@@ -1094,9 +1171,7 @@ func (s *Service) evaluateAlerts(ctx context.Context) {
 				CreatedAt: now,
 			}
 			_ = s.store.RecordAlertEvent(ctx, evt)
-			if rule.WebhookURL != "" {
-				go dispatchAlertWebhook(rule, *evt)
-			}
+			s.dispatchRuleNotification(rule, *evt)
 		}
 	}
 }
@@ -1147,8 +1222,12 @@ func extractAppMetric(am store.AppMetric, metric string) float64 {
 
 func compareValue(val float64, op string, threshold float64) bool {
 	switch op {
+	case "gte":
+		return val >= threshold
 	case "lt":
 		return val < threshold
+	case "lte":
+		return val <= threshold
 	case "eq":
 		return val == threshold
 	default:
@@ -1168,6 +1247,15 @@ func dispatchAlertWebhook(rule store.AlertRule, evt store.AlertEvent) {
 		body = map[string]any{
 			"msgtype": "text",
 			"text":    map[string]string{"content": "[tinyPass Alert] " + evt.RuleName + ": " + evt.Message},
+		}
+	case "wecom":
+		body = map[string]any{
+			"msgtype":  "markdown",
+			"markdown": map[string]string{"content": fmt.Sprintf("**[tinyPass Alert] %s**\n%s", evt.RuleName, evt.Message)},
+		}
+	case "slack":
+		body = map[string]any{
+			"text": fmt.Sprintf("*[tinyPass Alert] %s*\n%s", evt.RuleName, evt.Message),
 		}
 	case "discord":
 		body = map[string]any{

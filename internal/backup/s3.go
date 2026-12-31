@@ -109,6 +109,88 @@ func (c *S3Client) DownloadFile(ctx context.Context, key, dstPath string) error 
 	return err
 }
 
+// DownloadToWriter streams an S3 object directly to w (used for proxied downloads when local copy is absent).
+func (c *S3Client) DownloadToWriter(ctx context.Context, key string, w io.Writer) error {
+	fullURL, canonicalURI, err := c.objectURL(key)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return err
+	}
+	c.signV4(req, canonicalURI, sha256Hex(nil))
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("s3 get (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+// DeleteObject removes a single object from S3 (best-effort when deleting a backup record).
+func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
+	fullURL, canonicalURI, err := c.objectURL(key)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, fullURL, nil)
+	if err != nil {
+		return err
+	}
+	c.signV4(req, canonicalURI, sha256Hex(nil))
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("s3 delete (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+// TestConnection validates S3 endpoint reachability, credentials, and bucket access.
+func (c *S3Client) TestConnection(ctx context.Context) error {
+	ep := strings.TrimRight(strings.TrimSpace(c.cfg.Endpoint), "/")
+	if ep == "" || strings.TrimSpace(c.cfg.Bucket) == "" {
+		return fmt.Errorf("endpoint and bucket are required")
+	}
+	if !strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
+		ep = "https://" + ep
+	}
+	u, err := url.Parse(ep)
+	if err != nil {
+		return err
+	}
+	canonicalURI := "/" + strings.Trim(c.cfg.Bucket, "/")
+	u.Path = canonicalURI
+	u.RawQuery = "max-keys=1"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	c.signV4(req, canonicalURI, sha256Hex(nil))
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("s3 test failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
 func (c *S3Client) signV4(req *http.Request, canonicalURI, payloadHash string) {
 	now := time.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")

@@ -47,6 +47,7 @@ import { getNodeLoadMeta } from '@/components/NodeSelect'
 import { AgentUpdateProgressCard } from '@/components/AgentUpdateProgressCard'
 import { ClusterAutoPruneDialog } from '@/components/ClusterAutoPruneDialog'
 import { NodeSwarmPanel } from '@/components/NodeSwarmPanel'
+import { NodeDockerResourcesTab } from '@/components/NodeDockerResourcesTab'
 import { NetworkDiagnostics } from '@/components/NetworkDiagnostics'
 import {
   Badge,
@@ -1310,6 +1311,9 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
                       <TabsTrigger value="containers">
                         <Box className="h-3.5 w-3.5" /> {lang === 'zh' ? '集群容器' : 'Containers'} ({nodeContainers.length})
                       </TabsTrigger>
+                      <TabsTrigger value="resources">
+                        <Layers className="h-3.5 w-3.5" /> {lang === 'zh' ? '镜像 / 卷 / 网络' : 'Images / Volumes / Nets'}
+                      </TabsTrigger>
                     </TabsList>
 
                     {detailTab === 'metrics' && (
@@ -1477,6 +1481,11 @@ export function NodesPage({ canDiagnose }: { canDiagnose: boolean }) {
                       allNodes={nodes}
                       onTriggerAgentUpdate={(nid) => handleStartBatchUpdate([nid], true)}
                     />
+                  </TabsContent>
+
+                  {/* TAB: DOCKER IMAGES / VOLUMES / NETWORKS */}
+                  <TabsContent value="resources">
+                    <NodeDockerResourcesTab nodeId={detailNode.id} online={detailNode.status === 'online'} />
                   </TabsContent>
 
                   {/* TAB 3: MANAGED SERVICES ON CLUSTER */}

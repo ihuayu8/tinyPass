@@ -43,6 +43,10 @@ const translations = {
 
     // Navigation & Layout
     'nav.section': '控制平面',
+    'nav.group.workspace': '应用与部署',
+    'nav.group.infra': '基础设施',
+    'nav.group.observability': '监控与告警',
+    'nav.group.system': '系统与安全',
     'nav.overview': '概览总览',
     'nav.projects': '项目与服务',
     'nav.templates': '模板商店',
@@ -561,6 +565,10 @@ const translations = {
     'common.initControlPlane': 'Initializing tinyPass control plane...',
 
     'nav.section': 'Control Plane',
+    'nav.group.workspace': 'Workspace & Apps',
+    'nav.group.infra': 'Infrastructure',
+    'nav.group.observability': 'Observability',
+    'nav.group.system': 'System & Security',
     'nav.overview': 'Overview',
     'nav.projects': 'Projects',
     'nav.templates': 'Templates',

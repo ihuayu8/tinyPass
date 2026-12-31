@@ -22,6 +22,7 @@ import (
 	"github.com/tinypass/tinypass/internal/hub"
 	"github.com/tinypass/tinypass/internal/mcp"
 	"github.com/tinypass/tinypass/internal/monitor"
+	"github.com/tinypass/tinypass/internal/notify"
 	"github.com/tinypass/tinypass/internal/proxy"
 	"github.com/tinypass/tinypass/internal/queue"
 	"github.com/tinypass/tinypass/internal/store"
@@ -37,6 +38,7 @@ type Server struct {
 	queue       *queue.Manager
 	monitor     *monitor.Service
 	backup      *backup.Service
+	notify      *notify.Service
 	proxyEngine *proxy.Engine
 	mcpEngine   *mcp.Engine
 	mcpHTTP     *mcp.HTTPServer
@@ -45,6 +47,7 @@ type Server struct {
 	swarmSwitches *swarmSwitchTracker
 	wgMeshes      *wireGuardMeshTracker
 	autoPrune     *clusterAutoPruneState
+	cronSched     *cronSchedulerState
 	topology      *clusterTopologyState
 	webFS        fs.FS
 	logger       *slog.Logger
@@ -82,6 +85,7 @@ func NewServer(
 		swarmSwitches: newSwarmSwitchTracker(),
 		wgMeshes:      newWireGuardMeshTracker(),
 		autoPrune:     &clusterAutoPruneState{},
+		cronSched:     newCronSchedulerState(),
 		topology:      newClusterTopologyState(),
 		webFS:        webFS,
 		logger:       logger,
@@ -117,6 +121,11 @@ func NewServer(
 		})
 	}
 	return srv
+}
+
+// SetNotifyService injects the global notification center service into the API server.
+func (s *Server) SetNotifyService(n *notify.Service) {
+	s.notify = n
 }
 
 type statusCaptureWriter struct {
@@ -217,6 +226,7 @@ func (s *Server) Router() http.Handler {
 			// Backups & S3 Storages
 			r.Get("/backups/storages", s.handleListBackupStorages)
 			r.Post("/backups/storages", s.handleCreateBackupStorage)
+			r.Post("/backups/storages/test", s.handleTestBackupStorage)
 			r.Delete("/backups/storages/{id}", s.handleDeleteBackupStorage)
 			r.Get("/backups/policies", s.handleListBackupPolicies)
 			r.Post("/backups/policies", s.handleCreateBackupPolicy)
@@ -225,6 +235,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/backups/records", s.handleListBackupRecords)
 			r.Post("/backups/records/{id}/restore", s.handleRestoreBackup)
 			r.Get("/backups/records/{id}/download", s.handleDownloadBackup)
+			r.Delete("/backups/records/{id}", s.handleDeleteBackupRecord)
 
 			// Users, Tokens & Audit
 			r.Get("/users", s.handleListUsers)
@@ -261,6 +272,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/{id}/ping", s.handlePingNode)
 			r.Post("/nodes/{id}/sync-routes", s.handleSyncNodeRoutes)
 			r.Post("/nodes/{id}/prune", s.handlePruneNode)
+			r.Get("/nodes/{id}/docker/resources", s.handleListNodeDockerResources)
+			r.Delete("/nodes/{id}/docker/{kind}", s.handleRemoveNodeDockerResource)
 			r.Post("/nodes/{id}/update-agent", s.handleUpdateNodeAgent)
 
 			// Docker Swarm cluster & node management
@@ -296,6 +309,10 @@ func (s *Server) Router() http.Handler {
 			r.Get("/projects/{id}/members", s.handleListProjectMembers)
 			r.Post("/projects/{id}/members", s.handleUpsertProjectMember)
 			r.Delete("/projects/{id}/members/{userId}", s.handleRemoveProjectMember)
+			r.Get("/projects/{id}/environments", s.handleListEnvironments)
+			r.Post("/projects/{id}/environments", s.handleCreateEnvironment)
+			r.Patch("/projects/{id}/environments/{envId}", s.handleUpdateEnvironment)
+			r.Delete("/projects/{id}/environments/{envId}", s.handleDeleteEnvironment)
 
 			// Services, Deployments, Rollback, Webhooks, Logs, Terminal & Domains
 			r.Get("/services", s.handleListAllServices)
@@ -315,13 +332,20 @@ func (s *Server) Router() http.Handler {
 			r.Get("/services/{id}/deployments", s.handleListServiceDeployments)
 			r.Get("/services/{id}/logs/stream", s.handleStreamServiceLogs)
 			r.Get("/services/{id}/terminal", s.handleServiceTerminalWS)
+			r.Get("/services/{id}/files", s.handleListServiceFiles)
+			r.Get("/services/{id}/files/content", s.handleReadServiceFile)
+			r.Put("/services/{id}/files/content", s.handleWriteServiceFile)
+			r.Post("/services/{id}/files/mkdir", s.handleMkdirServiceFile)
+			r.Delete("/services/{id}/files", s.handleDeleteServiceFile)
 			r.Get("/services/{id}/domains", s.handleListServiceDomains)
 			r.Post("/services/{id}/domains", s.handleCreateDomain)
 			r.Get("/domains/{id}/dns", s.handleCheckDomainDNS)
+			r.Patch("/domains/{id}", s.handleUpdateDomain)
 			r.Post("/domains/{id}/tls/retry", s.handleRetryDomainTLS)
 			r.Delete("/domains/{id}", s.handleDeleteDomain)
 
 			r.Get("/deployments", s.handleListRecentDeployments)
+			r.Post("/deployments/{id}/cancel", s.handleCancelDeployment)
 			r.Get("/deployments/{id}/logs/stream", s.handleStreamDeploymentLogs)
 
 			// 3-Tier Monitoring & Alerts
@@ -340,6 +364,21 @@ func (s *Server) Router() http.Handler {
 			r.Patch("/alerts/rules/{id}", s.handleToggleAlertRule)
 			r.Delete("/alerts/rules/{id}", s.handleDeleteAlertRule)
 			r.Get("/alerts/events", s.handleListAlertEvents)
+
+			// Notification Channels
+			r.Get("/notifications/channels", s.handleListNotificationChannels)
+			r.Post("/notifications/channels", s.handleCreateNotificationChannel)
+			r.Patch("/notifications/channels/{id}", s.handleUpdateNotificationChannel)
+			r.Delete("/notifications/channels/{id}", s.handleDeleteNotificationChannel)
+			r.Post("/notifications/channels/test", s.handleTestNotificationChannel)
+
+			// Business Cron Jobs
+			r.Get("/cron-jobs", s.handleListCronJobs)
+			r.Post("/cron-jobs", s.handleCreateCronJob)
+			r.Patch("/cron-jobs/{id}", s.handleUpdateCronJob)
+			r.Delete("/cron-jobs/{id}", s.handleDeleteCronJob)
+			r.Post("/cron-jobs/{id}/run", s.handleRunCronJobNow)
+			r.Get("/cron-jobs/{id}/runs", s.handleListCronRuns)
 
 			// External MCP metadata & In-page AI Assistant
 			r.Get("/mcp/info", s.handleGetMCPInfo)

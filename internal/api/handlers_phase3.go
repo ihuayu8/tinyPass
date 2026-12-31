@@ -19,6 +19,7 @@ import (
 
 	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/backup"
+	"github.com/tinypass/tinypass/internal/proxy"
 	"github.com/tinypass/tinypass/internal/store"
 	"github.com/tinypass/tinypass/internal/templates"
 )
@@ -33,16 +34,17 @@ func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        string `json:"name"`
-		NodeID      string `json:"node_id"`
-		DBEngine    string `json:"db_engine"` // postgres | mysql | mariadb | redis | mongo
-		Image       string `json:"image"`
-		DBName      string `json:"db_name"`
-		DBUser      string `json:"db_user"`
-		DBPassword  string `json:"db_password"`
-		ExposePort  int    `json:"expose_port"`
-		MemLimitMB  int64  `json:"mem_limit_mb"`
-		AutoDeploy  bool   `json:"auto_deploy"`
+		Name          string `json:"name"`
+		EnvironmentID string `json:"environment_id"`
+		NodeID        string `json:"node_id"`
+		DBEngine      string `json:"db_engine"` // postgres | mysql | mariadb | redis | mongo
+		Image         string `json:"image"`
+		DBName        string `json:"db_name"`
+		DBUser        string `json:"db_user"`
+		DBPassword    string `json:"db_password"`
+		ExposePort    int    `json:"expose_port"`
+		MemLimitMB    int64  `json:"mem_limit_mb"`
+		AutoDeploy    bool   `json:"auto_deploy"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -53,7 +55,7 @@ func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name and db_engine are required")
 		return
 	}
-	env, err := s.store.GetDefaultEnvironment(r.Context(), projectID)
+	env, err := s.resolveProjectEnvironment(r.Context(), projectID, req.EnvironmentID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "project environment not found")
 		return
@@ -146,6 +148,48 @@ func (s *Server) handleDeleteBackupStorage(w http.ResponseWriter, r *http.Reques
 	}
 	s.audit(r, "backup_storage.delete", "backup_storage", id, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleTestBackupStorage(w http.ResponseWriter, r *http.Request) {
+	if !auth.IsAdmin(auth.UserFromContext(r.Context())) {
+		writeErr(w, http.StatusForbidden, "admin permission required")
+		return
+	}
+	var req struct {
+		StorageID string `json:"storage_id"`
+		Endpoint  string `json:"endpoint"`
+		Region    string `json:"region"`
+		Bucket    string `json:"bucket"`
+		AccessKey string `json:"access_key"`
+		SecretKey string `json:"secret_key"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var cfg store.BackupStorage
+	if strings.TrimSpace(req.StorageID) != "" {
+		saved, err := s.store.GetBackupStorageByID(r.Context(), strings.TrimSpace(req.StorageID))
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "backup storage not found")
+			return
+		}
+		cfg = *saved
+	} else {
+		cfg = store.BackupStorage{
+			Type:      "s3",
+			Endpoint:  strings.TrimSpace(req.Endpoint),
+			Region:    strings.TrimSpace(req.Region),
+			Bucket:    strings.TrimSpace(req.Bucket),
+			AccessKey: strings.TrimSpace(req.AccessKey),
+			SecretKey: strings.TrimSpace(req.SecretKey),
+		}
+	}
+	if err := backup.NewS3Client(cfg).TestConnection(r.Context()); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bucket": cfg.Bucket})
 }
 
 func (s *Server) handleListBackupPolicies(w http.ResponseWriter, r *http.Request) {
@@ -283,13 +327,48 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "backup record not found")
 		return
 	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sv, serr := s.store.GetServiceByID(r.Context(), rec.ServiceID); serr == nil {
+		if !s.auth.CanReadProject(r.Context(), auth.UserFromContext(r.Context()), sv.ProjectID) {
+			writeErr(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", rec.Filename))
-	if err := backup.CopyToWriter(rec.LocalPath, w); err != nil {
-		writeErr(w, http.StatusNotFound, "local backup file unavailable")
+	if _, err := s.backup.DownloadBackup(r.Context(), rec.ID, w); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
 	s.audit(r, "backup.download", "backup_record", rec.ID, map[string]any{"service_id": rec.ServiceID, "filename": rec.Filename})
+}
+
+func (s *Server) handleDeleteBackupRecord(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	rec, err := s.store.GetBackupRecordByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "backup record not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sv, serr := s.store.GetServiceByID(r.Context(), rec.ServiceID); serr == nil {
+		if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+			writeErr(w, http.StatusForbidden, "write permission required")
+			return
+		}
+	}
+	if err := s.backup.DeleteBackupRecord(r.Context(), rec.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "backup.delete", "backup_record", rec.ID, map[string]any{"service_id": rec.ServiceID, "filename": rec.Filename})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 // ---- One-Click Template Store ----
@@ -310,15 +389,16 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req struct {
-		TemplateID   string              `json:"template_id"`
-		ProjectID    string              `json:"project_id"`
-		NodeID       string              `json:"node_id"`
-		ServiceName  string              `json:"service_name"`
-		DomainHost   string              `json:"domain_host"`
-		SkipDNSCheck bool                `json:"skip_dns_check"`
-		HTTPSEnable  bool                `json:"https_enabled"`
-		EnvValues    map[string]string   `json:"env_values"`
-		CustomTpl    *templates.Template `json:"custom_template,omitempty"`
+		TemplateID    string              `json:"template_id"`
+		ProjectID     string              `json:"project_id"`
+		EnvironmentID string              `json:"environment_id"`
+		NodeID        string              `json:"node_id"`
+		ServiceName   string              `json:"service_name"`
+		DomainHost    string              `json:"domain_host"`
+		SkipDNSCheck  bool                `json:"skip_dns_check"`
+		HTTPSEnable   bool                `json:"https_enabled"`
+		EnvValues     map[string]string   `json:"env_values"`
+		CustomTpl     *templates.Template `json:"custom_template,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -345,9 +425,9 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "template not found")
 		return
 	}
-	env, err := s.store.GetDefaultEnvironment(r.Context(), req.ProjectID)
+	env, err := s.resolveProjectEnvironment(r.Context(), req.ProjectID, req.EnvironmentID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "project not found")
+		writeErr(w, http.StatusNotFound, "project environment not found")
 		return
 	}
 	nodeID := req.NodeID
@@ -558,6 +638,8 @@ func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request)
 		"acme_email":             acmeEmail,
 		"dns01_provider":         dnsProvider,
 		"cf_token_set":           all["cf_api_token"] != "",
+		"aliyun_ak_set":          all["aliyun_access_key_id"] != "" && all["aliyun_access_key_secret"] != "",
+		"tencent_ak_set":         all["tencent_secret_id"] != "" && all["tencent_secret_key"] != "",
 		"template_feed":          all["template_feed_url"],
 		"metrics_retention_days": retDays,
 		"audit_retention_days":   auditRetDays,
@@ -570,12 +652,16 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req struct {
-		ACMEEmail            string `json:"acme_email"`
-		DNS01Provider        string `json:"dns01_provider"`
-		CFAPIToken           string `json:"cf_api_token"`
-		TemplateFeed         string `json:"template_feed"`
-		MetricsRetentionDays int    `json:"metrics_retention_days"`
-		AuditRetentionDays   *int   `json:"audit_retention_days"`
+		ACMEEmail             string `json:"acme_email"`
+		DNS01Provider         string `json:"dns01_provider"`
+		CFAPIToken            string `json:"cf_api_token"`
+		AliyunAccessKeyID     string `json:"aliyun_access_key_id"`
+		AliyunAccessKeySecret string `json:"aliyun_access_key_secret"`
+		TencentSecretID       string `json:"tencent_secret_id"`
+		TencentSecretKey      string `json:"tencent_secret_key"`
+		TemplateFeed          string `json:"template_feed"`
+		MetricsRetentionDays  int    `json:"metrics_retention_days"`
+		AuditRetentionDays    *int   `json:"audit_retention_days"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -591,6 +677,18 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	if strings.TrimSpace(req.CFAPIToken) != "" {
 		_ = s.store.SetSetting(r.Context(), "cf_api_token", strings.TrimSpace(req.CFAPIToken))
 	}
+	if strings.TrimSpace(req.AliyunAccessKeyID) != "" {
+		_ = s.store.SetSetting(r.Context(), "aliyun_access_key_id", strings.TrimSpace(req.AliyunAccessKeyID))
+	}
+	if strings.TrimSpace(req.AliyunAccessKeySecret) != "" {
+		_ = s.store.SetSetting(r.Context(), "aliyun_access_key_secret", strings.TrimSpace(req.AliyunAccessKeySecret))
+	}
+	if strings.TrimSpace(req.TencentSecretID) != "" {
+		_ = s.store.SetSetting(r.Context(), "tencent_secret_id", strings.TrimSpace(req.TencentSecretID))
+	}
+	if strings.TrimSpace(req.TencentSecretKey) != "" {
+		_ = s.store.SetSetting(r.Context(), "tencent_secret_key", strings.TrimSpace(req.TencentSecretKey))
+	}
 	if req.MetricsRetentionDays >= 1 && req.MetricsRetentionDays <= 90 {
 		_ = s.store.SetSetting(r.Context(), "metrics_retention_days", strconv.Itoa(req.MetricsRetentionDays))
 	}
@@ -602,7 +700,15 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	}
 	all := s.store.GetAllSettings(r.Context())
 	if s.proxyEngine != nil {
-		s.proxyEngine.ConfigureACME(all["acme_email"], all["dns01_provider"], all["cf_api_token"])
+		s.proxyEngine.ConfigureACMEWithConfig(proxy.ACMEProviderConfig{
+			Email:                 all["acme_email"],
+			Provider:              all["dns01_provider"],
+			CFToken:               all["cf_api_token"],
+			AliyunAccessKeyID:     all["aliyun_access_key_id"],
+			AliyunAccessKeySecret: all["aliyun_access_key_secret"],
+			TencentSecretID:       all["tencent_secret_id"],
+			TencentSecretKey:      all["tencent_secret_key"],
+		})
 		// Re-attempt issuance for existing HTTPS domains with the new ACME config.
 		s.proxyEngine.RetryCertificateManagement()
 	}

@@ -16,17 +16,27 @@ import (
 	"github.com/tinypass/tinypass/internal/store"
 )
 
-// VolumeBackupRunner abstracts local or remote volume backup/restore execution (implemented by hub.Hub).
+// VolumeBackupRunner abstracts local or remote volume & database backup/restore execution (implemented by hub.Hub).
 type VolumeBackupRunner interface {
 	BackupServiceVolumes(ctx context.Context, svc *store.Service, helperImage string, dst io.Writer) error
 	RestoreServiceVolumes(ctx context.Context, svc *store.Service, helperImage, archivePath string) error
 }
+
+// DatabaseBackupRunner optionally extends VolumeBackupRunner with local/remote database dump & restore.
+type DatabaseBackupRunner interface {
+	BackupDatabase(ctx context.Context, svc *store.Service, dst io.Writer) error
+	RestoreDatabase(ctx context.Context, svc *store.Service, archivePath string) error
+}
+
+// NotifyHook dispatches system notifications (e.g. backup_failed) to configured notification channels.
+type NotifyHook func(ctx context.Context, eventType, title, body, severity string)
 
 // Service orchestrates database & service-volume backups, optional S3 uploads, one-click restores, and scheduled retention cleanup.
 type Service struct {
 	store       *store.Store
 	exec        *docker.Executor
 	volRunner   VolumeBackupRunner
+	notifyHook  NotifyHook
 	helperImage string
 	dataDir     string
 	logger      *slog.Logger
@@ -42,10 +52,28 @@ func NewService(st *store.Store, exec *docker.Executor, dataDir string, logger *
 	}
 }
 
-// SetVolumeRunner configures the cluster-aware volume backup/restore runner and helper image.
+// SetVolumeRunner configures the cluster-aware volume & database backup/restore runner and helper image.
 func (s *Service) SetVolumeRunner(runner VolumeBackupRunner, helperImage string) {
 	s.volRunner = runner
 	s.helperImage = strings.TrimSpace(helperImage)
+}
+
+// SetNotifyHook registers an optional notification hook fired when backups fail.
+func (s *Service) SetNotifyHook(fn NotifyHook) {
+	s.notifyHook = fn
+}
+
+func (s *Service) notifyFailure(ctx context.Context, svc *store.Service, errMsg string) {
+	if s.notifyHook == nil || svc == nil {
+		return
+	}
+	go s.notifyHook(
+		context.Background(),
+		"backup_failed",
+		fmt.Sprintf("服务「%s」备份失败", svc.Name),
+		fmt.Sprintf("服务: %s (%s)\n原因: %s", svc.Name, svc.Type, errMsg),
+		"critical",
+	)
 }
 
 // Start runs an in-process scheduler evaluating enabled backup policies every 60 seconds.
@@ -135,54 +163,54 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 	}
 
 	if isDatabase {
-		containerRef := ""
-		if s.exec != nil {
-			if cid, err := s.exec.ResolvePrimaryContainer(ctx, svc, ""); err == nil && cid != "" {
-				containerRef = cid
-			}
-		}
-		if containerRef == "" {
-			containerRef = svc.ContainerID
-			if containerRef == "" {
-				containerRef = docker.ContainerNameForService(svc)
-			}
-		}
-
-		dumpArgs, err := buildDumpCommand(containerRef, svc)
-		if err != nil {
-			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
-			return nil, err
-		}
-
 		outFile, err := os.Create(localPath)
 		if err != nil {
 			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
+			s.notifyFailure(ctx, svc, err.Error())
 			return nil, err
 		}
-		gz := gzip.NewWriter(outFile)
-
-		cmd := exec.CommandContext(ctx, "docker", dumpArgs...)
-		cmd.Stdout = gz
-		var stderr strings.Builder
-		cmd.Stderr = &stderr
-
-		runErr := cmd.Run()
-		_ = gz.Close()
-		_ = outFile.Close()
-
-		if runErr != nil {
-			_ = os.Remove(localPath)
-			errMsg := strings.TrimSpace(stderr.String())
-			if errMsg == "" {
-				errMsg = runErr.Error()
+		var dumpErr error
+		if dbRunner, ok := s.volRunner.(DatabaseBackupRunner); ok && dbRunner != nil {
+			dumpErr = dbRunner.BackupDatabase(ctx, svc, outFile)
+		} else if s.exec != nil {
+			dumpErr = s.exec.BackupDatabase(ctx, svc, outFile)
+		} else {
+			containerRef := svc.ContainerID
+			if containerRef == "" {
+				containerRef = docker.ContainerNameForService(svc)
 			}
-			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, errMsg, time.Now().Unix())
-			return nil, fmt.Errorf("backup dump failed: %s", errMsg)
+			dumpArgs, berr := buildDumpCommand(containerRef, svc)
+			if berr != nil {
+				dumpErr = berr
+			} else {
+				gz := gzip.NewWriter(outFile)
+				cmd := exec.CommandContext(ctx, "docker", dumpArgs...)
+				cmd.Stdout = gz
+				var stderr strings.Builder
+				cmd.Stderr = &stderr
+				runErr := cmd.Run()
+				_ = gz.Close()
+				if runErr != nil {
+					errMsg := strings.TrimSpace(stderr.String())
+					if errMsg == "" {
+						errMsg = runErr.Error()
+					}
+					dumpErr = fmt.Errorf("backup dump failed: %s", errMsg)
+				}
+			}
+		}
+		_ = outFile.Close()
+		if dumpErr != nil {
+			_ = os.Remove(localPath)
+			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, dumpErr.Error(), time.Now().Unix())
+			s.notifyFailure(ctx, svc, dumpErr.Error())
+			return nil, dumpErr
 		}
 	} else {
 		outFile, err := os.Create(localPath)
 		if err != nil {
 			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, err.Error(), time.Now().Unix())
+			s.notifyFailure(ctx, svc, err.Error())
 			return nil, err
 		}
 		var bkpErr error
@@ -197,6 +225,7 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 		if bkpErr != nil {
 			_ = os.Remove(localPath)
 			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", 0, bkpErr.Error(), time.Now().Unix())
+			s.notifyFailure(ctx, svc, bkpErr.Error())
 			return nil, bkpErr
 		}
 	}
@@ -212,6 +241,7 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 		stCfg, err := s.store.GetBackupStorageByID(ctx, storageID)
 		if err != nil {
 			_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", size, "backup storage not found", time.Now().Unix())
+			s.notifyFailure(ctx, svc, "backup storage not found")
 			return nil, err
 		}
 		if stCfg.Type == "s3" {
@@ -219,6 +249,7 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 			remoteKey = filepath.ToSlash(filepath.Join(prefix, svc.ID, filename))
 			if err := NewS3Client(*stCfg).UploadFile(ctx, localPath, remoteKey); err != nil {
 				_ = s.store.UpdateBackupRecord(ctx, rec.ID, "failed", "", size, "s3 upload: "+err.Error(), time.Now().Unix())
+				s.notifyFailure(ctx, svc, "s3 upload: "+err.Error())
 				return nil, err
 			}
 		}
@@ -273,43 +304,51 @@ func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
 		return fmt.Errorf("docker executor unavailable for volume restore")
 	}
 
-	containerRef := ""
+	if dbRunner, ok := s.volRunner.(DatabaseBackupRunner); ok && dbRunner != nil {
+		return dbRunner.RestoreDatabase(ctx, svc, srcPath)
+	}
 	if s.exec != nil {
-		if cid, err := s.exec.ResolvePrimaryContainer(ctx, svc, ""); err == nil && cid != "" {
-			containerRef = cid
-		}
+		return s.exec.RestoreDatabase(ctx, svc, srcPath)
 	}
-	if containerRef == "" {
-		containerRef = svc.ContainerID
-		if containerRef == "" {
-			containerRef = docker.ContainerNameForService(svc)
-		}
-	}
+	return fmt.Errorf("docker executor unavailable for database restore")
+}
 
-	f, err := os.Open(srcPath)
-	if err != nil {
-		return fmt.Errorf("backup file missing: %w", err)
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
+// DeleteBackupRecord removes a backup snapshot from local disk, S3 (best-effort), and the database.
+func (s *Service) DeleteBackupRecord(ctx context.Context, recordID string) error {
+	rec, err := s.store.GetBackupRecordByID(ctx, recordID)
 	if err != nil {
 		return err
 	}
-	defer gz.Close()
+	if rec.LocalPath != "" {
+		_ = os.Remove(rec.LocalPath)
+	}
+	if rec.StorageID != "" && rec.RemoteKey != "" {
+		if stCfg, serr := s.store.GetBackupStorageByID(ctx, rec.StorageID); serr == nil && stCfg.Type == "s3" {
+			_ = NewS3Client(*stCfg).DeleteObject(ctx, rec.RemoteKey)
+		}
+	}
+	return s.store.DeleteBackupRecord(ctx, recordID)
+}
 
-	restoreArgs, err := buildRestoreCommand(containerRef, svc)
+// DownloadBackup streams a backup archive from local disk, falling back to S3 when the local copy is absent.
+func (s *Service) DownloadBackup(ctx context.Context, recordID string, w io.Writer) (*store.BackupRecord, error) {
+	rec, err := s.store.GetBackupRecordByID(ctx, recordID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "docker", restoreArgs...)
-	cmd.Stdin = gz
-	var out strings.Builder
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restore failed: %s (%v)", strings.TrimSpace(out.String()), err)
+	if rec.LocalPath != "" {
+		if _, serr := os.Stat(rec.LocalPath); serr == nil {
+			return rec, CopyToWriter(rec.LocalPath, w)
+		}
 	}
-	return nil
+	if rec.StorageID != "" && rec.RemoteKey != "" {
+		stCfg, serr := s.store.GetBackupStorageByID(ctx, rec.StorageID)
+		if serr != nil {
+			return rec, serr
+		}
+		return rec, NewS3Client(*stCfg).DownloadToWriter(ctx, rec.RemoteKey, w)
+	}
+	return rec, fmt.Errorf("backup archive unavailable on local disk or remote storage")
 }
 
 func (s *Service) enforceRetention(ctx context.Context, serviceID string, keep int) {

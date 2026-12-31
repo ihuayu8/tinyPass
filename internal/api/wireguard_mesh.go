@@ -335,11 +335,9 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 	// cluster members are ready and healthy. Only treat this as loopback when Raft/ManagerAddr
 	// itself is loopback, or when Status.Addr/NodeAddr is 127.0.0.1 with no ready remote
 	// peers (or when online member Agents are currently down in Swarm).
-	mgrAdvIP := ""
-	if selfNode != nil && selfNode.ManagerAddr != "" {
-		mgrAdvIP = netutil.ReachableIP(stripPortFromIP(selfNode.ManagerAddr))
-	}
-	if mgrAdvIP == "" {
+	mgrAddr := info.SelfManagerAddr()
+	mgrAdvIP := netutil.ReachableIP(stripPortFromIP(mgrAddr))
+	if mgrAddr == "" {
 		for _, rm := range info.RemoteManagers {
 			if ip := netutil.ReachableIP(stripPortFromIP(rm)); ip != "" {
 				mgrAdvIP = ip
@@ -364,7 +362,7 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 		}
 		return readyRemoteCount == 0 || downOnlineAgents > 0
 	}
-	mgrLoopback := info.LoopbackAdvertiseWarning ||
+	mgrLoopback := info.ManagerAdvertisesLoopback() ||
 		rawMgrLoopback(info.NodeAddr) ||
 		(selfNode != nil && rawMgrLoopback(selfNode.Addr))
 
@@ -385,6 +383,15 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 		needsRepair := false
 		repairReason := ""
 		switch {
+		case mgrAddr != "" && netutil.IsLoopbackOrUnspecified(mgrAddr):
+			needsRepair = true
+			repairReason = fmt.Sprintf(
+				"Docker 返回的 ManagerStatus.Addr 为 %s，其他节点无法使用该地址。自动切换将使用 %s 的地址原地重建 Manager，验证管理地址后再重连成员。期间服务可能短暂中断。",
+				mgrAddr, saved.InterfaceName)
+		case allInWG && selfNode != nil && mgrAddr != "" && mgrAdvIP != docker.SwarmNodeEffectiveIP(*selfNode):
+			allInWG = false
+			needsRepair = true
+			repairReason = fmt.Sprintf("ManagerStatus.Addr 为 %s，与节点的 WireGuard 地址 %s 不一致。自动切换将重建 Manager 并重连成员，期间服务可能短暂中断。", mgrAddr, selfNode.Addr)
 		case mgrLoopback && downOnlineAgents > 0:
 			needsRepair = true
 			repairReason = fmt.Sprintf(
@@ -1001,6 +1008,40 @@ func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusAccepted, snap)
 }
 
+// A rejoin can change node IDs. Verify each planned address against a live,
+// ready member and check the manager's Raft endpoint independently.
+func verifyWireGuardSwarm(sw *docker.SwarmClusterInfo, plan *WireGuardMeshPlan) error {
+	if sw == nil {
+		return errors.New("无法读取 Swarm 状态")
+	}
+	ready := make(map[string]docker.SwarmNodeInfo)
+	for _, sn := range sw.SwarmNodes {
+		if sn.State == "ready" {
+			ready[docker.SwarmNodeEffectiveIP(sn)] = sn
+		}
+	}
+	verifiedManager := false
+	for _, m := range plan.Members {
+		if m.IsSelf {
+			if err := verifySwarmManager(sw, m.MeshIP); err != nil {
+				return err
+			}
+			verifiedManager = true
+		}
+		sn, ok := ready[m.MeshIP]
+		if !ok || sn.IsSelf != m.IsSelf || (sn.ID != m.SwarmNodeID && !strings.EqualFold(sn.Hostname, m.Hostname)) {
+			return fmt.Errorf("Swarm 节点 %s 未在 %s 就绪", m.Hostname, m.MeshIP)
+		}
+	}
+	if !verifiedManager {
+		return errors.New("组网规划缺少本机 Manager")
+	}
+	if wg := sw.WireGuardMesh; wg != nil && (wg.NeedsRepair || !wg.SwarmUsingWG) {
+		return errors.New("仍有 Swarm 节点未通过 WireGuard 地址校验")
+	}
+	return nil
+}
+
 func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.Node, plan *WireGuardMeshPlan, preSwarm *docker.SwarmClusterInfo, subnetPfx netip.Prefix) {
 	update := func(fn func(j *WireGuardMeshJob)) {
 		s.wgMeshes.mu.Lock()
@@ -1350,19 +1391,24 @@ func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.N
 		return
 	}
 
-	// Check if all Swarm nodes are ALREADY ready AND advertising their assigned WireGuard IPs.
-	// Never treat down/unknown nodes or a 127.0.0.1 Manager as "already on WireGuard".
+	// Status.Addr can match the tunnel while ManagerStatus.Addr still points
+	// at 127.0.0.1. Neither shortcut may bypass a broken Raft endpoint.
 	alreadyOnWG := true
 	allReady := true
 	mgrOnWG := false
 	for _, m := range plan.Members {
-		if m.IsSelf && m.State == "ready" && strings.TrimSpace(m.CurrentSwarmAddr) == m.MeshIP {
-			mgrOnWG = true
+		onWG := m.State == "ready" && strings.TrimSpace(m.CurrentSwarmAddr) == m.MeshIP
+		if m.IsSelf {
+			if addr := preSwarm.SelfManagerAddr(); addr != "" && stripPortFromIP(addr) != m.MeshIP {
+				appendLog(fmt.Sprintf("[4/4] ManagerStatus.Addr=%s 与目标 %s 不符，需要重新绑定 Manager", addr, m.MeshIP))
+				onWG = false
+			}
+			mgrOnWG = onWG
 		}
 		if m.State != "ready" {
 			allReady = false
 		}
-		if m.State != "ready" || strings.TrimSpace(m.CurrentSwarmAddr) != m.MeshIP {
+		if !onWG {
 			alreadyOnWG = false
 		}
 	}
@@ -1371,28 +1417,12 @@ func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.N
 	// was broken, give Docker Swarm a brief window (~6s) to reconnect naturally before rebuilding.
 	if !alreadyOnWG && mgrOnWG && !allReady {
 		appendLog("[4/4] WireGuard 隧道已恢复，等待离线 Worker 自动重连 Swarm（最多 6 秒）...")
-		expectedByHost := make(map[string]string, len(plan.Members))
-		for _, m := range plan.Members {
-			expectedByHost[strings.ToLower(strings.TrimSpace(m.Hostname))] = m.MeshIP
-		}
 		for waitAttempt := 0; waitAttempt < 3; waitAttempt++ {
 			time.Sleep(2 * time.Second)
 			rCtx, rCancel := context.WithTimeout(bgCtx, 10*time.Second)
 			liveSw, rerr := s.hub.InspectNodeSwarm(rCtx, clusterNode.ID)
 			rCancel()
-			if rerr != nil || liveSw == nil {
-				continue
-			}
-			recovered := 0
-			for _, sn := range liveSw.SwarmNodes {
-				if sn.State != "ready" {
-					continue
-				}
-				if wantIP, ok := expectedByHost[strings.ToLower(strings.TrimSpace(sn.Hostname))]; ok && strings.TrimSpace(sn.Addr) == wantIP {
-					recovered++
-				}
-			}
-			if recovered >= len(expectedByHost) {
+			if rerr == nil && verifyWireGuardSwarm(liveSw, plan) == nil {
 				alreadyOnWG = true
 				appendLog("[4/4] 离线 Worker 已通过恢复的 WireGuard 隧道自动重新上线，无需重建 Swarm")
 				break
@@ -1402,26 +1432,36 @@ func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.N
 
 	if alreadyOnWG {
 		finalCtx, finalCancel := context.WithTimeout(bgCtx, 15*time.Second)
-		finalSw, _ := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
+		finalSw, verifyErr := s.hub.InspectNodeSwarm(finalCtx, clusterNode.ID)
 		if finalSw != nil {
 			enrichSwarmClusterInfo(finalSw, clusterNode)
 			s.attachSwarmWireGuardAndNAT(finalCtx, clusterNode, finalSw)
 			s.cacheSwarmClusterInfo(clusterNode.ID, finalSw)
 		}
 		finalCancel()
+		if verifyErr == nil {
+			verifyErr = verifyWireGuardSwarm(finalSw, plan)
+		}
 		update(func(j *WireGuardMeshJob) {
-			j.Status = "completed"
 			j.Phase = "done"
 			j.ProgressPct = 100
-			j.SwarmSwitched = true
 			j.Swarm = finalSw
+			j.FinishedAt = time.Now().Unix()
+			if verifyErr != nil {
+				j.Status = "partial"
+				j.Error = verifyErr.Error()
+				j.Message = "WireGuard 隧道已打通，Swarm 最终校验未通过。"
+				j.Logs = append(j.Logs, "ERROR: "+j.Error)
+				return
+			}
+			j.Status = "completed"
+			j.SwarmSwitched = true
 			for _, m := range j.Members {
 				m.Status = "switched"
 				m.Message = fmt.Sprintf("WireGuard 隧道与 Swarm 地址 (%s) 均已就绪", m.MeshIP)
 			}
 			j.Message = fmt.Sprintf("WireGuard 加密内网已同步，全部 %d 台 Swarm 节点均已运行在 %s 上", len(plan.Members), subnetPfx.String())
 			j.Logs = append(j.Logs, "[4/4] 所有 Swarm 节点已在使用 WireGuard 内网 IP 且全部就绪，无需重建集群")
-			j.FinishedAt = time.Now().Unix()
 		})
 		return
 	}
@@ -1534,7 +1574,9 @@ switchFinished:
 		}
 		for _, m := range j.Members {
 			if sm := swMemberByHost[strings.ToLower(m.Hostname)]; sm != nil {
-				if sm.Status == "succeeded" {
+				if sm.Status == "pending" && finalSwJob.Status == "failed" {
+					m.Message = "已验证隧道，Manager 切换未成功，未执行重连"
+				} else if sm.Status == "succeeded" {
 					m.Status = "switched"
 					m.Message = fmt.Sprintf("WireGuard 与 Swarm (%s) 均已就绪", m.MeshIP)
 				} else {
@@ -1548,13 +1590,20 @@ switchFinished:
 			}
 		}
 		if finalSwJob.Status == "completed" {
+			if err := verifyWireGuardSwarm(finalSw, plan); err != nil {
+				j.Status = "partial"
+				j.Error = err.Error()
+				j.Message = "WireGuard 隧道已打通，Swarm 最终校验未通过。"
+				j.Logs = append(j.Logs, "ERROR: "+j.Error)
+				return
+			}
 			j.Status = "completed"
 			j.SwarmSwitched = true
-			j.Message = fmt.Sprintf("一键 WireGuard 组网完成！全集群已切入加密虚拟内网 (%s)，Overlay 与端口路由网格已彻底恢复", subnetPfx.String())
+			j.Message = fmt.Sprintf("已验证 Manager 管理地址和各节点的 WireGuard 地址 (%s)。可在服务的端口诊断中验证跨节点转发。", subnetPfx.String())
 		} else {
 			j.Status = "partial"
 			j.Error = finalSwJob.Error
-			j.Message = "WireGuard 隧道已打通，但部分 Swarm 节点切换未全部完成，请查看下方节点提示"
+			j.Message = "WireGuard 隧道已打通。" + finalSwJob.Message
 		}
 	})
 }

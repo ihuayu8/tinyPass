@@ -2,6 +2,10 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -190,6 +194,57 @@ func (s *Server) handleRollbackService(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, dep)
 }
 
+// ---- Cancel Queued / Running Deployment ----
+
+func (s *Server) handleCancelDeployment(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	depID := chi.URLParam(r, "id")
+	dep, err := s.store.GetDeploymentByID(r.Context(), depID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "deployment not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sv, serr := s.store.GetServiceByID(r.Context(), dep.ServiceID); serr == nil && sv != nil {
+		if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+			writeErr(w, http.StatusForbidden, "write permission required")
+			return
+		}
+	}
+	if err := s.queue.Cancel(r.Context(), depID); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.audit(r, "deployment.cancel", "deployment", depID, map[string]any{"service_id": dep.ServiceID, "service_name": dep.ServiceName})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+func verifyWebhookSignature(secret string, body []byte, r *http.Request) bool {
+	if secret == "" {
+		return true
+	}
+	// GitLab X-Gitlab-Token direct shared secret comparison
+	if glTok := strings.TrimSpace(r.Header.Get("X-Gitlab-Token")); glTok != "" {
+		return subtle.ConstantTimeCompare([]byte(glTok), []byte(secret)) == 1
+	}
+	// GitHub / Gitea / CNB HMAC-SHA256 signature header
+	sigHeader := strings.TrimSpace(r.Header.Get("X-Hub-Signature-256"))
+	if sigHeader == "" {
+		sigHeader = strings.TrimSpace(r.Header.Get("X-Gitea-Signature"))
+	}
+	if sigHeader == "" {
+		return false
+	}
+	sigHex := strings.TrimPrefix(sigHeader, "sha256=")
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := hex.EncodeToString(mac.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(sigHex)), []byte(expected)) == 1
+}
+
 // ---- Git Webhook Auto-Deploy ----
 
 func (s *Server) handleRegenerateWebhook(w http.ResponseWriter, r *http.Request) {
@@ -228,8 +283,12 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Inspect GitHub / GitLab / Gitea push payload for branch match if present
+	// Inspect GitHub / GitLab / Gitea push payload for signature and branch match if present
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
+	if sv.WebhookSecret != "" && !verifyWebhookSignature(sv.WebhookSecret, body, r) {
+		writeErr(w, http.StatusUnauthorized, "invalid webhook signature")
+		return
+	}
 	if len(body) > 0 {
 		var payload struct {
 			Ref string `json:"ref"`

@@ -57,6 +57,7 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
   const [retention, setRetention] = useState('7')
   const [running, setRunning] = useState(false)
   const [restoringId, setRestoringId] = useState('')
+  const [deletingId, setDeletingId] = useState('')
 
   const load = async () => {
     try {
@@ -105,6 +106,22 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
       await load()
     } catch (err: any) {
       toast.error(err?.message || 'Failed')
+    }
+  }
+
+  const handleDeleteRecord = async (r: BackupRecord) => {
+    if (!confirm(lang === 'zh' ? `确定永久删除备份快照「${r.filename}」？` : `Permanently delete backup "${r.filename}"?`)) {
+      return
+    }
+    setDeletingId(r.id)
+    try {
+      await api.deleteBackupRecord(r.id)
+      toast.success(lang === 'zh' ? '备份快照已删除' : 'Backup deleted')
+      await load()
+    } catch (err: any) {
+      toast.error(err?.message || 'Delete failed')
+    } finally {
+      setDeletingId('')
     }
   }
 
@@ -423,6 +440,11 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
                       <TableCell>
                         <div className="truncate max-w-[200px]" title={r.filename}>{r.filename}</div>
                         {r.remote_key && <Badge variant="info" className="text-[9px] mt-0.5">S3 Synced</Badge>}
+                        {r.error_msg && (
+                          <div className="mt-0.5 max-w-[220px] truncate text-[10px] text-rose-400" title={r.error_msg}>
+                            {r.error_msg}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell>
                         <Badge variant={r.status === 'success' ? 'success' : r.status === 'failed' ? 'destructive' : 'warning'}>
@@ -447,6 +469,16 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
                               </Button>
                             </>
                           )}
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-rose-400"
+                            disabled={deletingId === r.id}
+                            onClick={() => handleDeleteRecord(r)}
+                            title={lang === 'zh' ? '删除快照' : 'Delete snapshot'}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
                         </div>
                       </TableCell>
                     </TableRow>
