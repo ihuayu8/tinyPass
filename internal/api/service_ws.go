@@ -107,21 +107,7 @@ func (s *Server) buildServiceTasksPayload(ctx context.Context, sv *store.Service
 		tasks = []docker.SwarmTask{}
 	}
 	s.populateTaskDetails(sv, tasks)
-	if sv.Status == "error" && sv.Type != "compose" {
-		for _, t := range tasks {
-			if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
-				if uerr := s.store.UpdateServiceRuntime(ctx, sv.ID, "running", sv.ContainerID, ""); uerr == nil {
-					sv.Status = "running"
-					go func(nodeID string) {
-						sCtx, sCancel := context.WithTimeout(context.Background(), 8*time.Second)
-						defer sCancel()
-						_ = s.hub.SyncNodeRoutes(sCtx, nodeID)
-					}(sv.NodeID)
-				}
-				break
-			}
-		}
-	}
+
 	return &serviceTasksPayload{
 		SwarmServiceName:   docker.ContainerNameForService(sv),
 		InternalDNSAliases: docker.InternalDNSAliasesForService(sv),

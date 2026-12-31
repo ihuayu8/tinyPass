@@ -68,12 +68,12 @@ type Service struct {
 	mu             sync.RWMutex
 	hostRing       map[string][]store.HostMetric
 	latestHost     map[string]store.HostMetric
-	latestCont     map[string][]store.ContainerMetric // nodeID -> latest containers
-	contRing       map[string][]store.ContainerMetric // containerID -> recent points
-	appRing        map[string][]store.AppMetric       // domainID -> recent points
-	latestApp      map[string]store.AppMetric         // domainID -> latest point
+	latestCont     map[string][]store.ContainerMetric        // nodeID -> latest containers
+	contRing       map[string][]store.ContainerMetric        // containerID -> recent points
+	appRing        map[string][]store.AppMetric              // domainID -> recent points
+	latestApp      map[string]store.AppMetric                // domainID -> latest point
 	latestTLS      map[string]map[string]hub.DomainTLSReport // nodeID -> host -> latest cert status
-	certAlerted    map[string]int64                   // domainID -> last cert_expiring notification unix sec
+	certAlerted    map[string]int64                          // domainID -> last cert_expiring notification unix sec
 	requestSamples []store.RequestSample
 
 	subMu       sync.RWMutex
@@ -164,8 +164,13 @@ func (s *Service) ReconcileServiceStatuses(ctx context.Context) int {
 			continue
 		}
 		// Never override active deployments or already-running services.
-		if sv.Status == "running" || sv.Status == "deploying" {
+		if sv.Status == "running" || sv.Status == "deploying" || sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "route_error" {
 			continue
+		}
+		if sv.CurrentDeploymentID != "" {
+			if dep, err := s.store.GetDeploymentByID(ctx, sv.CurrentDeploymentID); err == nil && dep.Status != "success" {
+				continue
+			}
 		}
 		// Respect a brief grace window after explicit manual stop while containers drain.
 		if sv.Status == "stopped" && sv.UpdatedAt > 0 && now-sv.UpdatedAt < 20 {

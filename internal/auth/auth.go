@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -25,11 +26,12 @@ const (
 
 // AuditMeta captures request origin details for audit logging.
 type AuditMeta struct {
-	Source    string // web | api_token | mcp | ai_assistant | webhook | system
-	TokenID   string
-	TokenName string
-	IP        string
-	UserAgent string
+	Source     string // web | api_token | mcp | ai_assistant | webhook | system
+	TokenID    string
+	TokenName  string
+	TokenScope string // persisted PAT policy; empty for legacy full tokens
+	IP         string
+	UserAgent  string
 }
 
 // WithAuditMeta attaches audit origin metadata to a context.
@@ -131,13 +133,13 @@ func (a *Service) authenticateRequest(r *http.Request) (*store.User, AuditMeta, 
 		UserAgent: r.UserAgent(),
 	}
 	var raw string
-	if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
-		raw = c.Value
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+		raw = strings.TrimSpace(authz[7:])
 	}
 	if raw == "" {
-		authz := strings.TrimSpace(r.Header.Get("Authorization"))
-		if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-			raw = strings.TrimSpace(authz[7:])
+		if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
+			raw = c.Value
 		}
 	}
 	if raw == "" {
@@ -162,6 +164,10 @@ func (a *Service) authenticateRequest(r *http.Request) (*store.User, AuditMeta, 
 		meta.Source = "api_token"
 		meta.TokenID = tok.ID
 		meta.TokenName = tok.Name
+		meta.TokenScope = tok.Scope
+		if _, err := ParseTokenScope(tok.Scope); err != nil {
+			return nil, meta, errors.New("invalid API token scope")
+		}
 		return u, meta, nil
 	}
 
@@ -194,6 +200,14 @@ func (a *Service) Middleware(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		if !a.AllowTokenRequest(r.Context(), u, meta.TokenScope, r) {
+			detail, _ := json.Marshal(map[string]any{"token_id": meta.TokenID, "method": r.Method, "path": r.URL.Path, "confirmed": r.Header.Get("X-TinyPass-Confirm-Change") == "true"})
+			a.store.RecordAudit(r.Context(), store.AuditLog{UserID: u.ID, UserName: u.Name, UserEmail: u.Email, Action: "auth.token.scope_denied", ResourceType: "api_token", ResourceID: meta.TokenID, Status: "failed", Source: meta.Source, DetailJSON: string(detail), IP: meta.IP, UserAgent: meta.UserAgent, ErrorMsg: "API token scope does not allow request or confirmation missing"})
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("{\"error\":\"API token scope does not allow this request or confirmation is missing\"}"))
 			return
 		}
 		ctx := context.WithValue(r.Context(), userContextKey, u)

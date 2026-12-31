@@ -111,7 +111,7 @@ func lookupSiblingValue(sib *store.Service, key string) (string, bool) {
 	case "HOST":
 		return docker.ContainerNameForService(sib), true
 	case "ALIAS":
-		return docker.SanitizeServiceDNSName(sib.Name), true
+		return docker.ContainerNameForService(sib), true
 	case "PORT":
 		return strconv.Itoa(defaultServicePort(sib)), true
 	case "DATABASE_URL":
@@ -178,8 +178,14 @@ func ResolveEnvVarsWithConfigMaps(sharedEnv, envFromEnv, serviceEnv string, sibl
 	sibByName := make(map[string]*store.Service, len(siblings)*2)
 	for i := range siblings {
 		s := &siblings[i]
+		if id := s.CustomLabels["tinypass.cross_ref"]; id != "" {
+			sibByName["cross."+strings.ToLower(id)] = s
+			continue
+		}
 		sibByName[strings.ToLower(strings.TrimSpace(s.Name))] = s
-		sibByName[strings.ToLower(docker.SanitizeServiceDNSName(s.Name))] = s
+		if !strings.HasPrefix(strings.ToLower(s.Name), "cross.") {
+			sibByName[strings.ToLower(docker.SanitizeServiceDNSName(s.Name))] = s
+		}
 	}
 
 	// Build lookup index for ConfigMaps/Secrets (later items override earlier ones for scope precedence).
@@ -313,33 +319,55 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 		return svc, nil, nil, nil
 	}
 	var sharedEnv string
+	allowed := map[string]bool{}
 	if svc.EnvironmentID != "" {
-		if env, err := m.store.GetEnvironmentByID(ctx, svc.EnvironmentID); err == nil && env != nil {
-			sharedEnv = env.SharedEnv
+		env, err := m.store.GetEnvironmentByID(ctx, svc.EnvironmentID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("load environment: %w", err)
+		}
+		sharedEnv = env.SharedEnv
+		for _, id := range env.SharedServiceIDs {
+			allowed[id] = true
 		}
 	}
 	allProjSvcs, err := m.store.ListServicesByProject(ctx, svc.ProjectID)
 	if err != nil {
-		allProjSvcs = nil
+		return nil, nil, nil, fmt.Errorf("load project services: %w", err)
 	}
-	// Prefer siblings in the same environment first, then fallback to other project services.
-	var sameEnv, otherEnv []store.Service
+	// Resolve automatic sibling references strictly within the target environment.
+	var siblings []store.Service
 	for _, s := range allProjSvcs {
-		if s.ID == svc.ID {
-			continue
-		}
-		if s.EnvironmentID == svc.EnvironmentID {
-			sameEnv = append(sameEnv, s)
-		} else {
-			otherEnv = append(otherEnv, s)
+		if s.ID != svc.ID && s.EnvironmentID == svc.EnvironmentID && !strings.HasPrefix(strings.ToLower(s.Name), "cross.") {
+			if s.CustomLabels["tinypass.cross_ref"] != "" {
+				cp := map[string]string{}
+				for k, v := range s.CustomLabels {
+					if k != "tinypass.cross_ref" {
+						cp[k] = v
+					}
+				}
+				s.CustomLabels = cp
+			}
+			siblings = append(siblings, s)
+		} else if s.EnvironmentID != svc.EnvironmentID && allowed[s.ID] && s.NodeID == svc.NodeID {
+			// Expose only the explicit stable-ID alias, never a short name.
+			// Preserve the normal host reference through the existing resolver.
+			siblings = append(siblings, s)
+			siblings[len(siblings)-1].CustomLabels = map[string]string{"tinypass.cross_ref": s.ID}
 		}
 	}
-	// Put otherEnv first so sameEnv overwrites in sibByName map.
-	siblings := append(otherEnv, sameEnv...)
 
 	availableCMs, err := m.store.ListAvailableConfigMapsForService(ctx, svc.ProjectID, svc.EnvironmentID)
 	if err != nil {
-		availableCMs = nil
+		return nil, nil, nil, fmt.Errorf("load available configmaps: %w", err)
+	}
+	if svc.CustomLabels["tinypass.isolated_clone"] == "true" && svc.CustomLabels["tinypass.allow_shared_config"] != "true" {
+		filtered := availableCMs[:0]
+		for _, cm := range availableCMs {
+			if cm.Scope == "environment" {
+				filtered = append(filtered, cm)
+			}
+		}
+		availableCMs = filtered
 	}
 	cmByID := make(map[string]*store.ConfigMap, len(availableCMs))
 	for i := range availableCMs {
@@ -358,11 +386,7 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 	for _, ref := range refs {
 		cm := cmByID[ref.ConfigMapID]
 		if cm == nil {
-			loaded, gerr := m.store.GetConfigMapByID(ctx, ref.ConfigMapID)
-			if gerr != nil {
-				return nil, nil, nil, fmt.Errorf("bound configmap %q not found: %w", ref.ConfigMapID, gerr)
-			}
-			cm = loaded
+			return nil, nil, nil, fmt.Errorf("bound configmap %q is unavailable in this environment", ref.ConfigMapID)
 		}
 
 		data := cm.Data
@@ -375,6 +399,11 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 			data = rev.Data
 			effectiveVer = rev.Version
 		}
+		for k, v := range data {
+			if strings.Contains(v, store.RequiredCloneValue) {
+				return nil, nil, nil, fmt.Errorf("configmap %q key %q requires a fresh value", cm.Name, k)
+			}
+		}
 		appliedByRefID[ref.ID] = effectiveVer
 
 		keys := make([]string, 0, len(data))
@@ -383,6 +412,14 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 		}
 		sort.Strings(keys)
 
+		if ref.MountType == "build_secret" {
+			content, ok := data[ref.SubKey]
+			if !ok || cm.Kind != "secret" || !docker.ValidBuildSecretID(ref.MountPath) {
+				return nil, nil, nil, fmt.Errorf("invalid build secret reference %q", cm.Name)
+			}
+			configMounts = append(configMounts, docker.ResolvedConfigMount{Kind: "build_secret", TargetPath: ref.MountPath, Content: content, ConfigMapID: cm.ID, ConfigMapName: cm.Name, Key: ref.SubKey, Version: effectiveVer})
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(ref.MountType), "env_from") {
 			prefix := strings.TrimSpace(ref.EnvPrefix)
 			for _, k := range keys {
@@ -447,6 +484,23 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 
 	envFromRaw := strings.Join(envFromLines, "\n")
 	mergedEnv, resolvedExprs := ResolveEnvVarsWithConfigMaps(sharedEnv, envFromRaw, svc.EnvVars, siblings, availableCMs)
+	for _, pair := range parseEnvOrdered(mergedEnv) {
+		if exprRefPattern.MatchString(pair.val) || strings.Contains(pair.val, store.RequiredCloneValue) {
+			return nil, nil, nil, fmt.Errorf("unresolved environment reference or missing cloned value: %s", pair.key)
+		}
+	}
+	if strings.Contains(svc.ComposeYAML, store.RequiredCloneValue) {
+		return nil, nil, nil, fmt.Errorf("Compose requires fresh cloned environment values")
+	}
+	if strings.Contains(svc.BuildArgs, store.RequiredCloneValue) {
+		return nil, nil, nil, fmt.Errorf("build args require fresh values")
+	}
+	for _, f := range svc.FileMounts {
+		if strings.Contains(f.Content, store.RequiredCloneValue) {
+			return nil, nil, nil, fmt.Errorf("file mount %q requires fresh content", f.MountPath)
+		}
+	}
+
 	if mergedEnv == svc.EnvVars && len(resolvedExprs) == 0 {
 		return svc, configMounts, appliedByRefID, nil
 	}

@@ -33,13 +33,14 @@ type NotifyHook func(ctx context.Context, eventType, title, body, severity strin
 
 // Service orchestrates database & service-volume backups, optional S3 uploads, one-click restores, and scheduled retention cleanup.
 type Service struct {
-	store       *store.Store
-	exec        *docker.Executor
-	volRunner   VolumeBackupRunner
-	notifyHook  NotifyHook
-	helperImage string
-	dataDir     string
-	logger      *slog.Logger
+	store             *store.Store
+	exec              *docker.Executor
+	volRunner         VolumeBackupRunner
+	notifyHook        NotifyHook
+	helperImage       string
+	platformSecretKey string
+	dataDir           string
+	logger            *slog.Logger
 }
 
 func NewService(st *store.Store, exec *docker.Executor, dataDir string, logger *slog.Logger) *Service {
@@ -51,6 +52,9 @@ func NewService(st *store.Store, exec *docker.Executor, dataDir string, logger *
 		logger:  logger,
 	}
 }
+
+// SetPlatformSecretKey captures the actual configured key (including environment overrides).
+func (s *Service) SetPlatformSecretKey(key string) { s.platformSecretKey = key }
 
 // SetVolumeRunner configures the cluster-aware volume & database backup/restore runner and helper image.
 func (s *Service) SetVolumeRunner(runner VolumeBackupRunner, helperImage string) {
@@ -272,6 +276,16 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 // RestoreBackup decompresses a local or S3 backup archive and restores it either into a managed database
 // container (logical dump) or into a regular service's persistent volumes (.tar.gz archive).
 func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
+	return s.RestoreBackupTo(ctx, recordID, "")
+}
+
+type emptyDatabaseRestoreRunner interface {
+	RestoreDatabaseToEmpty(context.Context, *store.Service, string, string) error
+}
+
+// RestoreBackupTo never switches service connections. An explicitly selected new target must
+// be a different managed database in the same project with no shared data volumes.
+func (s *Service) RestoreBackupTo(ctx context.Context, recordID, targetID string) error {
 	rec, err := s.store.GetBackupRecordByID(ctx, recordID)
 	if err != nil {
 		return err
@@ -279,6 +293,37 @@ func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
 	svc, err := s.store.GetServiceByID(ctx, rec.ServiceID)
 	if err != nil {
 		return err
+	}
+	if rec.Status != "success" {
+		return fmt.Errorf("restore requires a successful backup")
+	}
+	sourceDB := svc.DBName
+	newTarget := targetID != ""
+	if newTarget {
+		target, err := s.store.GetServiceByID(ctx, targetID)
+		if err != nil {
+			return err
+		}
+		if target.ID == svc.ID || target.ProjectID != svc.ProjectID || target.Type != "database" || svc.Type != "database" || target.DBEngine != svc.DBEngine || !SupportsEmptyDatabaseRestore(target.DBEngine) {
+			return fmt.Errorf("select a different supported database of the same engine in the same project")
+		}
+		if target.Status != "running" || target.Replicas != 1 {
+			return fmt.Errorf("target database must be running with one replica")
+		}
+		for _, src := range svc.Volumes {
+			for _, dst := range target.Volumes {
+				if src.Source != "" && src.Source == dst.Source {
+					return fmt.Errorf("source and target share a persistent volume or path")
+				}
+			}
+		}
+		if svc.DBEngine == "mongo" && (!docker.ValidMongoDatabaseName(sourceDB) || !docker.ValidMongoDatabaseName(target.DBName)) {
+			return fmt.Errorf("source and target MongoDB must use valid application database names")
+		}
+		svc = target
+	}
+	if svc.Type == "database" && !SupportsDatabaseRestore(svc.DBEngine) {
+		return fmt.Errorf("online restore not supported for engine %q; download for offline recovery", svc.DBEngine)
 	}
 
 	srcPath := rec.LocalPath
@@ -305,6 +350,15 @@ func (s *Service) RestoreBackup(ctx context.Context, recordID string) error {
 		return fmt.Errorf("docker executor unavailable for volume restore")
 	}
 
+	if newTarget {
+		if r, ok := s.volRunner.(emptyDatabaseRestoreRunner); ok {
+			return r.RestoreDatabaseToEmpty(ctx, svc, srcPath, sourceDB)
+		}
+		if s.exec != nil {
+			return s.exec.RestoreDatabaseToEmpty(ctx, svc, srcPath, sourceDB)
+		}
+		return fmt.Errorf("empty-instance restore runner unavailable")
+	}
 	if dbRunner, ok := s.volRunner.(DatabaseBackupRunner); ok && dbRunner != nil {
 		return dbRunner.RestoreDatabase(ctx, svc, srcPath)
 	}
@@ -368,13 +422,16 @@ func (s *Service) enforceRetention(ctx context.Context, serviceID string, keep i
 func buildDumpCommand(containerRef string, svc *store.Service) ([]string, error) {
 	switch svc.DBEngine {
 	case "postgres":
-		return []string{"exec", "-e", "PGPASSWORD=" + svc.DBPassword, containerRef, "pg_dump", "-U", svc.DBUser, "-d", svc.DBName}, nil
+		return []string{"exec", "-e", "PGPASSWORD=" + svc.DBPassword, containerRef, "pg_dump", "--no-owner", "--no-acl", "-U", svc.DBUser, "-d", svc.DBName}, nil
 	case "mysql":
 		return []string{"exec", "-e", "MYSQL_PWD=" + svc.DBPassword, containerRef, "mysqldump", "-u", "root", svc.DBName}, nil
 	case "mariadb":
 		return []string{"exec", "-e", "MYSQL_PWD=" + svc.DBPassword, containerRef, "mariadb-dump", "-u", "root", svc.DBName}, nil
 	case "mongo":
-		return []string{"exec", containerRef, "mongodump", "--username", svc.DBUser, "--password", svc.DBPassword, "--authenticationDatabase", "admin", "--archive"}, nil
+		if !docker.ValidMongoDatabaseName(svc.DBName) {
+			return nil, fmt.Errorf("invalid MongoDB application database name")
+		}
+		return []string{"exec", containerRef, "mongodump", "--username", svc.DBUser, "--password", svc.DBPassword, "--authenticationDatabase", "admin", "--db", svc.DBName, "--archive"}, nil
 	case "redis":
 		return []string{"exec", containerRef, "sh", "-c", "redis-cli SAVE >/dev/null && cat /data/dump.rdb"}, nil
 	default:
@@ -382,16 +439,32 @@ func buildDumpCommand(containerRef string, svc *store.Service) ([]string, error)
 	}
 }
 
+// SupportsDatabaseRestore identifies managed engines with implemented logical restore.
+func SupportsEmptyDatabaseRestore(engine string) bool {
+	return engine == "postgres" || engine == "mysql" || engine == "mariadb" || engine == "mongo"
+}
+
+func SupportsDatabaseRestore(engine string) bool {
+	switch engine {
+	case "postgres", "mysql", "mariadb", "mongo":
+		return true
+	}
+	return false
+}
+
 func buildRestoreCommand(containerRef string, svc *store.Service) ([]string, error) {
 	switch svc.DBEngine {
 	case "postgres":
-		return []string{"exec", "-i", "-e", "PGPASSWORD=" + svc.DBPassword, containerRef, "psql", "-U", svc.DBUser, "-d", svc.DBName}, nil
+		return []string{"exec", "-i", "-e", "PGPASSWORD=" + svc.DBPassword, containerRef, "psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-U", svc.DBUser, "-d", svc.DBName}, nil
 	case "mysql":
 		return []string{"exec", "-i", "-e", "MYSQL_PWD=" + svc.DBPassword, containerRef, "mysql", "-u", "root", svc.DBName}, nil
 	case "mariadb":
 		return []string{"exec", "-i", "-e", "MYSQL_PWD=" + svc.DBPassword, containerRef, "mariadb", "-u", "root", svc.DBName}, nil
 	case "mongo":
-		return []string{"exec", "-i", containerRef, "mongorestore", "--username", svc.DBUser, "--password", svc.DBPassword, "--authenticationDatabase", "admin", "--archive", "--drop"}, nil
+		if !docker.ValidMongoDatabaseName(svc.DBName) {
+			return nil, fmt.Errorf("invalid MongoDB application database name")
+		}
+		return []string{"exec", "-i", containerRef, "mongorestore", "--username", svc.DBUser, "--password", svc.DBPassword, "--authenticationDatabase", "admin", "--archive", "--stopOnError", "--nsInclude=" + svc.DBName + ".*", "--nsExclude=" + svc.DBName + ".system.users", "--nsExclude=" + svc.DBName + ".system.roles", "--drop"}, nil
 	default:
 		return nil, fmt.Errorf("online restore not supported for engine %q", svc.DBEngine)
 	}

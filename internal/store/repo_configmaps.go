@@ -390,7 +390,7 @@ func (s *Store) ReplaceServiceConfigRefs(ctx context.Context, serviceID string, 
 			r.ID = NewID()
 		}
 		mt := strings.ToLower(strings.TrimSpace(r.MountType))
-		if mt != "env_from" {
+		if mt != "env_from" && mt != "build_secret" {
 			mt = "file"
 		}
 		mode := strings.TrimSpace(r.FileMode)

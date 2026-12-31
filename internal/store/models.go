@@ -190,11 +190,12 @@ type ProjectMember struct {
 }
 
 type Environment struct {
-	ID        string `json:"id"`
-	ProjectID string `json:"project_id"`
-	Name      string `json:"name"`
-	SharedEnv string `json:"shared_env"` // decrypted .env text when returned to authorized callers
-	CreatedAt int64  `json:"created_at"`
+	ID               string   `json:"id"`
+	ProjectID        string   `json:"project_id"`
+	Name             string   `json:"name"`
+	SharedEnv        string   `json:"shared_env"` // decrypted .env text when returned to authorized callers
+	CreatedAt        int64    `json:"created_at"`
+	SharedServiceIDs []string `json:"shared_service_ids"`
 }
 
 type VolumeMount struct {
@@ -228,27 +229,27 @@ type Registry struct {
 }
 
 type Service struct {
-	ID                  string        `json:"id"`
-	EnvironmentID       string        `json:"environment_id"`
-	ProjectID           string        `json:"project_id"`
-	NodeID              string        `json:"node_id"`
-	NodeName            string        `json:"node_name,omitempty"`
-	RegistryID          string        `json:"registry_id"`
-	Name                string        `json:"name"`
-	Type                string        `json:"type"`        // app | compose
-	SourceType          string        `json:"source_type"` // image | git | raw_compose
-	Image               string        `json:"image"`
-	GitURL              string        `json:"git_url"`
-	GitBranch           string        `json:"git_branch"`
-	GitToken            string        `json:"git_token,omitempty"`
-	GitSSHKey           string        `json:"git_ssh_key,omitempty"`
-	GitSSHKeySet        bool          `json:"git_ssh_key_set,omitempty"`
-	BuildPack           string        `json:"build_pack,omitempty"` // dockerfile | auto | nixpacks
-	BuildArgs           string        `json:"build_args,omitempty"`
-	DockerfilePath      string        `json:"dockerfile_path"`
-	BuildContext        string        `json:"build_context"`
-	ComposePath         string        `json:"compose_path,omitempty"`
-	ComposeYAML         string        `json:"compose_yaml"`
+	ID                  string            `json:"id"`
+	EnvironmentID       string            `json:"environment_id"`
+	ProjectID           string            `json:"project_id"`
+	NodeID              string            `json:"node_id"`
+	NodeName            string            `json:"node_name,omitempty"`
+	RegistryID          string            `json:"registry_id"`
+	Name                string            `json:"name"`
+	Type                string            `json:"type"`        // app | compose
+	SourceType          string            `json:"source_type"` // image | git | raw_compose
+	Image               string            `json:"image"`
+	GitURL              string            `json:"git_url"`
+	GitBranch           string            `json:"git_branch"`
+	GitToken            string            `json:"git_token,omitempty"`
+	GitSSHKey           string            `json:"git_ssh_key,omitempty"`
+	GitSSHKeySet        bool              `json:"git_ssh_key_set,omitempty"`
+	BuildPack           string            `json:"build_pack,omitempty"` // dockerfile | auto | nixpacks
+	BuildArgs           string            `json:"build_args,omitempty"`
+	DockerfilePath      string            `json:"dockerfile_path"`
+	BuildContext        string            `json:"build_context"`
+	ComposePath         string            `json:"compose_path,omitempty"`
+	ComposeYAML         string            `json:"compose_yaml"`
 	EnvVars             string            `json:"env_vars"` // KEY=VALUE lines
 	Volumes             []VolumeMount     `json:"volumes"`
 	FileMounts          []FileMount       `json:"file_mounts"`
@@ -268,18 +269,18 @@ type Service struct {
 	CustomLabels        map[string]string `json:"custom_labels"`
 	WebhookToken        string            `json:"webhook_token"`
 	WebhookSecret       string            `json:"webhook_secret,omitempty"`
-	AutoDeploy          bool          `json:"auto_deploy"`
-	ZeroDowntime        bool          `json:"zero_downtime"`
-	DBEngine            string        `json:"db_engine,omitempty"` // postgres | mysql | mariadb | redis | mongo
-	DBName              string        `json:"db_name,omitempty"`
-	DBUser              string        `json:"db_user,omitempty"`
-	DBPassword          string        `json:"db_password,omitempty"`
-	Status              string        `json:"status"` // idle | deploying | running | stopped | error
-	ContainerID         string        `json:"container_id"`
-	CurrentDeploymentID string        `json:"current_deployment_id"`
-	Domains             []Domain      `json:"domains,omitempty"`
-	CreatedAt           int64         `json:"created_at"`
-	UpdatedAt           int64         `json:"updated_at"`
+	AutoDeploy          bool              `json:"auto_deploy"`
+	ZeroDowntime        bool              `json:"zero_downtime"`
+	DBEngine            string            `json:"db_engine,omitempty"` // postgres | mysql | mariadb | redis | mongo
+	DBName              string            `json:"db_name,omitempty"`
+	DBUser              string            `json:"db_user,omitempty"`
+	DBPassword          string            `json:"db_password,omitempty"`
+	Status              string            `json:"status"` // idle | deploying | running | stopped | error
+	ContainerID         string            `json:"container_id"`
+	CurrentDeploymentID string            `json:"current_deployment_id"`
+	Domains             []Domain          `json:"domains,omitempty"`
+	CreatedAt           int64             `json:"created_at"`
+	UpdatedAt           int64             `json:"updated_at"`
 }
 
 type Deployment struct {
@@ -288,6 +289,7 @@ type Deployment struct {
 	ServiceName string `json:"service_name,omitempty"`
 	NodeID      string `json:"node_id"`
 	Status      string `json:"status"` // queued | building | running | success | failed | cancelled
+	Phase       string `json:"phase,omitempty"`
 	TriggerType string `json:"trigger_type"`
 	TriggeredBy string `json:"triggered_by"`
 	ImageTag    string `json:"image_tag"`
@@ -570,25 +572,25 @@ type PlatformBackupRecord struct {
 // ConfigMap represents a reusable, versioned configuration or encrypted secret bundle
 // scoped to global, project, or environment level (Kubernetes ConfigMap / Secret equivalent).
 type ConfigMap struct {
-	ID             string            `json:"id"`
-	Scope          string            `json:"scope"` // global | project | environment
-	ProjectID      string            `json:"project_id"`
-	ProjectName    string            `json:"project_name,omitempty"`
-	EnvironmentID  string            `json:"environment_id"`
-	EnvironmentName string           `json:"environment_name,omitempty"`
-	Name           string            `json:"name"`
-	Kind           string            `json:"kind"` // config | secret
-	Description    string            `json:"description"`
-	Data           map[string]string `json:"data"`
-	Keys           []string          `json:"keys,omitempty"`
-	CurrentVersion int               `json:"current_version"`
-	Immutable      bool              `json:"immutable"`
-	Labels         map[string]string `json:"labels"`
-	RefCount       int               `json:"ref_count,omitempty"`
-	OutdatedCount  int               `json:"outdated_count,omitempty"`
-	CreatedBy      string            `json:"created_by"`
-	CreatedAt      int64             `json:"created_at"`
-	UpdatedAt      int64             `json:"updated_at"`
+	ID              string            `json:"id"`
+	Scope           string            `json:"scope"` // global | project | environment
+	ProjectID       string            `json:"project_id"`
+	ProjectName     string            `json:"project_name,omitempty"`
+	EnvironmentID   string            `json:"environment_id"`
+	EnvironmentName string            `json:"environment_name,omitempty"`
+	Name            string            `json:"name"`
+	Kind            string            `json:"kind"` // config | secret
+	Description     string            `json:"description"`
+	Data            map[string]string `json:"data"`
+	Keys            []string          `json:"keys,omitempty"`
+	CurrentVersion  int               `json:"current_version"`
+	Immutable       bool              `json:"immutable"`
+	Labels          map[string]string `json:"labels"`
+	RefCount        int               `json:"ref_count,omitempty"`
+	OutdatedCount   int               `json:"outdated_count,omitempty"`
+	CreatedBy       string            `json:"created_by"`
+	CreatedAt       int64             `json:"created_at"`
+	UpdatedAt       int64             `json:"updated_at"`
 }
 
 type ConfigMapRevision struct {

@@ -50,20 +50,7 @@ func (s *Server) handleListServiceTasks(w http.ResponseWriter, r *http.Request) 
 		tasks = []docker.SwarmTask{}
 	}
 	s.populateTaskDetails(sv, tasks)
-	if sv.Status == "error" && sv.Type != "compose" {
-		for _, t := range tasks {
-			if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
-				if uerr := s.store.UpdateServiceRuntime(r.Context(), sv.ID, "running", sv.ContainerID, ""); uerr == nil {
-					go func(nodeID string) {
-						sCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-						defer cancel()
-						_ = s.hub.SyncNodeRoutes(sCtx, nodeID)
-					}(sv.NodeID)
-				}
-				break
-			}
-		}
-	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"swarm_service_name":   docker.ContainerNameForService(sv),
 		"internal_dns_aliases": docker.InternalDNSAliasesForService(sv),
@@ -127,6 +114,14 @@ func (s *Server) handleScaleService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "replicas must be between 0 and 50")
 		return
 	}
+	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
+		writeErr(w, http.StatusConflict, "service operation pending")
+		return
+	}
+	if (sv.Type == "database" || len(sv.Volumes) > 0) && req.Replicas > 1 {
+		writeErr(w, http.StatusConflict, "stateful services must use a single writer unless migrated to a supported shared storage design")
+		return
+	}
 	sv.Replicas = req.Replicas
 	if err := s.store.UpdateService(r.Context(), sv); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -158,20 +153,17 @@ func (s *Server) handleRollbackService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "write permission required")
 		return
 	}
-	if sv.Type == "compose" {
-		writeErr(w, http.StatusBadRequest, "image rollback applies to App services")
-		return
-	}
 
 	var req struct {
 		DeploymentID string `json:"deployment_id"`
+		Preview      bool   `json:"preview"`
 	}
 	_ = decodeJSON(r, &req)
 
 	var target *store.Deployment
 	if req.DeploymentID != "" {
 		d, derr := s.store.GetDeploymentByID(r.Context(), req.DeploymentID)
-		if derr != nil || d.ServiceID != sv.ID || d.ImageTag == "" {
+		if derr != nil || d.ServiceID != sv.ID || d.ImageTag == "" || d.Status != "success" {
 			writeErr(w, http.StatusBadRequest, "invalid rollback target deployment")
 			return
 		}
@@ -185,7 +177,16 @@ func (s *Server) handleRollbackService(w http.ResponseWriter, r *http.Request) {
 		target = d
 	}
 
-	dep, err := s.queue.EnqueueRollback(r.Context(), sv, target.ImageTag, u.Email)
+	if req.Preview {
+		preview, err := s.queue.PreviewRollback(r.Context(), sv, target.ID)
+		if err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, preview)
+		return
+	}
+	dep, err := s.queue.EnqueueReleaseRollback(r.Context(), sv, target.ID, u.Email)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return

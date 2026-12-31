@@ -25,6 +25,8 @@ type SwarmTask struct {
 	ContainerID  string            `json:"container_id"`
 	Image        string            `json:"image"`
 	DeploymentID string            `json:"deployment_id,omitempty"`
+	SubService   string            `json:"sub_service,omitempty"`
+	Health       string            `json:"health,omitempty"`
 	DesiredState string            `json:"desired_state"`
 	State        string            `json:"state"`
 	Message      string            `json:"message"`
@@ -64,6 +66,7 @@ type SwarmDeploySpec struct {
 	Workdir             string
 	Labels              map[string]string
 	Mounts              []SwarmServiceMount
+	PlacementNode       string
 	Configs             []SwarmConfigMount
 	Secrets             []SwarmSecretMount
 	Ports               []SwarmPortConfig
@@ -326,7 +329,11 @@ type SwarmServiceInspect struct {
 	Version struct {
 		Index uint64 `json:"Index"`
 	} `json:"Version"`
-	Spec map[string]any `json:"Spec"`
+	Spec         map[string]any `json:"Spec"`
+	UpdateStatus struct {
+		State   string
+		Message string
+	} `json:"UpdateStatus"`
 }
 
 func (c *Client) InspectSwarmService(ctx context.Context, idOrName string) (*SwarmServiceInspect, error) {
@@ -396,6 +403,9 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 			"Condition": restartCond,
 		},
 		"ForceUpdate": spec.ForceUpdate,
+	}
+	if spec.PlacementNode != "" {
+		taskTemplate["Placement"] = map[string]any{"Constraints": []string{"node.id==" + spec.PlacementNode}}
 	}
 	if len(resources) > 0 {
 		taskTemplate["Resources"] = resources
@@ -583,6 +593,14 @@ func (c *Client) ScaleSwarmServiceWithAuth(ctx context.Context, idOrName string,
 	if replicas < 0 {
 		replicas = 0
 	}
+	if replicas > 0 && statefulSwarmSpec(existing.Spec) {
+		if replicas > 1 {
+			return fmt.Errorf("stateful service requires a single writer")
+		}
+		if err := c.validateStatefulPlacement(ctx, idOrName, existing); err != nil {
+			return err
+		}
+	}
 	existing.Spec["Mode"] = map[string]any{
 		"Replicated": map[string]any{
 			"Replicas": uint64(replicas),
@@ -607,6 +625,11 @@ func (c *Client) ForceRestartSwarmServiceWithAuth(ctx context.Context, idOrName 
 	existing, err := c.InspectSwarmService(ctx, idOrName)
 	if err != nil {
 		return err
+	}
+	if statefulSwarmSpec(existing.Spec) {
+		if err := c.validateStatefulPlacement(ctx, idOrName, existing); err != nil {
+			return err
+		}
 	}
 	tt, ok := existing.Spec["TaskTemplate"].(map[string]any)
 	if !ok {
@@ -828,4 +851,119 @@ func (c *Client) ResolveRoutableContainerIP(ctx context.Context, containerID, ov
 		return strings.TrimSpace(info.NetworkSettings.IPAddress), nil
 	}
 	return "", errors.New("container has no routable IP")
+}
+
+func statefulSwarmSpec(spec map[string]any) bool {
+	if storageNodeLabel(spec) != "" {
+		return true
+	}
+	tt, _ := spec["TaskTemplate"].(map[string]any)
+	cs, _ := tt["ContainerSpec"].(map[string]any)
+	mounts, _ := cs["Mounts"].([]any)
+	return len(mounts) > 0
+}
+func storageNodeLabel(spec map[string]any) string {
+	labels, _ := spec["Labels"].(map[string]any)
+	owner, _ := labels["tinypass.storage_node"].(string)
+	return owner
+}
+func (c *Client) resolveStatefulNode(ctx context.Context, name string, previouslyDeployed bool) (string, error) {
+	existing, err := c.InspectSwarmService(ctx, name)
+	owner := ""
+	if err == nil && existing != nil {
+		owner = storageNodeLabel(existing.Spec)
+		if owner == "" {
+			tasks, err := c.ListSwarmServiceTasks(ctx, name)
+			if err != nil {
+				return "", err
+			}
+			observed := map[string]bool{}
+			for _, t := range tasks {
+				if t.NodeID != "" && t.ContainerID != "" {
+					observed[t.NodeID] = true
+				}
+			}
+			if len(observed) != 1 {
+				return "", fmt.Errorf("cannot determine original local volume node; verify and migrate/restore storage before redeploy")
+			}
+			for node := range observed {
+				owner = node
+			}
+		}
+	} else {
+		if err != nil && !strings.Contains(err.Error(), "(404)") {
+			return "", err
+		}
+		if previouslyDeployed {
+			return "", fmt.Errorf("previously deployed stateful service missing; confirm data migration/restore before recreating")
+		}
+		info, err := c.Info(ctx)
+		if err != nil {
+			return "", err
+		}
+		owner = info.Swarm.NodeID
+	}
+	if err := c.checkStorageNode(ctx, owner); err != nil {
+		return "", err
+	}
+	return owner, nil
+}
+func (c *Client) checkStorageNode(ctx context.Context, owner string) error {
+	if owner == "" {
+		return fmt.Errorf("local volume ownership node unavailable")
+	}
+	nodes, err := c.ListSwarmNodes(ctx, owner)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		if n.ID == owner && n.State == "ready" && n.Availability == "active" {
+			return nil
+		}
+	}
+	return fmt.Errorf("local volume owner node %s is not active/ready; migrate or restore data before starting", owner)
+}
+func (c *Client) validateStatefulPlacement(ctx context.Context, name string, existing *SwarmServiceInspect) error {
+	owner := storageNodeLabel(existing.Spec)
+	if owner == "" {
+		return fmt.Errorf("local volume ownership not recorded; redeploy to pin the verified original node before starting/scaling")
+	}
+	tt, _ := existing.Spec["TaskTemplate"].(map[string]any)
+	placement, _ := tt["Placement"].(map[string]any)
+	constraints, _ := placement["Constraints"].([]any)
+	pinned := false
+	for _, v := range constraints {
+		if value, ok := v.(string); ok && strings.ReplaceAll(value, " ", "") == "node.id=="+owner {
+			pinned = true
+		}
+	}
+	if !pinned {
+		return fmt.Errorf("storage node placement constraint not verified; redeploy before starting/scaling")
+	}
+	if err := c.checkStorageNode(ctx, owner); err != nil {
+		return err
+	}
+	return c.verifyExistingVolumeSources(ctx, name, owner)
+}
+
+// verifyExistingVolumeSources validates the exact existing storage on the owner
+// daemon or an authenticated, fresh attestation collected by the Hub from it.
+func (c *Client) verifyExistingVolumeSources(ctx context.Context, name, owner string) error {
+	req, err := c.StorageRequirementForService(ctx, name)
+	if err != nil {
+		return err
+	}
+	if req == nil {
+		return nil
+	}
+	if req.OwnerNode != owner {
+		return fmt.Errorf("storage owner changed during deployment")
+	}
+	if req.ManagerNode == owner {
+		return c.VerifyStorageRequirement(ctx, *req)
+	}
+	if err := validateStorageProof(req, storageProofFrom(ctx), time.Now()); err != nil {
+		return fmt.Errorf("remote storage owner %s: %w", owner, err)
+	}
+	return nil
 }

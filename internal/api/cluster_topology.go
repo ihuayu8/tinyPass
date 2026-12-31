@@ -41,7 +41,7 @@ func newClusterTopologyState() *clusterTopologyState {
 	return &clusterTopologyState{
 		swarms:      make(map[string]*cachedSwarmInfo),
 		reconciling: make(map[string]bool),
-		diagnosing: make(map[string]bool),
+		diagnosing:  make(map[string]bool),
 		agentErrors: make(map[string]string),
 	}
 }
@@ -114,6 +114,11 @@ func (s *Server) reconcileErrorServices(ctx context.Context) {
 		sv := &svcs[i]
 		if sv.Status != "error" || sv.Type == "compose" {
 			continue
+		}
+		if sv.CurrentDeploymentID != "" {
+			if dep, err := s.store.GetDeploymentByID(ctx, sv.CurrentDeploymentID); err == nil && dep.Status != "success" {
+				continue
+			}
 		}
 		if !s.hub.IsNodeOnline(sv.NodeID) {
 			continue
@@ -635,7 +640,7 @@ type ServerMonitorItem struct {
 	SwarmLeader       bool                 `json:"swarm_leader,omitempty"`
 	SwarmAvailability string               `json:"swarm_availability,omitempty"`
 	SwarmState        string               `json:"swarm_state,omitempty"`
-	Status            string               `json:"status"` // online | offline | degraded
+	Status            string               `json:"status"`       // online | offline | degraded
 	AgentStatus       string               `json:"agent_status"` // online | deploying | offline
 	AgentError        string               `json:"agent_error,omitempty"`
 	AgentVersion      string               `json:"agent_version,omitempty"`
@@ -1007,12 +1012,12 @@ func mergeHostMetricsPoint(clusterNodeID string, list []store.HostMetric, weight
 		return out
 	}
 	var (
-		totalW         float64
-		cpuWeighted    float64
-		userWeighted   float64
-		sysWeighted    float64
-		iowaitWeighted float64
-		swapSum        float64
+		totalW               float64
+		cpuWeighted          float64
+		userWeighted         float64
+		sysWeighted          float64
+		iowaitWeighted       float64
+		swapSum              float64
 		load1, load5, load15 float64
 		memUsed, memTotal    uint64
 		diskUsed, diskTotal  uint64

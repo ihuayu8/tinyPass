@@ -291,7 +291,7 @@ func (a *agentConn) checkCommandSupport(cmd string) error {
 	}
 	// Stop-only migration was introduced after capability negotiation. Never
 	// fall back to remove_app_source on an Agent that cannot confirm support.
-	if cmd == MsgStopAppSource || cmd == MsgNetworkDiagnostics || (verKnown && knownPreCommandVersion(ver, cmd)) {
+	if cmd == MsgDeployServiceWithBuildSecrets || cmd == MsgDeployComposeRollback || cmd == MsgStopAppSource || cmd == MsgNetworkDiagnostics || (verKnown && knownPreCommandVersion(ver, cmd)) {
 		return a.unsupportedErr(cmd)
 	}
 	return nil
@@ -332,6 +332,7 @@ type Hub struct {
 	swarmMembers           map[string]*SwarmMemberSnapshot
 	pending                map[string]chan CommandResultPayload
 	logSink                map[string]func(string)
+	phaseSink              map[string]*deploymentPhaseSink
 	terminals              map[string]*remoteTerminalBridge
 	onSwarmMemberConnected func(clusterNodeID, memberKey string)
 }
@@ -363,6 +364,7 @@ func New(st *store.Store, localNodeID string, localExec *docker.Executor, localP
 		swarmMembers: make(map[string]*SwarmMemberSnapshot),
 		pending:      make(map[string]chan CommandResultPayload),
 		logSink:      make(map[string]func(string)),
+		phaseSink:    make(map[string]*deploymentPhaseSink),
 		terminals:    make(map[string]*remoteTerminalBridge),
 	}
 }
@@ -814,11 +816,17 @@ func (h *Hub) handleAgentMessage(ac *agentConn, env Envelope) {
 	case MsgDeployLog:
 		var p DeployLogPayload
 		if err := json.Unmarshal(env.Payload, &p); err == nil {
-			h.mu.RLock()
-			fn := h.logSink[p.DeploymentID]
-			h.mu.RUnlock()
-			if fn != nil {
-				fn(p.Line)
+			if p.Phase != "" {
+				// Typed phase events are never inferred from build output. Only the
+				// exact owning Agent connection may advance this release's phase.
+				h.consumeDeploymentPhase(ac, p)
+			} else {
+				h.mu.RLock()
+				fn := h.logSink[p.DeploymentID]
+				h.mu.RUnlock()
+				if fn != nil {
+					fn(p.Line)
+				}
 			}
 		}
 	case MsgTerminalData:
@@ -968,25 +976,53 @@ func (h *Hub) resolveRegistryAuthForService(ctx context.Context, svc *store.Serv
 
 // DeployService runs deployment (including zero-downtime / rollback / private registry) on local or remote node.
 func (h *Hub) DeployService(ctx context.Context, svc *store.Service, deploymentID string, opts docker.DeployOptions, logFn func(string)) (string, string, string, error) {
+	proof, err := h.serviceStorageProof(ctx, svc)
+	if err != nil {
+		return "", "", "", err
+	}
+	opts.StorageProof = proof
+
 	if svc.NodeID == h.localNodeID || svc.NodeID == "" {
 		return h.localExec.Deploy(ctx, svc, deploymentID, opts, logFn)
 	}
 	h.mu.Lock()
 	h.logSink[deploymentID] = logFn
+	if opts.OnPhase != nil {
+		if h.phaseSink == nil {
+			h.phaseSink = make(map[string]*deploymentPhaseSink)
+		}
+		h.phaseSink[deploymentID] = &deploymentPhaseSink{nodeID: svc.NodeID, agent: h.agents[svc.NodeID], callback: opts.OnPhase}
+	}
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		delete(h.logSink, deploymentID)
+		delete(h.phaseSink, deploymentID)
 		h.mu.Unlock()
 	}()
 
-	res, err := h.callAgent(ctx, svc.NodeID, MsgDeployService, DeployServicePayload{
+	command := MsgDeployService
+	for _, mount := range opts.ConfigMounts {
+		if mount.Kind == "build_secret" {
+			command = MsgDeployServiceWithBuildSecrets
+			break
+		}
+	}
+	if opts.ComposeRollbackID != "" {
+		command = MsgDeployComposeRollback
+	}
+	if proof != nil {
+		command = MsgDeployStorageVerified
+	}
+	res, err := h.callAgent(ctx, svc.NodeID, command, DeployServicePayload{
 		DeploymentID:      deploymentID,
 		Service:           *svc,
 		RegistryAuth:      opts.RegistryAuth,
 		ComposeRegistries: opts.ComposeRegistries,
 		OverrideImageTag:  opts.OverrideImageTag,
+		ComposeRollbackID: opts.ComposeRollbackID,
 		ConfigMounts:      opts.ConfigMounts,
+		StorageProof:      proof,
 	})
 	if err != nil {
 		return res.ContainerID, res.ImageTag, res.CommitSHA, err
@@ -996,17 +1032,31 @@ func (h *Hub) DeployService(ctx context.Context, svc *store.Service, deploymentI
 
 // ServiceAction runs start/stop/restart/scale/remove on local or remote node.
 func (h *Hub) ServiceAction(ctx context.Context, svc *store.Service, action string) error {
+	var proof *docker.StorageProof
+	if action == "start" || action == "restart" || action == "scale" && svc.Replicas > 0 {
+		var err error
+		proof, err = h.serviceStorageProof(ctx, svc)
+		if err != nil {
+			return err
+		}
+	}
+
 	var regAuth *docker.RegistryAuth
 	if action == "start" || action == "restart" || action == "scale" {
 		regAuth = h.resolveRegistryAuthForService(ctx, svc)
 	}
 	if svc.NodeID == h.localNodeID || svc.NodeID == "" {
-		return h.localExec.ServiceActionWithAuth(ctx, svc, action, regAuth)
+		return h.localExec.ServiceActionWithAuth(docker.WithStorageProof(ctx, proof), svc, action, regAuth)
 	}
-	_, err := h.callAgent(ctx, svc.NodeID, MsgServiceAction, ServiceActionPayload{
+	command := MsgServiceAction
+	if proof != nil {
+		command = MsgServiceActionStorageVerified
+	}
+	_, err := h.callAgent(ctx, svc.NodeID, command, ServiceActionPayload{
 		Service:      *svc,
 		Action:       action,
 		RegistryAuth: regAuth,
+		StorageProof: proof,
 	})
 	return err
 }
@@ -1416,7 +1466,11 @@ func (h *Hub) BackupDatabase(ctx context.Context, svc *store.Service, dst io.Wri
 	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
 		return h.localExec.BackupDatabase(ctx, svc, dst)
 	}
-	res, err := h.callAgent(ctx, svc.NodeID, MsgBackupDatabase, BackupDatabasePayload{Service: *svc})
+	kind := MsgBackupDatabase
+	if svc.DBEngine == "mongo" {
+		kind = MsgBackupMongoScoped
+	}
+	res, err := h.callAgent(ctx, svc.NodeID, kind, BackupDatabasePayload{Service: *svc})
 	if err != nil {
 		var unsup *AgentUnsupportedCommandError
 		if errors.As(err, &unsup) {
@@ -1438,10 +1492,19 @@ func (h *Hub) BackupDatabase(ctx context.Context, svc *store.Service, dst io.Wri
 
 // RestoreDatabase restores a gzipped logical dump to a managed database on local or remote node.
 func (h *Hub) RestoreDatabase(ctx context.Context, svc *store.Service, archivePath string) error {
+	return h.restoreDatabase(ctx, svc, archivePath, "", false)
+}
+func (h *Hub) RestoreDatabaseToEmpty(ctx context.Context, svc *store.Service, archivePath, sourceDB string) error {
+	return h.restoreDatabase(ctx, svc, archivePath, sourceDB, true)
+}
+func (h *Hub) restoreDatabase(ctx context.Context, svc *store.Service, archivePath, sourceDB string, requireEmpty bool) error {
 	if svc == nil {
 		return errors.New("service is required")
 	}
 	if svc.NodeID == "" || svc.NodeID == h.localNodeID {
+		if requireEmpty {
+			return h.localExec.RestoreDatabaseToEmpty(ctx, svc, archivePath, sourceDB)
+		}
 		return h.localExec.RestoreDatabase(ctx, svc, archivePath)
 	}
 	info, err := os.Stat(archivePath)
@@ -1455,9 +1518,16 @@ func (h *Hub) RestoreDatabase(ctx context.Context, svc *store.Service, archivePa
 	if err != nil {
 		return err
 	}
-	_, err = h.callAgent(ctx, svc.NodeID, MsgRestoreDatabase, RestoreDatabasePayload{
-		Service:       *svc,
-		ArchiveBase64: base64.StdEncoding.EncodeToString(raw),
+	kind := MsgRestoreDatabase
+	if requireEmpty {
+		kind = MsgRestoreDatabaseToEmpty
+	} else if svc.DBEngine == "mongo" {
+		kind = MsgRestoreMongoScoped
+	}
+	_, err = h.callAgent(ctx, svc.NodeID, kind, RestoreDatabasePayload{
+		Service:        *svc,
+		SourceDatabase: sourceDB,
+		ArchiveBase64:  base64.StdEncoding.EncodeToString(raw),
 	})
 	if err != nil {
 		var unsup *AgentUnsupportedCommandError

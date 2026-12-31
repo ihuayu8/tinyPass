@@ -33,7 +33,7 @@ import { cn } from '@/lib/utils'
 import { api, type NodeItem, type Project, type User } from '@/lib/api'
 import { useI18n, type TranslationKey } from '@/lib/i18n'
 import { Badge, Button, StatusDot } from '@/components/ui/primitives'
-import { AIAssistant } from '@/components/AIAssistant'
+const AIAssistant = React.lazy(() => import('@/components/AIAssistant').then(m => ({ default: m.AIAssistant })))
 
 interface LayoutProps {
   user: User
@@ -107,6 +107,8 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
   const [cmdOpen, setCmdOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
+  const [aiMounted, setAiMounted] = useState(false)
+  useEffect(() => { if (aiOpen) setAiMounted(true) }, [aiOpen])
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [projects, setProjects] = useState<Project[]>([])
@@ -527,7 +529,7 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
       )}
 
       {/* Global In-page AI Assistant Drawer */}
-      <AIAssistant open={aiOpen} onClose={() => setAiOpen(false)} user={user} />
+      {(aiOpen || aiMounted) && <React.Suspense fallback={null}><AIAssistant open={aiOpen} onClose={() => setAiOpen(false)} user={user} /></React.Suspense>}
     </div>
   )
 }

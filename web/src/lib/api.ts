@@ -892,6 +892,9 @@ export interface FileMount {
 }
 
 export interface SwarmTask {
+  deployment_id?: string
+  sub_service?: string
+  health?: string
   id: string
   slot: number
   node_id: string
@@ -922,6 +925,7 @@ export interface Environment {
   name: string
   shared_env: string
   created_at: number
+  shared_service_ids?: string[]
 }
 
 export interface Service {
@@ -971,7 +975,7 @@ export interface Service {
   db_name?: string
   db_user?: string
   db_password?: string
-  status: 'idle' | 'deploying' | 'running' | 'stopped' | 'error'
+  status: 'idle' | 'deploying' | 'running' | 'stopped' | 'error' | 'pending_cleanup' | 'reconciling' | 'route_error'
   container_id: string
   current_deployment_id: string
   domains?: Domain[]
@@ -984,7 +988,8 @@ export interface Deployment {
   service_id: string
   service_name?: string
   node_id: string
-  status: 'queued' | 'building' | 'running' | 'success' | 'failed' | 'cancelled'
+  status: 'queued' | 'building' | 'running' | 'success' | 'failed' | 'cancelled' | 'interrupted'
+  phase?: 'queued' | 'prepare' | 'build' | 'deploy' | 'healthcheck' | 'route' | 'completed'
   trigger_type: string
   triggered_by: string
   image_tag: string
@@ -1189,6 +1194,17 @@ export interface PlatformBackupOverview {
   next_run_at: number
   db_dialect: string
   db_size_bytes: number
+}
+
+export interface PlatformManifest {
+  mode: 'full' | 'files_only'
+  db_dialect: string
+  created_at: number
+  has_database: boolean
+  has_secret_key: boolean
+  includes_certs: boolean
+  includes_stacks: boolean
+  files: Record<string, number>
 }
 
 export interface PlatformRestoreResult {
@@ -1431,7 +1447,7 @@ export interface ServiceConfigRef {
   config_map_kind?: 'config' | 'secret'
   config_map_scope?: 'global' | 'project' | 'environment'
   current_version?: number
-  mount_type: 'file' | 'env_from'
+  mount_type: 'file' | 'env_from' | 'build_secret'
   sub_key: string
   mount_path: string
   file_mode: string
@@ -1590,8 +1606,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ storage_id: storageId }),
     }),
-  restoreBackup: (recordId: string) =>
-    request<{ status: string }>(`/api/v1/backups/records/${recordId}/restore`, { method: 'POST' }),
+  restoreBackup: (recordId: string, targetServiceId?: string, allowInPlace = false) =>
+    request<{ status: string }>(`/api/v1/backups/records/${recordId}/restore`, { method: 'POST', body: JSON.stringify({target_service_id: targetServiceId, allow_in_place: allowInPlace}) }),
 
   // Control Plane Data Backups
   getPlatformBackups: () => request<PlatformBackupOverview>('/api/v1/system/backups'),
@@ -1607,6 +1623,16 @@ export const api = {
     }),
   deletePlatformBackup: (id: string) =>
     request<{ status: string }>(`/api/v1/system/backups/${id}`, { method: 'DELETE' }),
+  inspectPlatformBackup: (id: string) =>
+    request<PlatformManifest>('/api/v1/system/backups/' + id + '/restore?inspect=1', { method: 'POST' }),
+  inspectPlatformBackupUpload: async (file: File): Promise<PlatformManifest> => {
+    const form = new FormData()
+    form.append('file', file)
+    const res = await fetch('/api/v1/system/backups/restore-upload?inspect=1', {method: 'POST', credentials:'include', body: form})
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.error || 'Backup inspection failed')
+    return data as PlatformManifest
+  },
   restorePlatformBackup: (id: string) =>
     request<PlatformRestoreResult>(`/api/v1/system/backups/${id}/restore`, { method: 'POST' }),
   restorePlatformBackupUpload: async (file: File): Promise<PlatformRestoreResult> => {
@@ -1842,13 +1868,13 @@ export const api = {
   listEnvironments: (projectId: string) => request<Environment[]>(`/api/v1/projects/${projectId}/environments`),
   createEnvironment: (
     projectId: string,
-    body: { name: string; shared_env?: string; clone_from_env_id?: string; clone_services?: boolean },
+    body: { name: string; shared_env?: string; clone_from_env_id?: string; clone_services?: boolean; confirm_host_binds?: boolean; confirm_shared_config?: boolean },
   ) =>
     request<{ environment: Environment; cloned_services: number }>(`/api/v1/projects/${projectId}/environments`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  updateEnvironment: (projectId: string, envId: string, body: { name?: string; shared_env?: string }) =>
+  updateEnvironment: (projectId: string, envId: string, body: { name?: string; shared_env?: string; shared_service_ids?: string[]; confirm_service_sharing?: boolean }) =>
     request<Environment>(`/api/v1/projects/${projectId}/environments/${envId}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
@@ -1877,8 +1903,10 @@ export const api = {
   getService: (id: string) => request<Service>(`/api/v1/services/${id}`),
   updateService: (id: string, body: Partial<Service>) =>
     request<Service>(`/api/v1/services/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  deleteService: (id: string) => request<{ status: string }>(`/api/v1/services/${id}`, { method: 'DELETE' }),
+  deleteService: (id: string, detach = false) => request<{ status: string }>(`/api/v1/services/${id}${detach ? '?mode=detach' : ''}`, { method: 'DELETE' }),
+  promoteService: (id: string, deploymentId: string) => request<Deployment>(`/api/v1/services/${id}/deploy?promote_deployment_id=${encodeURIComponent(deploymentId)}`,{method:"POST"}),
   deployService: (id: string) => request<Deployment>(`/api/v1/services/${id}/deploy`, { method: 'POST' }),
+  previewRollback: (id: string, deploymentId?: string) => request<{deployment_id: string;image_ref: string;commit_sha: string;changed_fields: string[];immutable_digest: boolean;data_not_rolled_back: boolean}>(`/api/v1/services/${id}/rollback`, {method:'POST',body:JSON.stringify({deployment_id:deploymentId??'',preview:true})}),
   rollbackService: (id: string, deploymentId?: string) =>
     request<Deployment>(`/api/v1/services/${id}/rollback`, {
       method: 'POST',
@@ -2050,7 +2078,7 @@ export const api = {
     request<{ status: string }>(`/api/v1/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteUser: (id: string) => request<{ status: string }>(`/api/v1/users/${id}`, { method: 'DELETE' }),
   listTokens: () => request<APIToken[]>('/api/v1/tokens'),
-  createToken: (body: { name: string; expires_in_days?: number }) =>
+  createToken: (body: { name: string; expires_in_days?: number; scope?: "scoped" | "full"; service_id?: string; permissions?: string[]; require_confirmation?: boolean }) =>
     request<{ token: APIToken; plaintext: string }>('/api/v1/tokens', { method: 'POST', body: JSON.stringify(body) }),
   deleteToken: (id: string) => request<{ status: string }>(`/api/v1/tokens/${id}`, { method: 'DELETE' }),
   listAuditLogs: (params?: AuditLogFilter) => {

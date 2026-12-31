@@ -24,42 +24,52 @@ const (
 )
 
 const (
-	MsgHeartbeat          = "heartbeat"
-	MsgMetricsBatch       = "metrics_batch"
-	MsgContainerEvent     = "container_event"
-	MsgSyncRoutes         = "sync_routes"
-	MsgRetryTLS           = "retry_tls"
-	MsgPing               = "ping"
-	MsgDeployService      = "deploy_service"
-	MsgDeployLog          = "deploy_log"
-	MsgServiceAction      = "service_action"
-	MsgListTasks          = "list_tasks"
-	MsgPruneNode          = "prune_node"
-	MsgFetchLogs          = "fetch_logs"
-	MsgFollowLogs         = "follow_logs"
-	MsgLogBatch           = "log_batch"
-	MsgStopLogs           = "stop_logs"
-	MsgUpdateAgent        = "update_agent"
-	MsgDiscoverApps       = "discover_apps"
-	MsgStopAppSource      = "stop_app_source"
-	MsgRemoveAppSource    = "remove_app_source"
-	MsgSwarmInspect       = "swarm_inspect"
-	MsgNetworkDiagnostics = "network_diagnostics"
-	MsgSwarmAction        = "swarm_action"
-	CapSwarmRejoin        = "swarm_rejoin"
-	CapRepairManager      = "repair_manager_addr"
-	MsgWireGuardMesh      = "wireguard_mesh"
-	MsgEnsureSwarmAgent   = "ensure_swarm_agent"
-	MsgSyncEdgeIngress    = "sync_edge_ingress"
-	MsgBackupVolumes      = "backup_volumes"
-	MsgRestoreVolumes     = "restore_volumes"
-	MsgBackupDatabase     = "backup_database"
-	MsgRestoreDatabase    = "restore_database"
-	MsgRunCronJob         = "run_cron_job"
-	MsgDockerResources    = "docker_resources"
-	MsgDockerRemoveRes    = "docker_remove_resource"
-	MsgServiceFiles       = "service_files"
-	MsgCommandResult      = "command_result"
+	MsgHeartbeat                     = "heartbeat"
+	MsgMetricsBatch                  = "metrics_batch"
+	MsgContainerEvent                = "container_event"
+	MsgSyncRoutes                    = "sync_routes"
+	MsgRetryTLS                      = "retry_tls"
+	MsgPing                          = "ping"
+	MsgDeployService                 = "deploy_service"
+	MsgDeployServiceWithBuildSecrets = "deploy_service_build_secrets"
+	MsgDeployComposeRollback         = "deploy_compose_rollback"
+	MsgDeployLog                     = "deploy_log"
+	MsgServiceAction                 = "service_action"
+	MsgListTasks                     = "list_tasks"
+	MsgVerifyDeployment              = "verify_deployment_readiness"
+	MsgStorageRequirements           = "storage_requirements"
+	MsgVerifyStorage                 = "verify_storage_owner"
+	MsgDeployStorageVerified         = "deploy_storage_verified"
+	MsgServiceActionStorageVerified  = "service_action_storage_verified"
+	MsgPruneNode                     = "prune_node"
+	MsgFetchLogs                     = "fetch_logs"
+	MsgFollowLogs                    = "follow_logs"
+	MsgLogBatch                      = "log_batch"
+	MsgStopLogs                      = "stop_logs"
+	MsgUpdateAgent                   = "update_agent"
+	MsgDiscoverApps                  = "discover_apps"
+	MsgStopAppSource                 = "stop_app_source"
+	MsgRemoveAppSource               = "remove_app_source"
+	MsgSwarmInspect                  = "swarm_inspect"
+	MsgNetworkDiagnostics            = "network_diagnostics"
+	MsgSwarmAction                   = "swarm_action"
+	CapSwarmRejoin                   = "swarm_rejoin"
+	CapRepairManager                 = "repair_manager_addr"
+	MsgWireGuardMesh                 = "wireguard_mesh"
+	MsgEnsureSwarmAgent              = "ensure_swarm_agent"
+	MsgSyncEdgeIngress               = "sync_edge_ingress"
+	MsgBackupVolumes                 = "backup_volumes"
+	MsgRestoreVolumes                = "restore_volumes"
+	MsgBackupDatabase                = "backup_database"
+	MsgRestoreDatabase               = "restore_database"
+	MsgRestoreDatabaseToEmpty        = "restore_database_to_empty"
+	MsgRestoreMongoScoped            = "restore_mongo_scoped"
+	MsgBackupMongoScoped             = "backup_mongo_scoped"
+	MsgRunCronJob                    = "run_cron_job"
+	MsgDockerResources               = "docker_resources"
+	MsgDockerRemoveRes               = "docker_remove_resource"
+	MsgServiceFiles                  = "service_files"
+	MsgCommandResult                 = "command_result"
 
 	// Remote Interactive PTY Terminal tunneling
 	MsgTerminalOpen   = "term_open"
@@ -73,8 +83,12 @@ func AgentCapabilities() []string {
 	return []string{
 		MsgPing,
 		MsgDeployService,
+		MsgDeployServiceWithBuildSecrets,
+		MsgDeployComposeRollback,
 		MsgServiceAction,
 		MsgListTasks,
+		MsgVerifyDeployment,
+		MsgStorageRequirements, MsgVerifyStorage, MsgDeployStorageVerified, MsgServiceActionStorageVerified,
 		MsgFetchLogs,
 		MsgFollowLogs,
 		MsgUpdateAgent,
@@ -95,6 +109,9 @@ func AgentCapabilities() []string {
 		MsgRestoreVolumes,
 		MsgBackupDatabase,
 		MsgRestoreDatabase,
+		MsgRestoreDatabaseToEmpty,
+		MsgRestoreMongoScoped,
+		MsgBackupMongoScoped,
 		MsgRunCronJob,
 		MsgDockerResources,
 		MsgDockerRemoveRes,
@@ -194,18 +211,22 @@ type DeployServicePayload struct {
 	RegistryAuth      *docker.RegistryAuth         `json:"registry_auth,omitempty"`
 	ComposeRegistries []docker.RegistryAuth        `json:"compose_registries,omitempty"`
 	OverrideImageTag  string                       `json:"override_image_tag,omitempty"`
+	ComposeRollbackID string                       `json:"compose_rollback_id,omitempty"`
 	ConfigMounts      []docker.ResolvedConfigMount `json:"config_mounts,omitempty"`
+	StorageProof      *docker.StorageProof         `json:"storage_proof,omitempty"`
 }
 
 type DeployLogPayload struct {
 	DeploymentID string `json:"deployment_id"`
 	Line         string `json:"line"`
+	Phase        string `json:"phase,omitempty"`
 }
 
 type ServiceActionPayload struct {
 	Service      store.Service        `json:"service"`
 	Action       string               `json:"action"`
 	RegistryAuth *docker.RegistryAuth `json:"registry_auth,omitempty"`
+	StorageProof *docker.StorageProof `json:"storage_proof,omitempty"`
 }
 
 type FetchLogsPayload struct {
@@ -292,8 +313,9 @@ type BackupDatabaseResult struct {
 }
 
 type RestoreDatabasePayload struct {
-	Service       store.Service `json:"service"`
-	ArchiveBase64 string        `json:"archive_base64"`
+	Service        store.Service `json:"service"`
+	SourceDatabase string        `json:"source_database,omitempty"`
+	ArchiveBase64  string        `json:"archive_base64"`
 }
 
 type RunCronJobPayload struct {
@@ -309,4 +331,9 @@ type DockerRemoveResourcePayload struct {
 type ServiceFilesPayload struct {
 	Service store.Service             `json:"service"`
 	Request docker.ServiceFileRequest `json:"request"`
+}
+
+type VerifyDeploymentPayload struct {
+	Service      store.Service `json:"service"`
+	DeploymentID string        `json:"deployment_id"`
 }

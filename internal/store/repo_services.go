@@ -374,13 +374,13 @@ func (s *Store) EnsureWebhookToken(ctx context.Context, serviceID string) (strin
 func (s *Store) FindPreviousSuccessfulDeployment(ctx context.Context, serviceID, excludeDeploymentID string) (*Deployment, error) {
 	var d Deployment
 	err := s.queryRow(ctx,
-		`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.trigger_type, d.triggered_by,
+		`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.phase, d.trigger_type, d.triggered_by,
 		        d.image_tag, d.commit_sha, d.log_path, d.error_msg, d.started_at, d.finished_at
 		   FROM deployments d LEFT JOIN services sv ON sv.id = d.service_id
 		  WHERE d.service_id = ? AND d.status = 'success' AND d.image_tag != '' AND d.id != ?
 		  ORDER BY d.started_at DESC LIMIT 1`,
 		serviceID, excludeDeploymentID,
-	).Scan(&d.ID, &d.ServiceID, &d.ServiceName, &d.NodeID, &d.Status, &d.TriggerType, &d.TriggeredBy,
+	).Scan(&d.ID, &d.ServiceID, &d.ServiceName, &d.NodeID, &d.Status, &d.Phase, &d.TriggerType, &d.TriggeredBy,
 		&d.ImageTag, &d.CommitSHA, &d.LogPath, &d.ErrorMsg, &d.StartedAt, &d.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -420,11 +420,11 @@ func (s *Store) CreateDeployment(ctx context.Context, d *Deployment) error {
 
 func (s *Store) UpdateDeployment(ctx context.Context, id, status, imageTag, commitSHA, errorMsg string, finishedAt int64) error {
 	_, err := s.exec(ctx,
-		`UPDATE deployments SET status = ?, image_tag = CASE WHEN ? != '' THEN ? ELSE image_tag END,
+		`UPDATE deployments SET status = ?, phase=CASE WHEN ?='success' THEN 'completed' WHEN ?='building' AND phase IN ('','queued') THEN 'prepare' ELSE phase END, image_tag = CASE WHEN ? != '' THEN ? ELSE image_tag END,
 		        commit_sha = CASE WHEN ? != '' THEN ? ELSE commit_sha END,
 		        error_msg = ?, finished_at = ?
 		  WHERE id = ?`,
-		status, imageTag, imageTag, commitSHA, commitSHA, errorMsg, finishedAt, id,
+		status, status, status, imageTag, imageTag, commitSHA, commitSHA, errorMsg, finishedAt, id,
 	)
 	return err
 }
@@ -432,11 +432,11 @@ func (s *Store) UpdateDeployment(ctx context.Context, id, status, imageTag, comm
 func (s *Store) GetDeploymentByID(ctx context.Context, id string) (*Deployment, error) {
 	var d Deployment
 	err := s.queryRow(ctx,
-		`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.trigger_type, d.triggered_by,
+		`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.phase, d.trigger_type, d.triggered_by,
 		        d.image_tag, d.commit_sha, d.log_path, d.error_msg, d.started_at, d.finished_at
 		   FROM deployments d LEFT JOIN services sv ON sv.id = d.service_id
 		  WHERE d.id = ?`, id,
-	).Scan(&d.ID, &d.ServiceID, &d.ServiceName, &d.NodeID, &d.Status, &d.TriggerType, &d.TriggeredBy,
+	).Scan(&d.ID, &d.ServiceID, &d.ServiceName, &d.NodeID, &d.Status, &d.Phase, &d.TriggerType, &d.TriggeredBy,
 		&d.ImageTag, &d.CommitSHA, &d.LogPath, &d.ErrorMsg, &d.StartedAt, &d.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -454,14 +454,14 @@ func (s *Store) ListDeployments(ctx context.Context, serviceID string, limit int
 	)
 	if serviceID != "" {
 		rows, err = s.query(ctx,
-			`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.trigger_type, d.triggered_by,
+			`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.phase, d.trigger_type, d.triggered_by,
 			        d.image_tag, d.commit_sha, d.log_path, d.error_msg, d.started_at, d.finished_at
 			   FROM deployments d LEFT JOIN services sv ON sv.id = d.service_id
 			  WHERE d.service_id = ? ORDER BY d.started_at DESC LIMIT ?`, serviceID, limit,
 		)
 	} else {
 		rows, err = s.query(ctx,
-			`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.trigger_type, d.triggered_by,
+			`SELECT d.id, d.service_id, COALESCE(sv.name, ''), d.node_id, d.status, d.phase, d.trigger_type, d.triggered_by,
 			        d.image_tag, d.commit_sha, d.log_path, d.error_msg, d.started_at, d.finished_at
 			   FROM deployments d LEFT JOIN services sv ON sv.id = d.service_id
 			  ORDER BY d.started_at DESC LIMIT ?`, limit,
@@ -474,7 +474,7 @@ func (s *Store) ListDeployments(ctx context.Context, serviceID string, limit int
 	out := make([]Deployment, 0)
 	for rows.Next() {
 		var d Deployment
-		if err := rows.Scan(&d.ID, &d.ServiceID, &d.ServiceName, &d.NodeID, &d.Status, &d.TriggerType, &d.TriggeredBy,
+		if err := rows.Scan(&d.ID, &d.ServiceID, &d.ServiceName, &d.NodeID, &d.Status, &d.Phase, &d.TriggerType, &d.TriggeredBy,
 			&d.ImageTag, &d.CommitSHA, &d.LogPath, &d.ErrorMsg, &d.StartedAt, &d.FinishedAt); err != nil {
 			return nil, err
 		}
@@ -487,13 +487,13 @@ func (s *Store) ListDeployments(ctx context.Context, serviceID string, limit int
 func (s *Store) RecoverInterruptedDeployments(ctx context.Context) error {
 	now := time.Now().Unix()
 	_, err := s.exec(ctx,
-		`UPDATE deployments SET status = 'failed', error_msg = 'interrupted by server restart', finished_at = ?
-		  WHERE status IN ('queued', 'building', 'running')`, now,
+		`UPDATE deployments SET status = 'interrupted', error_msg = 'awaiting remote reconciliation after server restart', finished_at = ?
+		  WHERE status IN ('building', 'running') OR (status = 'queued' AND id NOT IN (SELECT deployment_id FROM deployment_jobs))`, now,
 	)
 	if err != nil {
 		return err
 	}
-	_, err = s.exec(ctx, `UPDATE services SET status = 'error', updated_at = ? WHERE status = 'deploying'`, now)
+	_, err = s.exec(ctx, `UPDATE services SET status = 'reconciling', updated_at = ? WHERE status = 'deploying' OR current_deployment_id IN (SELECT id FROM deployments WHERE status IN ('interrupted','queued'))`, now)
 	return err
 }
 

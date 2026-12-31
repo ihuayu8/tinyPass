@@ -346,7 +346,7 @@ func TestMCPClusterNodesAndDiagnosticsIntegration(t *testing.T) {
 	if isErr || dnsOut["status"] != "mismatch" {
 		t.Fatalf("check_domain_dns expected mismatch, got %s", text)
 	}
-	isErr, tlsOut, text := callTool(ownerToken, "retry_domain_tls", map[string]any{"domain_id": dom.ID})
+	isErr, tlsOut, text := callTool(ownerToken, "retry_domain_tls", map[string]any{"domain_id": dom.ID, "confirm_change": true})
 	if isErr || !strings.Contains(tlsOut["warning"].(string), "80") {
 		t.Fatalf("retry_domain_tls expected port 80 warning, got %s", text)
 	}
@@ -363,7 +363,7 @@ func TestMCPClusterNodesAndDiagnosticsIntegration(t *testing.T) {
 
 	// 10. RBAC: non-admin member cannot call admin-only cluster/diagnostics tools.
 	for _, adminTool := range []string{"inspect_swarm_cluster", "diagnose_cluster_network", "ping_node", "update_swarm_node", "sync_swarm_agents", "sync_node_routes", "prune_node"} {
-		isErr, _, text := callTool(memberToken, adminTool, map[string]any{"node_id": node.ID, "swarm_node_id": "wrk-sw-id", "availability": "drain"})
+		isErr, _, text := callTool(memberToken, adminTool, map[string]any{"node_id": node.ID, "swarm_node_id": "wrk-sw-id", "availability": "drain", "confirm_change": true})
 		if !isErr || !strings.Contains(strings.ToLower(text), "admin") {
 			t.Fatalf("expected admin permission error for member calling %s, got isErr=%v text=%s", adminTool, isErr, text)
 		}

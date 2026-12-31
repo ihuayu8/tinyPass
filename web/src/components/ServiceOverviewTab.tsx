@@ -353,7 +353,7 @@ export function ServiceOverviewTab({
                   : 'No Swarm tasks scheduled yet. Click Deploy to start.'}
             </div>
           ) : (
-            <Table>
+            <><div className="text-xs text-muted-foreground mb-2">{svc.type!=='compose' && `${lang==='zh'?'本次发布运行副本':'Current release running slots'}: ${new Set(visibleTasks.filter(t=>t.deployment_id===svc.current_deployment_id&&t.state==='running'&&t.desired_state==='running').map(t=>t.slot)).size}/${svc.replicas} · ${lang==='zh'?'运行不代表 HTTP 就绪':'Running does not imply HTTP readiness'}`}</div><Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>{lang === 'zh' ? '槽位' : 'Slot'}</TableHead>
@@ -370,7 +370,7 @@ export function ServiceOverviewTab({
               <TableBody>
                 {visibleTasks.map((t) => (
                   <TableRow key={t.id} className="font-mono">
-                    <TableCell>#{t.slot || 1}</TableCell>
+                    <TableCell>#{t.slot || 1}{t.sub_service && <div>{t.sub_service}</div>}{t.health && <div className="text-xs text-muted-foreground">{t.health}</div>}</TableCell>
                     <TableCell>
                       <div className="text-foreground">{t.id.slice(0, 12)}</div>
                       {t.container_id && (
@@ -411,7 +411,7 @@ export function ServiceOverviewTab({
                   </TableRow>
                 ))}
               </TableBody>
-            </Table>
+            </Table></>
           )}
         </CardContent>
       </Card>

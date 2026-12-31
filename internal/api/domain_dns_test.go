@@ -129,7 +129,7 @@ func TestDomainBindingChecksNodePublicIPBeforeWriting(t *testing.T) {
 		failed.Check.Host != "app.example.test" || !slices.Equal(failed.Check.Addresses, []string{resolved}) {
 		t.Fatalf("unexpected DNS guidance %+v", failed)
 	}
-	template := fmt.Sprintf(`{"project_id":%q,"node_id":%q,"domain_host":"app.example.test","custom_template":{"id":"new","image":"nginx","service_type":"app"}}`, project.ID, nodeID)
+	template := fmt.Sprintf(`{"project_id":%q,"environment_id":%q,"node_id":%q,"confirm_change":true,"domain_host":"app.example.test","custom_template":{"id":"new","image":"nginx","service_type":"app"}}`, project.ID, env.ID, nodeID)
 	request("POST", "/templates/deploy", template, 422)
 	if services, err := st.ListServicesByProject(ctx, project.ID); err != nil || len(services) != 1 {
 		t.Fatalf("unexpected services after failed DNS check: %v, %v", services, err)
@@ -160,10 +160,10 @@ func TestDomainBindingAcceptsAnyClusterOrSwarmNodePublicIP(t *testing.T) {
 	ctx := t.Context()
 
 	const (
-		managerIP      = "3.106.114.51"
-		peerClusterIP  = "13.239.97.149"
-		swarmWorkerIP  = "54.252.88.10"
-		unrelatedIP    = "198.51.100.77"
+		managerIP     = "3.106.114.51"
+		peerClusterIP = "13.239.97.149"
+		swarmWorkerIP = "54.252.88.10"
+		unrelatedIP   = "198.51.100.77"
 	)
 
 	if err := st.UpdateNodeHeartbeat(ctx, managerID, "online", "", "v1", store.NodeSystemInfo{PublicIP: managerIP}, true); err != nil {

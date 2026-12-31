@@ -4,22 +4,22 @@ import { Toaster } from 'sonner'
 import { api, type User } from '@/lib/api'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import { Layout } from '@/components/Layout'
-import { AuthPage } from '@/pages/AuthPage'
-import { OverviewPage } from '@/pages/OverviewPage'
-import { NodesPage } from '@/pages/NodesPage'
-import { ProjectsPage } from '@/pages/ProjectsPage'
-import { ProjectDetailPage } from '@/pages/ProjectDetailPage'
-import { ServiceDetailPage } from '@/pages/ServiceDetailPage'
-import { MonitoringPage } from '@/pages/MonitoringPage'
-import { ServerMonitoringDetailPage } from '@/pages/ServerMonitoringDetailPage'
-import { AlertsPage } from '@/pages/AlertsPage'
-import { UsersPage } from '@/pages/UsersPage'
-import { AuditLogsPage } from '@/pages/AuditLogsPage'
-import { RegistriesPage } from '@/pages/RegistriesPage'
-import { TemplatesPage } from '@/pages/TemplatesPage'
-import { ConfigMapsPage } from '@/pages/ConfigMapsPage'
-import { MigratePage } from '@/pages/MigratePage'
-import { SettingsPage } from '@/pages/SettingsPage'
+const AuthPage = React.lazy(() => import('@/pages/AuthPage').then(m => ({ default: m.AuthPage })))
+const OverviewPage = React.lazy(() => import('@/pages/OverviewPage').then(m => ({ default: m.OverviewPage })))
+const NodesPage = React.lazy(() => import('@/pages/NodesPage').then(m => ({ default: m.NodesPage })))
+const ProjectsPage = React.lazy(() => import('@/pages/ProjectsPage').then(m => ({ default: m.ProjectsPage })))
+const ProjectDetailPage = React.lazy(() => import('@/pages/ProjectDetailPage').then(m => ({ default: m.ProjectDetailPage })))
+const ServiceDetailPage = React.lazy(() => import('@/pages/ServiceDetailPage').then(m => ({ default: m.ServiceDetailPage })))
+const MonitoringPage = React.lazy(() => import('@/pages/MonitoringPage').then(m => ({ default: m.MonitoringPage })))
+const ServerMonitoringDetailPage = React.lazy(() => import('@/pages/ServerMonitoringDetailPage').then(m => ({ default: m.ServerMonitoringDetailPage })))
+const AlertsPage = React.lazy(() => import('@/pages/AlertsPage').then(m => ({ default: m.AlertsPage })))
+const UsersPage = React.lazy(() => import('@/pages/UsersPage').then(m => ({ default: m.UsersPage })))
+const AuditLogsPage = React.lazy(() => import('@/pages/AuditLogsPage').then(m => ({ default: m.AuditLogsPage })))
+const RegistriesPage = React.lazy(() => import('@/pages/RegistriesPage').then(m => ({ default: m.RegistriesPage })))
+const TemplatesPage = React.lazy(() => import('@/pages/TemplatesPage').then(m => ({ default: m.TemplatesPage })))
+const ConfigMapsPage = React.lazy(() => import('@/pages/ConfigMapsPage').then(m => ({ default: m.ConfigMapsPage })))
+const MigratePage = React.lazy(() => import('@/pages/MigratePage').then(m => ({ default: m.MigratePage })))
+const SettingsPage = React.lazy(() => import('@/pages/SettingsPage').then(m => ({ default: m.SettingsPage })))
 
 function AppRoutes() {
   const { t } = useI18n()
@@ -72,6 +72,7 @@ function AppRoutes() {
   return (
     <BrowserRouter>
       <Toaster theme="dark" position="bottom-right" richColors />
+      <React.Suspense fallback={<div className="p-6 text-xs text-muted-foreground">{t('common.initControlPlane')}</div>}>
       {!user ? (
         <AuthPage
           needsSetup={needsSetup}
@@ -104,6 +105,7 @@ function AppRoutes() {
           </Route>
         </Routes>
       )}
+      </React.Suspense>
     </BrowserRouter>
   )
 }

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Clock, Cloud, Copy, Database, Download, Globe, HardDrive, Loader2, Lock, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react'
-import { api, type BackupStorage, type PlatformBackupOverview, type PlatformBackupRecord, type PlatformRestoreResult, type SystemSettings, type User } from '@/lib/api'
+import { api, type BackupStorage, type PlatformBackupOverview, type PlatformBackupRecord, type PlatformManifest, type PlatformRestoreResult, type SystemSettings, type User } from '@/lib/api'
 import { formatBytes, formatDateTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
@@ -308,17 +308,21 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
     }
   }
 
+  const allowPlatformRestore = (m: PlatformManifest) => {
+    const files = Object.entries(m.files || {}).map(([name,size]) => name + ' (' + formatBytes(size) + ')')
+    const summary = m.mode + ' / ' + m.db_dialect + '\n' + files.slice(0,100).join('\n') + (files.length > 100 ? '\n...' : '')
+    if (m.mode !== 'full' || !m.has_database || !m.has_secret_key || m.db_dialect !== 'sqlite') {
+      window.alert(summary + '\n' + (m.db_dialect === 'postgres' ? 'PostgreSQL: use offline restore-platform to a new empty database.' : 'This is not a full SQLite backup.'))
+      return false
+    }
+    return window.confirm(summary + '\n' + (lang === 'zh' ? '\u786e\u8ba4\u6062\u590d\uff1f\u7cfb\u7edf\u5c06\u5148\u521b\u5efa\u5b89\u5168\u5907\u4efd\u3002' : 'Confirm restore? A safety backup must succeed before changes are staged.'))
+  }
+
   const handleRestorePlatformBackup = async (rec: PlatformBackupRecord) => {
-    if (
-      !window.confirm(
-        lang === 'zh'
-          ? `确认从快照「${rec.filename}」恢复控制面数据？\n系统会先自动创建一份当前状态的应急备份，恢复文件落盘后需重启 tinyPass 控制面生效。`
-          : `Restore control plane from "${rec.filename}"? A pre-restore safety snapshot will be created automatically.`,
-      )
-    )
-      return
     setCpRestoringId(rec.id)
     try {
+      const m = await api.inspectPlatformBackup(rec.id)
+      if (!allowPlatformRestore(m)) return
       const res = await api.restorePlatformBackup(rec.id)
       setCpRestoreResult(res)
       toast.success(res.message)
@@ -334,16 +338,10 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    if (
-      !window.confirm(
-        lang === 'zh'
-          ? `确认上传并从「${file.name}」恢复控制面数据？恢复前将自动保存一份当前状态应急快照。`
-          : `Upload and restore control plane from "${file.name}"?`,
-      )
-    )
-      return
     setCpUploadingRestore(true)
     try {
+      const m = await api.inspectPlatformBackupUpload(file)
+      if (!allowPlatformRestore(m)) return
       const res = await api.restorePlatformBackupUpload(file)
       setCpRestoreResult(res)
       toast.success(res.message)
@@ -893,6 +891,12 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                         <Download className="h-3.5 w-3.5" /> {lang === 'zh' ? '直接导出下载 (.tar.gz)' : 'Direct Export (.tar.gz)'}
                       </a>
                     </Button>
+                    <Button asChild size="sm" variant="outline">
+                      <a href="/api/v1/system/backup/download?mode=files_only" download>
+                        <Download className="h-3.5 w-3.5" /> {lang === 'zh' ? '\u4ec5\u6587\u4ef6\u5bfc\u51fa\uff08\u65e0\u6570\u636e\u5e93\uff09' : 'Files only (no database)'}
+                      </a>
+                    </Button>
+
                   </div>
                 </form>
               </CardContent>

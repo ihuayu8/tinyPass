@@ -224,19 +224,28 @@ func TestConfigMapsAPIs_EndToEnd(t *testing.T) {
 		ClonedConfigMaps int               `json:"cloned_configmaps"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &cloneResp)
-	if cloneResp.ClonedServices != 1 || cloneResp.ClonedConfigMaps != 1 {
-		t.Fatalf("expected 1 cloned service and 1 cloned configmap, got %+v", cloneResp)
+	if cloneResp.ClonedServices != 1 || cloneResp.ClonedConfigMaps != 2 {
+		t.Fatalf("expected 1 cloned service and 2 isolated configmaps, got %+v", cloneResp)
 	}
 
 	stagingCMs, err := st.ListConfigMaps(ctx, "environment", proj.ID, cloneResp.Environment.ID, "")
-	if err != nil || len(stagingCMs) != 1 || stagingCMs[0].Name != "prod-secrets" {
-		t.Fatalf("expected cloned env secret in staging, got %+v err=%v", stagingCMs, err)
+	if err != nil || len(stagingCMs) != 2 {
+		t.Fatalf("expected fresh environment and shared-config copies, got %d err=%v", len(stagingCMs), err)
 	}
-	if stagingCMs[0].ID == envSecret.ID {
-		t.Fatal("cloned env secret must have a distinct ID")
+	isolatedIDs := map[string]bool{}
+	for _, cm := range stagingCMs {
+		if cm.ID == envSecret.ID || cm.ID == globalCM.ID {
+			t.Fatal("clone reused source configmap")
+		}
+		for _, v := range cm.Data {
+			if v != store.RequiredCloneValue {
+				t.Fatal("clone copied a sensitive value")
+			}
+		}
+		isolatedIDs[cm.ID] = true
 	}
+	// By default both references must point to fresh copies, never the source.
 
-	// Verify cloned service points to staging's cloned secret (not prod's) and still references globalCM
 	projSvcs, _ := st.ListServicesByProject(ctx, proj.ID)
 	var stagingSvc *store.Service
 	for i := range projSvcs {
@@ -252,17 +261,10 @@ func TestConfigMapsAPIs_EndToEnd(t *testing.T) {
 	if err != nil || len(stagingRefs) != 2 {
 		t.Fatalf("expected 2 cloned service refs, got %+v err=%v", stagingRefs, err)
 	}
-	var foundGlobal, foundClonedSecret bool
-	for _, r := range stagingRefs {
-		if r.ConfigMapID == globalCM.ID {
-			foundGlobal = true
+	for _, ref := range stagingRefs {
+		if !isolatedIDs[ref.ConfigMapID] {
+			t.Fatalf("clone points outside isolated configuration: %+v", ref)
 		}
-		if r.ConfigMapID == stagingCMs[0].ID {
-			foundClonedSecret = true
-		}
-	}
-	if !foundGlobal || !foundClonedSecret {
-		t.Fatalf("expected cloned service refs remapped to staging secret and global CM, got %+v", stagingRefs)
 	}
 
 	// 7. MCP read-only tools redact secrets strictly!

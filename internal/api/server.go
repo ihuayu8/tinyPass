@@ -30,29 +30,29 @@ import (
 
 // Server serves the tinyPass REST API, SSE/WS streams, Agent endpoint, external MCP server, AI Assistant, and embedded React SPA.
 type Server struct {
-	cfg         *config.Config
-	version     string
-	store       *store.Store
-	auth        *auth.Service
-	hub         *hub.Hub
-	queue       *queue.Manager
-	monitor     *monitor.Service
-	backup      *backup.Service
-	notify      *notify.Service
-	proxyEngine *proxy.Engine
-	mcpEngine   *mcp.Engine
-	mcpHTTP     *mcp.HTTPServer
-	aiSvc         *ai.Service
-	agentUpdates  *agentUpdateTracker
-	swarmSwitches *swarmSwitchTracker
-	wgMeshes      *wireGuardMeshTracker
+	cfg            *config.Config
+	version        string
+	store          *store.Store
+	auth           *auth.Service
+	hub            *hub.Hub
+	queue          *queue.Manager
+	monitor        *monitor.Service
+	backup         *backup.Service
+	notify         *notify.Service
+	proxyEngine    *proxy.Engine
+	mcpEngine      *mcp.Engine
+	mcpHTTP        *mcp.HTTPServer
+	aiSvc          *ai.Service
+	agentUpdates   *agentUpdateTracker
+	swarmSwitches  *swarmSwitchTracker
+	wgMeshes       *wireGuardMeshTracker
 	autoPrune      *clusterAutoPruneState
 	platformBackup *platformBackupState
 	cronSched      *cronSchedulerState
-	topology      *clusterTopologyState
-	webFS        fs.FS
-	logger       *slog.Logger
-	lookupIP     domainLookup
+	topology       *clusterTopologyState
+	webFS          fs.FS
+	logger         *slog.Logger
+	lookupIP       domainLookup
 }
 
 func NewServer(
@@ -70,28 +70,28 @@ func NewServer(
 ) *Server {
 	mcpEng := mcp.NewEngine(cfg, version, st, h, q, mon, logger)
 	srv := &Server{
-		cfg:          cfg,
-		version:      version,
-		store:        st,
-		auth:         authSvc,
-		hub:          h,
-		queue:        q,
-		monitor:      mon,
-		backup:       bkp,
-		proxyEngine:  proxyEng,
-		mcpEngine:    mcpEng,
-		mcpHTTP:      mcp.NewHTTPServer(mcpEng),
-		aiSvc:         ai.NewService(st, mcpEng),
-		agentUpdates:  newAgentUpdateTracker(),
-		swarmSwitches: newSwarmSwitchTracker(),
-		wgMeshes:      newWireGuardMeshTracker(),
+		cfg:            cfg,
+		version:        version,
+		store:          st,
+		auth:           authSvc,
+		hub:            h,
+		queue:          q,
+		monitor:        mon,
+		backup:         bkp,
+		proxyEngine:    proxyEng,
+		mcpEngine:      mcpEng,
+		mcpHTTP:        mcp.NewHTTPServer(mcpEng),
+		aiSvc:          ai.NewService(st, mcpEng),
+		agentUpdates:   newAgentUpdateTracker(),
+		swarmSwitches:  newSwarmSwitchTracker(),
+		wgMeshes:       newWireGuardMeshTracker(),
 		autoPrune:      &clusterAutoPruneState{},
 		platformBackup: &platformBackupState{},
 		cronSched:      newCronSchedulerState(),
-		topology:      newClusterTopologyState(),
-		webFS:        webFS,
-		logger:       logger,
-		lookupIP:     net.DefaultResolver.LookupNetIP,
+		topology:       newClusterTopologyState(),
+		webFS:          webFS,
+		logger:         logger,
+		lookupIP:       net.DefaultResolver.LookupNetIP,
 	}
 	mcpEng.SetBridge(&apiMCPBridge{s: srv})
 	if mon != nil && mon.ControlPlane() != nil {
@@ -182,7 +182,7 @@ func (s *Server) Router() http.Handler {
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8080"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version", "X-TinyPass-Confirm-Change"},
 		ExposedHeaders:   []string{"Mcp-Session-Id"},
 		AllowCredentials: true,
 		MaxAge:           300,
@@ -339,6 +339,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/projects/{id}/services", s.handleCreateService)
 			r.Post("/projects/{id}/databases", s.handleCreateDatabase)
 			r.Get("/services/{id}", s.handleGetService)
+			r.Get("/services/{id}/status", s.handleScopedServiceStatus)
+			r.Get("/services/{id}/configuration", s.handleScopedServiceConfiguration)
 			r.Patch("/services/{id}", s.handleUpdateService)
 			r.Delete("/services/{id}", s.handleDeleteService)
 			r.Post("/services/{id}/deploy", s.handleDeployService)
@@ -545,6 +547,17 @@ func (s *Server) auditEvent(r *http.Request, entry store.AuditLog, detail map[st
 		}
 		if _, exists := payload["api_token"]; !exists {
 			payload["api_token"] = meta.TokenName
+		}
+	}
+	if meta.TokenID != "" {
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		payload["api_token_id"] = meta.TokenID
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if _, exists := payload["confirmed"]; !exists {
+				payload["confirmed"] = r.Header.Get("X-TinyPass-Confirm-Change") == "true"
+			}
 		}
 	}
 	if entry.ResourceName == "" && payload != nil {

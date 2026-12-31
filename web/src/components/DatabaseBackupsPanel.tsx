@@ -45,6 +45,10 @@ function buildConnectionURI(svc: Service, masked: boolean): string {
 export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOpenConfig?: () => void }) {
   const { lang } = useI18n()
   const isDatabase = svc.type === 'database'
+  const canOnlineRestore = !isDatabase || ['postgres', 'mysql', 'mariadb', 'mongo'].includes(svc.db_engine || '')
+  const canEmptyRestore = ['postgres', 'mysql', 'mariadb', 'mongo'].includes(svc.db_engine || '')
+  const [restoreTargets, setRestoreTargets] = useState<Service[]>([])
+  const [restoreTarget, setRestoreTarget] = useState('')
   const volumes = svc.volumes ?? []
   const canRunVolumeBackup = isDatabase || volumes.length > 0 || svc.type === 'compose'
   const [showPass, setShowPass] = useState(false)
@@ -74,6 +78,10 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
 
   useEffect(() => {
     load()
+    setRestoreTarget('')
+    if (canEmptyRestore) {
+      api.listServices({project_id: svc.project_id}).then(items => setRestoreTargets(items.filter(t => t.id !== svc.id && t.type === 'database' && t.db_engine === svc.db_engine && t.status === 'running' && t.replicas === 1))).catch(() => setRestoreTargets([]))
+    }
   }, [svc.id])
 
   const handleRunBackup = async () => {
@@ -126,7 +134,11 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
   }
 
   const handleRestore = async (r: BackupRecord) => {
-    const confirmMsg = isDatabase
+    if (!canOnlineRestore || (isDatabase && !restoreTarget)) return
+    const target = restoreTargets.find(t => t.id === restoreTarget)
+    const confirmMsg = target
+      ? (lang === 'zh' ? '\u6062\u590d\u5230\u65b0\u7a7a\u5b9e\u4f8b ' + target.name + '? \u8bf7\u9694\u79bb\u5ba2\u6237\u7aef\u8fde\u63a5\uff0c\u6682\u52ff\u5207\u6362\u4e1a\u52a1\u3002' : 'Restore to empty database ' + target.name + '? Keep clients disconnected and do not switch application connections yet.')
+      : isDatabase
       ? lang === 'zh'
         ? `确定从备份「${r.filename}」恢复数据库？当前数据将被覆盖！`
         : `Restore database from ${r.filename}? Existing data may be overwritten.`
@@ -138,9 +150,10 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
     }
     setRestoringId(r.id)
     try {
-      await api.restoreBackup(r.id)
+      await api.restoreBackup(r.id, target?.id, restoreTarget === '__in_place__')
       toast.success(
-        isDatabase
+        target ? (lang === 'zh' ? '\u5df2\u6062\u590d\u81f3\u65b0\u5b9e\u4f8b\uff0c\u8bf7\u9a8c\u8bc1\u6570\u636e\u540e\u624b\u52a8\u5207\u6362\u8fde\u63a5' : 'Imported to new target. Verify data before manually switching connections.')
+        : isDatabase
           ? lang === 'zh'
             ? '数据库恢复成功！'
             : 'Database restored successfully!'
@@ -419,6 +432,20 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {isDatabase && (
+              <div className="mb-3 space-y-2 rounded-md border p-3 text-xs">
+                <p>{canOnlineRestore
+                  ? (lang === 'zh' ? '\u6062\u590d\u524d\u505c\u6b62\u5e94\u7528\u5199\u5165\uff1b\u4f18\u5148\u6062\u590d\u5230\u72ec\u7acb\u7a7a\u5b9e\u4f8b\uff0c\u68c0\u67e5\u540e\u624b\u52a8\u5207\u6362\u8fde\u63a5\u3002' : 'Stop application writes before restore. Prefer a separate empty instance and switch connections manually only after validation.')
+                  : (lang === 'zh' ? 'Redis RDB \u53ea\u652f\u6301\u4e0b\u8f7d\u540e\u79bb\u7ebf\u6062\u590d\uff0c\u6682\u4e0d\u652f\u6301\u5728\u7ebf\u6062\u590d\u3002' : 'Online restore is unsupported; download the archive for an offline engine-specific restore (Redis RDB).')}</p>
+                {canOnlineRestore && <Select value={restoreTarget} onValueChange={setRestoreTarget}>
+                  <SelectTrigger><SelectValue placeholder={lang === 'zh' ? '\u9009\u62e9\u6062\u590d\u76ee\u6807' : 'Choose restore target'} /></SelectTrigger>
+                  <SelectContent>
+                    {canEmptyRestore && restoreTargets.map(t => <SelectItem key={t.id} value={t.id}>{t.name} ({t.environment_id})</SelectItem>)}
+                    <SelectItem value="__in_place__">{lang === 'zh' ? '\u539f\u5b9e\u4f8b\u6062\u590d\uff08\u98ce\u9669\uff09' : 'In-place restore (destructive risk)'}</SelectItem>
+                  </SelectContent>
+                </Select>}
+              </div>
+            )}
             {records.length === 0 ? (
               <div className="py-12 text-center text-xs font-mono text-muted-foreground">
                 {lang === 'zh' ? '暂无备份记录，点击左侧「立即执行一次备份」创建首个快照。' : 'No backups yet. Click "Run Backup Now" to create one.'}
@@ -459,7 +486,7 @@ export function DatabaseBackupsPanel({ svc, onOpenConfig }: { svc: Service; onOp
                         <div className="inline-flex items-center gap-1">
                           {r.status === 'success' && (
                             <>
-                              <Button size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => handleRestore(r)} disabled={restoringId === r.id}>
+                              <Button size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => handleRestore(r)} disabled={restoringId === r.id || !canOnlineRestore || (isDatabase && !restoreTarget)}>
                                 <RotateCcw className="h-3 w-3" /> {restoringId === r.id ? '...' : lang === 'zh' ? '恢复' : 'Restore'}
                               </Button>
                               <Button size="icon" variant="ghost" className="h-7 w-7" asChild>

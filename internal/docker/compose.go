@@ -3,6 +3,7 @@ package docker
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +56,17 @@ type DeployOptions struct {
 	ComposeRegistries []RegistryAuth
 	OverrideImageTag  string
 	ConfigMounts      []ResolvedConfigMount
+	BuildSecrets      []ResolvedConfigMount
+	ComposeRollbackID string
+	StorageProof      *StorageProof
 	OnContainerReady  func(newContainerID string) error
+	OnPhase           func(string)
+}
+
+func (o DeployOptions) emitPhase(phase string) {
+	if o.OnPhase != nil {
+		o.OnPhase(phase)
+	}
 }
 
 var (
@@ -103,6 +115,9 @@ func InternalDNSAliasesForService(svc *store.Service) []string {
 	if svc == nil {
 		return nil
 	}
+	if svc.CustomLabels["tinypass.isolated_clone"] == "true" {
+		return []string{ContainerNameForService(svc)}
+	}
 	var out []string
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -136,16 +151,41 @@ func composeProjectName(svc *store.Service) string {
 
 // Deploy deploys an App/Database as a native Docker Swarm Service, or a Compose stack via docker compose.
 func (e *Executor) Deploy(ctx context.Context, svc *store.Service, deploymentID string, opts DeployOptions, logFn func(string)) (string, string, string, error) {
+	opts.emitPhase("prepare")
+	ctx = WithStorageProof(ctx, opts.StorageProof)
 	if err := e.client.Ping(ctx); err != nil {
 		return "", "", "", fmt.Errorf("docker engine unreachable: %w", err)
 	}
+	var buildSecrets []ResolvedConfigMount
+	var runtimeMounts []ResolvedConfigMount
+	for _, mount := range opts.ConfigMounts {
+		if mount.Kind == "build_secret" {
+			buildSecrets = append(buildSecrets, mount)
+		} else {
+			runtimeMounts = append(runtimeMounts, mount)
+		}
+	}
+	opts.ConfigMounts = runtimeMounts
+	opts.BuildSecrets = buildSecrets
+	if len(buildSecrets) > 0 && (svc.SourceType != "git" || svc.Type == "compose") {
+		return "", "", "", fmt.Errorf("BuildKit secret binding requires an app Git/Dockerfile build")
+	}
 	if svc.Type == "compose" {
-		return e.deployCompose(ctx, svc, opts, logFn)
+		if opts.ComposeRollbackID != "" {
+			return e.rollbackCompose(ctx, svc, deploymentID, opts, logFn)
+		}
+		return e.deployCompose(ctx, svc, deploymentID, opts, logFn)
 	}
 	return e.deploySwarmService(ctx, svc, deploymentID, opts, logFn)
 }
 
 func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, deploymentID string, opts DeployOptions, logFn func(string)) (string, string, string, error) {
+	if _, err := healthcheckStatusMatcher(svc.CustomLabels["tinypass.healthcheck_statuses"]); err != nil {
+		return "", "", "", err
+	}
+	if strings.TrimSpace(svc.HealthcheckPath) != "" && svc.HealthcheckPort <= 0 && (len(svc.Domains) == 0 || svc.Domains[0].TargetPort <= 0) {
+		return "", "", "", fmt.Errorf("explicit HTTP healthcheck requires healthcheck port")
+	}
 	logFn("==> Ensuring Docker Swarm mode is active ...")
 	if err := e.client.EnsureSwarm(ctx); err != nil {
 		return "", "", "", err
@@ -162,7 +202,14 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	if opts.OverrideImageTag != "" {
 		imageTag = opts.OverrideImageTag
 		regAuth = opts.RegistryAuth.Normalized(imageTag)
-		logFn(fmt.Sprintf("==> Swarm rollback: re-deploying historical image %s ...", imageTag))
+		logFn(fmt.Sprintf("==> Re-deploying release image %s ...", imageTag))
+		if strings.Contains(imageTag, "@sha256:") {
+			if err := e.client.PullImageWithAuth(ctx, imageTag, regAuth, logFn); err != nil && !e.client.ImageExists(ctx, imageTag) {
+				return "", "", "", fmt.Errorf("release digest is unavailable: %w", err)
+			}
+		} else if !e.client.ImageExists(ctx, imageTag) {
+			return "", "", "", fmt.Errorf("historical local image is missing: %s", imageTag)
+		}
 	} else {
 		switch svc.SourceType {
 		case "git":
@@ -174,7 +221,8 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 				shortDep = strings.ToLower(shortDep[len(shortDep)-8:])
 			}
 			imageTag = fmt.Sprintf("tinypass/%s:%s", sanitizeName(svc.Name), shortDep)
-			sha, err := e.buildFromGit(ctx, svc, imageTag, logFn)
+			opts.emitPhase("build")
+			sha, err := e.buildFromGit(ctx, svc, imageTag, opts.BuildSecrets, logFn)
 			if err != nil {
 				return "", "", "", err
 			}
@@ -183,6 +231,7 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 			if imageTag == "" {
 				return "", "", "", fmt.Errorf("image is required for image deployments")
 			}
+			opts.emitPhase("build")
 			regAuth = opts.RegistryAuth.Normalized(imageTag)
 			if regAuth != nil {
 				logFn(fmt.Sprintf("==> Pulling private image %s (registry: %s, user: %s) ...", imageTag, regAuth.ServerAddress, regAuth.Username))
@@ -204,16 +253,15 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		}
 	}
 
-	swarmSvcName := ContainerNameForService(svc)
-
-	// Clean up any legacy standalone non-Swarm container with the same name so Swarm owns it cleanly
-	if oldC, err := e.client.InspectContainer(ctx, swarmSvcName); err == nil && oldC != nil {
-		if oldC.Config.Labels["com.docker.swarm.service.id"] == "" {
-			logFn(fmt.Sprintf("==> Migrating legacy standalone container %s to Docker Swarm ...", swarmSvcName))
-			_ = e.client.StopContainer(ctx, oldC.ID, 5)
-			_ = e.client.RemoveContainer(ctx, oldC.ID, true)
-		}
+	// Pin registry-backed images when a unique, matching repository digest is
+	// available. Locally-built tags cannot be made pullable merely by using an ID.
+	if digest := e.client.repositoryDigest(ctx, imageTag); digest != "" {
+		imageTag = digest
+		logFn("==> Immutable registry image: " + imageTag)
+	} else if !strings.Contains(imageTag, "@sha256:") {
+		logFn("[warn] No unambiguous registry digest; rollback depends on retained image tag/local cache")
 	}
+	swarmSvcName := ContainerNameForService(svc)
 
 	// Build Swarm Mounts (Named Volumes + Host Bind Mounts + File Mounts)
 	_, inDockerErr := os.Stat("/.dockerenv")
@@ -410,6 +458,7 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	labels["tinypass.project_id"] = svc.ProjectID
 	labels["tinypass.service"] = svc.Name
 	labels["tinypass.deployment_id"] = deploymentID
+	delete(labels, "tinypass.storage_node")
 
 	primaryAliases := InternalDNSAliasesForService(svc)
 	primaryNetTarget := e.client.ResolveSwarmNetworkTarget(ctx, overlayNet)
@@ -470,6 +519,29 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		order = "start-first"
 	}
 
+	var ownerNode string
+	previousStateful := false
+	if prev, err := e.client.InspectSwarmService(ctx, swarmSvcName); err == nil && prev != nil {
+		previousStateful = statefulSwarmSpec(prev.Spec)
+	} else if err != nil && !dockerNotFound(err) {
+		return "", imageTag, commitSHA, err
+	}
+	if len(mounts) > 0 || svc.Type == "database" || previousStateful {
+		if replicas > 1 {
+			return "", imageTag, commitSHA, fmt.Errorf("stateful service requires at most one writer; migrate storage before increasing replicas")
+		}
+		order = "stop-first"
+		ownerNode, err = e.client.resolveStatefulNode(ctx, swarmSvcName, svc.ContainerID != "")
+		if err != nil {
+			return "", imageTag, commitSHA, err
+		}
+		if err = e.client.verifyExistingVolumeSources(ctx, swarmSvcName, ownerNode); err != nil {
+			return "", imageTag, commitSHA, err
+		}
+
+		labels["tinypass.storage_node"] = ownerNode
+		logFn("==> Local storage pinned to Swarm node " + ownerNode)
+	}
 	cmdSlice := parseSwarmCommand(svc.Command)
 
 	spec := SwarmDeploySpec{
@@ -480,6 +552,7 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		Workdir:             strings.TrimSpace(svc.Workdir),
 		Labels:              labels,
 		Mounts:              mounts,
+		PlacementNode:       ownerNode,
 		Configs:             swarmConfigs,
 		Secrets:             swarmSecrets,
 		Ports:               ports,
@@ -493,6 +566,16 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		MemLimitBytes:       svc.MemLimitMB * 1024 * 1024,
 		MemReservationBytes: svc.MemReservationMB * 1024 * 1024,
 		RestartCondition:    svc.RestartPolicy,
+	}
+
+	opts.emitPhase("deploy")
+	// Clean up any legacy standalone non-Swarm container with the same name so Swarm owns it cleanly
+	if oldC, err := e.client.InspectContainer(ctx, swarmSvcName); err == nil && oldC != nil {
+		if oldC.Config.Labels["com.docker.swarm.service.id"] == "" {
+			logFn(fmt.Sprintf("==> Migrating legacy standalone container %s to Docker Swarm ...", swarmSvcName))
+			_ = e.client.StopContainer(ctx, oldC.ID, 5)
+			_ = e.client.RemoveContainer(ctx, oldC.ID, true)
+		}
 	}
 
 	authNote := ""
@@ -511,16 +594,18 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		logFn(fmt.Sprintf("==> Swarm service created (service id: %.12s)", swarmID))
 	}
 
-	// Wait for at least one replica task of this deployment to enter running state (and pass optional healthcheck)
+	// Wait for all target replicas from this deployment, then sync the entry routes.
+	opts.emitPhase("healthcheck")
 	runningCID, err := e.waitForSwarmTaskReady(ctx, svc, swarmSvcName, overlayNet, deploymentID, logFn)
 	if err != nil {
 		return swarmID, imageTag, commitSHA, err
 	}
-
 	if opts.OnContainerReady != nil {
 		if err := opts.OnContainerReady(swarmID); err != nil {
-			logFn("[warn] route sync callback: " + err.Error())
+			logFn("[error] All replicas ready; entry route synchronization failed: " + err.Error())
+			return swarmID, imageTag, commitSHA, fmt.Errorf("entry route synchronization failed: %w", err)
 		}
+		logFn("==> Entry route synchronized (external reachability not yet verified)")
 	}
 	// Clean up orphaned old versioned Swarm Configs/Secrets once the new deployment has converged.
 	if len(activeConfigIDs) > 0 || len(activeSecretIDs) > 0 || len(svc.FileMounts) > 0 {
@@ -618,137 +703,228 @@ func (e *Executor) resolveSwarmTaskIP(ctx context.Context, t SwarmTask, overlayN
 }
 
 func (e *Executor) waitForSwarmTaskReady(ctx context.Context, svc *store.Service, swarmSvcName, overlayNet, deploymentID string, logFn func(string)) (string, error) {
+	return e.waitForSwarmTaskReadyWithPolicy(ctx, svc, swarmSvcName, overlayNet, deploymentID, logFn, false)
+}
+
+func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *store.Service, swarmSvcName, overlayNet, deploymentID string, logFn func(string), requireImplicitProbe bool) (string, error) {
 	timeout := swarmTaskReadyTimeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	deadline := time.Now().Add(timeout)
-	httpClient := &http.Client{Timeout: 3 * time.Second}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	httpClient := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	target := svc.Replicas
+	if target <= 0 {
+		target = 1
+	}
 	probePort := svc.HealthcheckPort
 	if probePort <= 0 && len(svc.Domains) > 0 {
 		probePort = svc.Domains[0].TargetPort
 	}
 	probePath := strings.TrimSpace(svc.HealthcheckPath)
-	publishedPort := findPublishedTCPPort(svc, probePort)
-
-	taskLogState := map[string]string{}
-	rejectedPullTasks := map[string]bool{}
+	statusOK, statusErr := healthcheckStatusMatcher(svc.CustomLabels["tinypass.healthcheck_statuses"])
+	if statusErr != nil {
+		return "", statusErr
+	}
+	if probePath != "" && probePort <= 0 {
+		return "", fmt.Errorf("explicit HTTP healthcheck requires a healthcheck port")
+	}
+	if probePath != "" && !strings.HasPrefix(probePath, "/") {
+		probePath = "/" + probePath
+	}
+	runningSince := map[string]time.Time{}
+	rejection := map[string]bool{}
 	var firstPullErrAt time.Time
-	var lastPullErr string
-	var runningSince time.Time
-	var lastRunningCID string
-	var lastObservedState string
-	var lastObservedErr string
-
-	logFn("==> Waiting for Docker Swarm replica task to start ...")
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
+	var lastPullErr, lastObserved string
+	lastRunning, lastReady := -1, -1
+	firstReady := false
+	lastUpdateState := ""
+	logFn(fmt.Sprintf("==> Waiting for all %d new Swarm replica(s) to become ready", target))
+	for ctx.Err() == nil {
+		// Inspect update state: a rollback or paused update must not be reported as successful.
+		// Docker older engines may omit UpdateStatus, so also require the exact new task label.
+		if service, err := e.client.InspectSwarmService(ctx, swarmSvcName); err == nil && service != nil {
+			state := strings.ToLower(service.UpdateStatus.State)
+			if state != lastUpdateState {
+				logFn("==> Swarm update state: " + state + " (" + service.UpdateStatus.Message + ")")
+				lastUpdateState = state
+			}
+			if strings.HasPrefix(state, "rollback") || state == "paused" {
+				return "", fmt.Errorf("swarm update %s: %s", state, service.UpdateStatus.Message)
+			}
+		} else if err != nil {
+			lastObserved = err.Error()
 		}
 		tasks, err := e.client.ListSwarmServiceTasks(ctx, swarmSvcName)
 		if err == nil {
-			hasRunningTask := false
+			running, ready := map[int]string{}, map[int]string{}
 			for _, t := range tasks {
-				if deploymentID != "" && t.DeploymentID != "" && t.DeploymentID != deploymentID {
+				if deploymentID != "" && t.DeploymentID != deploymentID {
 					continue
 				}
-				stateSig := t.State + "|" + t.Message + "|" + t.Err
-				if taskLogState[t.ID] != stateSig {
-					taskLogState[t.ID] = stateSig
-					if t.Err != "" {
-						logFn(fmt.Sprintf("[swarm task] slot=%d state=%s err=%s", t.Slot, t.State, t.Err))
-					} else if t.State != "" && t.State != "new" && t.State != "pending" {
-						msg := t.Message
-						if msg != "" && !strings.EqualFold(msg, t.State) {
-							logFn(fmt.Sprintf("[swarm task] slot=%d state=%s (%s)", t.Slot, t.State, msg))
-						} else {
-							logFn(fmt.Sprintf("[swarm task] slot=%d state=%s", t.Slot, t.State))
-						}
-					}
-				}
-				if t.State != "" {
-					lastObservedState = t.State
-				}
 				if t.Err != "" {
-					lastObservedErr = t.Err
-					if (t.State == "rejected" || t.State == "failed") && isFatalImagePullError(t.Err) {
-						rejectedPullTasks[t.ID] = true
-						lastPullErr = t.Err
-						if firstPullErrAt.IsZero() {
-							firstPullErrAt = time.Now()
-						}
+					lastObserved = t.State + ": " + t.Err
+				}
+				if (t.State == "rejected" || t.State == "failed") && isFatalImagePullError(t.Err) {
+					rejection[t.ID] = true
+					lastPullErr = t.Err
+					if firstPullErrAt.IsZero() {
+						firstPullErrAt = time.Now()
 					}
 				}
-
-				if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
-					hasRunningTask = true
-					lastRunningCID = t.ContainerID
-					if runningSince.IsZero() {
-						runningSince = time.Now()
-					}
-					// If HTTP healthcheck configured, verify readiness
-					if probePath != "" && probePort > 0 {
-						ip := e.resolveSwarmTaskIP(ctx, t, overlayNet)
-						p := probePath
-						if !strings.HasPrefix(p, "/") {
-							p = "/" + p
-						}
-						for _, target := range buildProbeTargets(ip, probePort, publishedPort) {
-							req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s%s", target, p), nil)
-							if resp, rerr := httpClient.Do(req); rerr == nil {
-								_ = resp.Body.Close()
-								if resp.StatusCode < 500 {
-									logFn(fmt.Sprintf("==> Swarm task HTTP healthcheck passed (%s -> %d)", p, resp.StatusCode))
-									return t.ContainerID, nil
+				if t.DesiredState != "running" || t.State != "running" || t.ContainerID == "" || t.Slot < 1 || t.Slot > target {
+					continue
+				}
+				running[t.Slot] = t.ContainerID
+				if runningSince[t.ID].IsZero() {
+					runningSince[t.ID] = time.Now()
+				}
+				passed := probePath == "" && !(probePort > 0 && svc.Type == "app")
+				// A service-wide published port may hit an older task/other replica. Use
+				// the individual task's overlay address for replica-specific checks.
+				if probePort > 0 && !passed {
+					ip := e.resolveSwarmTaskIP(ctx, t, overlayNet)
+					if ip != "" {
+						addr := net.JoinHostPort(ip, fmt.Sprint(probePort))
+						if probePath != "" {
+							req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+probePath, nil)
+							if rerr == nil {
+								if resp, rerr := httpClient.Do(req); rerr == nil {
+									resp.Body.Close()
+									passed = statusOK(resp.StatusCode)
+									if !passed {
+										lastObserved = fmt.Sprintf("slot %d HTTP healthcheck returned %d", t.Slot, resp.StatusCode)
+									}
 								}
 							}
-						}
-					} else if probePort > 0 && svc.Type == "app" {
-						ip := e.resolveSwarmTaskIP(ctx, t, overlayNet)
-						for _, target := range buildProbeTargets(ip, probePort, publishedPort) {
-							if conn, derr := net.DialTimeout("tcp", target, 2*time.Second); derr == nil {
-								_ = conn.Close()
-								return t.ContainerID, nil
+						} else {
+							// Implicit TCP is advisory, not an explicit health assertion.
+							dialer := net.Dialer{Timeout: 2 * time.Second}
+							if conn, derr := dialer.DialContext(ctx, "tcp", addr); derr == nil {
+								conn.Close()
+								passed = true
 							}
 						}
-						if swarmTaskRunningProbeGrace > 0 && time.Since(runningSince) >= swarmTaskRunningProbeGrace {
-							logFn(fmt.Sprintf("[warn] Swarm task %.12s is running, but TCP probe on port %d did not respond within %s (continuing as running)", t.ContainerID, probePort, swarmTaskRunningProbeGrace.Round(time.Second)))
-							return t.ContainerID, nil
+					}
+					if !requireImplicitProbe && probePath == "" && swarmTaskRunningProbeGrace > 0 && time.Since(runningSince[t.ID]) >= swarmTaskRunningProbeGrace {
+						if !passed {
+							logFn(fmt.Sprintf("[warn] slot %d running; implicit TCP probe inconclusive", t.Slot))
 						}
-					} else {
-						return t.ContainerID, nil
+						passed = true
 					}
 				}
+				if passed {
+					ready[t.Slot] = t.ContainerID
+				}
 			}
-
-			// Fail fast with actionable guidance when Swarm workers repeatedly reject the task due to image pull auth/not-found errors.
-			if !hasRunningTask && len(rejectedPullTasks) > 0 &&
-				(len(rejectedPullTasks) >= 2 || (!firstPullErrAt.IsZero() && time.Since(firstPullErrAt) >= swarmTaskAuthFailMinWait)) {
-				return "", fmt.Errorf("swarm task image pull failed: %s (请检查「镜像仓库」中对应域名的凭证配置，确认集群节点有权限拉取该镜像)", lastPullErr)
+			if len(running) != lastRunning || len(ready) != lastReady {
+				lastRunning, lastReady = len(running), len(ready)
+				logFn(fmt.Sprintf("==> New replicas running=%d/%d ready=%d/%d", len(running), target, len(ready), target))
 			}
+			if len(ready) > 0 && !firstReady {
+				firstReady = true
+				logFn("==> First new replica available")
+			}
+			if len(ready) == target {
+				// Recheck update state to avoid reporting a known rollback.
+				if service, err := e.client.InspectSwarmService(ctx, swarmSvcName); err == nil && service != nil {
+					state := strings.ToLower(service.UpdateStatus.State)
+					if strings.HasPrefix(state, "rollback") || state == "paused" {
+						return "", fmt.Errorf("swarm update %s: %s", state, service.UpdateStatus.Message)
+					}
+					if state == "updating" {
+						goto waitNext
+					}
+				}
+				logFn(fmt.Sprintf("==> All new replicas ready (%d/%d)", len(ready), target))
+				return ready[1], nil
+			}
+			if len(running) < target && len(rejection) > 0 && (len(rejection) >= 2 || time.Since(firstPullErrAt) >= swarmTaskAuthFailMinWait) {
+				return "", fmt.Errorf("swarm task image pull failed: %s", lastPullErr)
+			}
+		} else {
+			lastObserved = err.Error()
 		}
-
+	waitNext:
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
 		case <-time.After(swarmTaskPollInterval):
 		}
 	}
+	return "", fmt.Errorf("swarm readiness incomplete (%d/%d ready), last observation: %s: %w", max(lastReady, 0), target, lastObserved, ctx.Err())
+}
 
-	// If a replica container is already running at deadline and no explicit HTTP healthcheck failed,
-	// do not mark a healthy running service as error solely due to an unroutable/unmatched TCP probe port.
-	if lastRunningCID != "" && probePath == "" {
-		logFn(fmt.Sprintf("[warn] Swarm task %.12s is running at timeout; marking service ready", lastRunningCID))
-		return lastRunningCID, nil
+// healthcheckStatusMatcher defaults to 2xx. A user may explicitly choose status
+// codes or inclusive ranges via the existing custom label configuration.
+func healthcheckStatusMatcher(raw string) (func(int) bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return func(code int) bool { return code >= 200 && code <= 299 }, nil
 	}
+	allowed := map[int]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		a, b, rangeSet := strings.Cut(strings.TrimSpace(part), "-")
+		lo, err := strconv.Atoi(a)
+		if err != nil || lo < 100 || lo > 599 {
+			return nil, fmt.Errorf("invalid healthcheck status configuration")
+		}
+		hi := lo
+		if rangeSet {
+			hi, err = strconv.Atoi(strings.TrimSpace(b))
+			if err != nil || hi < lo || hi > 599 {
+				return nil, fmt.Errorf("invalid healthcheck status range")
+			}
+		}
+		for i := lo; i <= hi; i++ {
+			allowed[i] = true
+		}
+	}
+	return func(code int) bool { return allowed[code] }, nil
+}
 
-	detail := ""
-	if lastObservedErr != "" {
-		detail = fmt.Sprintf(" (last state: %s, err: %s)", lastObservedState, lastObservedErr)
-	} else if lastObservedState != "" {
-		detail = fmt.Sprintf(" (last state: %s)", lastObservedState)
+func publicBuildArgs(raw string) ([]string, error) {
+	args := ParseEnvLines(raw)
+	for _, arg := range args {
+		name, value, _ := strings.Cut(arg, "=")
+		upper := strings.ToUpper(name)
+		if strings.Contains(value, "${{") || strings.Contains(value, "${") || strings.Contains(upper, "SECRET") || strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "TOKEN") || strings.Contains(upper, "PRIVATE_KEY") || strings.Contains(upper, "API_KEY") {
+			return nil, fmt.Errorf("build argument %q looks like a secret/reference; use BuildKit secret mounts (not runtime variables or build args)", name)
+		}
 	}
-	return "", fmt.Errorf("swarm service task did not become ready within %s%s", timeout.Round(time.Second), detail)
+	return args, nil
+}
+
+func (c *Client) repositoryDigest(ctx context.Context, ref string) string {
+	if strings.Contains(ref, "@sha256:") {
+		return ref
+	}
+	var image struct{ RepoDigests []string }
+	if err := c.doJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil, &image); err != nil {
+		return ""
+	}
+	host, repo := ParseImageRegistry(ref)
+	if host == "docker.io" && !strings.Contains(repo, "/") {
+		repo = "library/" + repo
+	}
+	matches := map[string]bool{}
+	for _, d := range image.RepoDigests {
+		if !strings.Contains(d, "@sha256:") {
+			continue
+		}
+		h, r := ParseImageRegistry(d)
+		if h == "docker.io" && !strings.Contains(r, "/") {
+			r = "library/" + r
+		}
+		if host == h && repo == r {
+			matches[d] = true
+		}
+	}
+	if len(matches) == 1 {
+		for match := range matches {
+			return match
+		}
+	}
+	return ""
 }
 
 // ListServiceTasks returns Swarm replica tasks for an App/Database service.
@@ -765,7 +941,16 @@ func (e *Executor) ListServiceTasks(ctx context.Context, svc *store.Service) ([]
 			if c.Labels["com.docker.compose.project"] != proj {
 				continue
 			}
+			health := "unknown"
+			if ins, err := e.client.InspectContainer(ctx, c.ID); err == nil {
+				if ins.State.Health != nil {
+					health = ins.State.Health.Status
+				} else {
+					health = "no-healthcheck"
+				}
+			}
 			out = append(out, SwarmTask{
+				SubService: c.Labels["com.docker.compose.service"], Health: health,
 				ID:           c.ID[:min(12, len(c.ID))],
 				Slot:         slot,
 				ContainerID:  c.ID,
@@ -819,7 +1004,10 @@ func (e *Executor) cloneGitRepo(ctx context.Context, svc *store.Service, workDir
 		return "", fmt.Errorf("git clone failed: %w", err)
 	}
 
-	shaOut, _ := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--short", "HEAD").Output()
+	shaOut, err := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve Git commit: %w", err)
+	}
 	commitSHA := strings.TrimSpace(string(shaOut))
 	if commitSHA != "" {
 		logFn("==> Checked out commit " + commitSHA)
@@ -827,7 +1015,7 @@ func (e *Executor) cloneGitRepo(ctx context.Context, svc *store.Service, workDir
 	return commitSHA, nil
 }
 
-func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTag string, logFn func(string)) (string, error) {
+func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTag string, buildSecrets []ResolvedConfigMount, logFn func(string)) (string, error) {
 	workDir := filepath.Join(e.dataDir, "builds", svc.ID)
 	commitSHA, err := e.cloneGitRepo(ctx, svc, workDir, logFn)
 	if err != nil {
@@ -844,19 +1032,28 @@ func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTa
 		return commitSHA, fmt.Errorf("invalid build context or dockerfile path")
 	}
 
-	// Choose build arguments: dedicated BuildArgs prevent leaking runtime secrets into image layers;
-	// fallback to EnvVars only when BuildArgs is blank for backward compatibility.
-	buildArgsSource := svc.BuildArgs
-	if strings.TrimSpace(buildArgsSource) == "" {
-		buildArgsSource = svc.EnvVars
+	// Build arguments are public inputs. Never inherit runtime environment or resolved secrets.
+	buildArgs, err := publicBuildArgs(svc.BuildArgs)
+	if err != nil {
+		return commitSHA, err
 	}
-	buildArgs := ParseEnvLines(buildArgsSource)
+	if len(buildArgs) > 0 {
+		names := make([]string, 0, len(buildArgs))
+		for _, arg := range buildArgs {
+			name, _, _ := strings.Cut(arg, "=")
+			names = append(names, name)
+		}
+		logFn("==> Explicit build argument names: " + strings.Join(names, ", "))
+	}
 
 	pack := strings.ToLower(strings.TrimSpace(svc.BuildPack))
 	_, dfStatErr := os.Stat(dockerfile)
 	needAutoBuild := pack == "nixpacks" || (dfStatErr != nil && (pack == "" || pack == "auto"))
 
 	if needAutoBuild {
+		if len(buildSecrets) > 0 {
+			return commitSHA, fmt.Errorf("BuildKit secret bindings require explicit Dockerfile build (not Nixpacks or auto detection)")
+		}
 		if nixpacksBin, lookErr := exec.LookPath("nixpacks"); lookErr == nil && nixpacksBin != "" {
 			logFn(fmt.Sprintf("==> Building with Nixpacks (%s) ...", imageTag))
 			nArgs := []string{"build", buildCtx, "--name", imageTag}
@@ -884,6 +1081,26 @@ func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTa
 
 	logFn(fmt.Sprintf("==> Building Docker image %s ...", imageTag))
 	args := []string{"build", "-f", dockerfile, "-t", imageTag}
+	secretArgs, cleanup, secretErr := buildSecretArgs(buildSecrets)
+	if secretErr != nil {
+		return commitSHA, secretErr
+	}
+	defer cleanup()
+	args = append(args, secretArgs...)
+	if len(buildSecrets) > 0 {
+		originalLog := logFn
+		logFn = func(line string) {
+			for _, mount := range buildSecrets {
+				for _, secretLine := range strings.Split(strings.ReplaceAll(mount.Content, "\r\n", "\n"), "\n") {
+					if secretLine != "" {
+						line = strings.ReplaceAll(line, secretLine, "[REDACTED]")
+					}
+				}
+			}
+			originalLog(line)
+		}
+	}
+
 	for _, kv := range buildArgs {
 		args = append(args, "--build-arg", kv)
 	}
@@ -894,8 +1111,17 @@ func (e *Executor) buildFromGit(ctx context.Context, svc *store.Service, imageTa
 	return commitSHA, nil
 }
 
-func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts DeployOptions, logFn func(string)) (string, string, string, error) {
-	stackDir := filepath.Join(e.dataDir, "stacks", svc.ID)
+func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, deploymentID string, opts DeployOptions, logFn func(string)) (string, string, string, error) {
+	stackRoot := filepath.Join(e.dataDir, "stacks", svc.ID)
+	// Each deployment has its own checkout so a failed clone/build cannot erase
+	// the applied files, generated config binds, or user data in previous checkouts.
+	stackDir := filepath.Join(stackRoot, "revisions", sanitizeName(deploymentID))
+	if _, err := os.Stat(stackDir); err == nil {
+		return "", "", "", fmt.Errorf("compose deployment revision already exists; use a new deployment ID")
+	} else if !os.IsNotExist(err) {
+		return "", "", "", err
+	}
+
 	isGitCompose := svc.SourceType == "git_compose" || (strings.TrimSpace(svc.GitURL) != "" && strings.TrimSpace(svc.ComposeYAML) == "")
 
 	var composeFile string
@@ -912,9 +1138,9 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 		if relPath == "" {
 			relPath = "docker-compose.yml"
 		}
-		composeFile = filepath.Join(stackDir, filepath.Clean(relPath))
-		if !strings.HasPrefix(composeFile, stackDir) {
-			return "", "", commitSHA, fmt.Errorf("invalid compose_path %q", relPath)
+		composeFile, err = composePathWithinStack(stackDir, relPath)
+		if err != nil {
+			return "", "", commitSHA, err
 		}
 		rawBytes, err := os.ReadFile(composeFile)
 		if err != nil {
@@ -1020,19 +1246,128 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 	args := []string{"compose", "-p", proj, "-f", composeFile}
 	svcForOverride := *svc
 	svcForOverride.ComposeYAML = composeContent
+	var appliedOverride string
 	if overrideYAML, ok := buildComposeOverrideYAMLWithMounts(&svcForOverride, sharedNets, composeConfigMounts); ok {
-		overrideFile := filepath.Join(composeWorkDir, "docker-compose.tinypass.yml")
-		if err := os.WriteFile(overrideFile, overrideYAML, 0o644); err == nil {
-			args = append(args, "-f", overrideFile)
+		appliedOverride = filepath.Join(composeWorkDir, "docker-compose.tinypass.yml")
+		if err := os.WriteFile(appliedOverride, overrideYAML, 0o644); err != nil {
+			return "", "", commitSHA, err
+		}
+		args = append(args, "-f", appliedOverride)
+	}
+	// Resolve Compose model and reject any implicit move of writable host binds.
+	candidateConfig, err := composeResolvedConfig(ctx, composeWorkDir, extraEnv, args)
+	if err != nil {
+		return "", "", commitSHA, err
+	}
+	existingContainers, err := e.client.ListContainers(ctx, true)
+	if err != nil {
+		return "", "", commitSHA, fmt.Errorf("cannot inspect previous Compose state: %w", err)
+	}
+	needsPrevious := svc.ContainerID != ""
+	for _, c := range existingContainers {
+		if c.Labels["com.docker.compose.project"] == proj {
+			needsPrevious = true
 		}
 	}
-	args = append(args, "up", "-d", "--remove-orphans", "--build")
-
-	logFn(fmt.Sprintf("==> Deploying Compose stack %s (shared network: %s) ...", proj, strings.Join(sharedNets, "+")))
-	if err := runStreamedCommand(ctx, composeWorkDir, extraEnv, logFn, "docker", args...); err != nil {
-		return "", "", commitSHA, fmt.Errorf("docker compose up failed: %w", err)
+	if needsPrevious {
+		previous, previousOverlay, err := deployedComposeFiles(stackRoot, svc)
+		if err != nil {
+			return "", "", commitSHA, fmt.Errorf("cannot verify previous Compose paths before redeploy: %w", err)
+		}
+		prevArgs := []string{"compose", "-p", proj, "-f", previous}
+		if previousOverlay != "" {
+			prevArgs = append(prevArgs, "-f", previousOverlay)
+		}
+		previousConfig, err := composeResolvedConfig(ctx, filepath.Dir(previous), nil, prevArgs)
+		if err != nil {
+			return "", "", commitSHA, fmt.Errorf("cannot verify prior Compose bind mounts: %w", err)
+		}
+		if err = verifyComposeWritableBinds(previousConfig, candidateConfig); err != nil {
+			return "", "", commitSHA, err
+		}
 	}
-	logFn("==> Compose stack is up")
+	rel, err := filepath.Rel(stackRoot, composeFile)
+	if err != nil {
+		return "", "", commitSHA, err
+	}
+	manifest := composeDeploymentManifest{Path: rel, CommitSHA: commitSHA, Override: appliedOverride != ""}
+	manifest.ModelHash, err = composeModelHash(ctx, composeWorkDir, extraEnv, args)
+	if err != nil {
+		return "", "", commitSHA, err
+	}
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		return "", "", commitSHA, err
+	}
+	attemptPath := filepath.Join(stackRoot, ".tinypass-attempted.json")
+	if err = os.WriteFile(attemptPath, encoded, 0o600); err != nil {
+		return "", "", commitSHA, err
+	}
+	opts.emitPhase("build")
+	buildArgs := append(append([]string{}, args...), "build")
+	if err := runStreamedCommand(ctx, composeWorkDir, extraEnv, logFn, "docker", buildArgs...); err != nil {
+		return "", "", commitSHA, fmt.Errorf("docker compose build failed: %w", err)
+	}
+	opts.emitPhase("deploy")
+	upArgs := append(append([]string{}, args...), "up", "-d", "--remove-orphans", "--no-build")
+	logFn(fmt.Sprintf("==> Deploying Compose stack %s (shared network: %s) ...", proj, strings.Join(sharedNets, "+")))
+	if err := runStreamedCommand(ctx, composeWorkDir, extraEnv, logFn, "docker", upArgs...); err != nil {
+		return proj, "compose:" + proj, commitSHA, fmt.Errorf("docker compose up failed: %w", err)
+	}
+	opts.emitPhase("healthcheck")
+	waitArgs := append(append([]string{}, args...), "up", "-d", "--no-recreate", "--no-build", "--wait", "--wait-timeout", "120")
+	if err := runStreamedCommand(ctx, composeWorkDir, extraEnv, logFn, "docker", waitArgs...); err != nil {
+		return proj, "compose:" + proj, commitSHA, fmt.Errorf("docker compose readiness failed: %w", err)
+	}
+	manifest.Images, err = e.composeImageIDs(ctx, proj)
+	if err != nil {
+		return proj, "compose:" + proj, commitSHA, err
+	}
+	encoded, err = json.Marshal(manifest)
+	if err != nil {
+		return proj, "compose:" + proj, commitSHA, err
+	}
+	// Preserve the exact applied Compose/override bytes in a separate private history
+	// directory. This is evidence for a rollback preview, not an automatic image rollback.
+	snapshotDir := filepath.Join(e.dataDir, "compose-history", svc.ID, sanitizeName(deploymentID))
+	if err := os.MkdirAll(snapshotDir, 0o700); err != nil {
+		return "", "", commitSHA, fmt.Errorf("save Compose revision: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(snapshotDir, "compose.yml"), []byte(composeContent), 0o600); err != nil {
+		return "", "", commitSHA, err
+	}
+	if appliedOverride != "" {
+		raw, err := os.ReadFile(appliedOverride)
+		if err != nil {
+			return "", "", commitSHA, err
+		}
+		if err = os.WriteFile(filepath.Join(snapshotDir, "override.yml"), raw, 0o600); err != nil {
+			return "", "", commitSHA, err
+		}
+	}
+	metadata, err := json.Marshal(manifest)
+	if err != nil {
+		return "", "", commitSHA, err
+	}
+	if err = os.WriteFile(filepath.Join(snapshotDir, "manifest.json"), metadata, 0o600); err != nil {
+		return "", "", commitSHA, err
+	}
+	if err := os.WriteFile(filepath.Join(stackRoot, ".tinypass-deployed.json"), encoded, 0o600); err != nil {
+		return proj, "compose:" + proj, commitSHA, fmt.Errorf("record applied compose files: %w", err)
+	}
+	_ = os.Remove(attemptPath)
+	logFn("==> Compose stack running/healthy (configured healthchecks)")
+	if tasks, err := e.ListServiceTasks(ctx, svc); err == nil {
+		for _, t := range tasks {
+			logFn(fmt.Sprintf("==> Compose sub-service %s state=%s health=%s", t.SubService, t.State, t.Health))
+		}
+	}
+
+	if opts.OnContainerReady != nil {
+		if err := opts.OnContainerReady(proj); err != nil {
+			return proj, "compose:" + proj, commitSHA, fmt.Errorf("entry route synchronization failed: %w", err)
+		}
+	}
 	return proj, "compose:" + proj, commitSHA, nil
 }
 
@@ -1231,23 +1566,53 @@ func (e *Executor) ServiceAction(ctx context.Context, svc *store.Service, action
 func (e *Executor) ServiceActionWithAuth(ctx context.Context, svc *store.Service, action string, auth *RegistryAuth) error {
 	if svc.Type == "compose" {
 		stackDir := filepath.Join(e.dataDir, "stacks", svc.ID)
-		composeFile := filepath.Join(stackDir, "docker-compose.yml")
-		proj := composeProjectName(svc)
-		noop := func(string) {}
+		manifestName := ".tinypass-deployed.json"
+		if action == "remove" {
+			if _, err := os.Stat(filepath.Join(stackDir, ".tinypass-attempted.json")); err == nil {
+				manifestName = ".tinypass-attempted.json"
+			}
+		}
+		composeFile, overlay, err := composeFilesForManifest(stackDir, svc, manifestName)
+		if err != nil {
+			return err
+		}
+		args := []string{"compose", "-p", composeProjectName(svc), "-f", composeFile}
+		if overlay != "" {
+			args = append(args, "-f", overlay)
+		}
 		switch action {
-		case "start":
-			return runStreamedCommand(ctx, stackDir, nil, noop, "docker", "compose", "-p", proj, "-f", composeFile, "start")
-		case "stop":
-			return runStreamedCommand(ctx, stackDir, nil, noop, "docker", "compose", "-p", proj, "-f", composeFile, "stop")
-		case "restart":
-			return runStreamedCommand(ctx, stackDir, nil, noop, "docker", "compose", "-p", proj, "-f", composeFile, "restart")
+		case "start", "stop", "restart":
+			args = append(args, action)
 		case "remove":
-			_ = runStreamedCommand(ctx, stackDir, nil, noop, "docker", "compose", "-p", proj, "-f", composeFile, "down", "--remove-orphans")
-			_ = os.RemoveAll(stackDir)
-			return nil
+			args = append(args, "down", "--remove-orphans")
 		default:
 			return fmt.Errorf("unsupported action %q", action)
 		}
+		if err := runStreamedCommand(ctx, filepath.Dir(composeFile), nil, func(string) {}, "docker", args...); err != nil {
+			return err
+		}
+		if action == "remove" {
+			containers, err := e.client.ListContainers(ctx, true)
+			if err != nil {
+				return err
+			}
+			for _, c := range containers {
+				if c.Labels["com.docker.compose.project"] == composeProjectName(svc) {
+					return fmt.Errorf("compose stack still has containers; cleanup pending")
+				}
+			}
+			// Preserve checkout and data: relative bind mounts may contain user state.
+			return nil
+		}
+		if action == "start" || action == "restart" {
+			waitArgs := []string{"compose", "-p", composeProjectName(svc), "-f", composeFile}
+			if overlay != "" {
+				waitArgs = append(waitArgs, "-f", overlay)
+			}
+			waitArgs = append(waitArgs, "up", "-d", "--no-recreate", "--no-build", "--wait", "--wait-timeout", "120")
+			return runStreamedCommand(ctx, filepath.Dir(composeFile), nil, func(string) {}, "docker", waitArgs...)
+		}
+		return nil
 	}
 
 	swarmName := ContainerNameForService(svc)
@@ -1265,14 +1630,153 @@ func (e *Executor) ServiceActionWithAuth(ctx context.Context, svc *store.Service
 	case "scale":
 		return e.client.ScaleSwarmServiceWithAuth(ctx, swarmName, svc.Replicas, auth)
 	case "remove":
-		err := e.client.RemoveSwarmService(ctx, swarmName)
-		// Also clean up any legacy standalone container if present
-		_ = e.client.RemoveContainer(ctx, swarmName, true)
-		_ = os.RemoveAll(filepath.Join(e.dataDir, "files", svc.ID))
-		return err
+		if err := e.client.RemoveSwarmService(ctx, swarmName); err != nil && !dockerNotFound(err) {
+			return err
+		}
+		if err := e.client.RemoveContainer(ctx, swarmName, true); err != nil && !dockerNotFound(err) {
+			return err
+		}
+		// Wait for remote confirmation before deleting local generated bind files.
+		if _, err := e.client.InspectSwarmService(ctx, swarmName); err == nil {
+			return fmt.Errorf("swarm service deletion not yet confirmed")
+		} else if !dockerNotFound(err) {
+			return err
+		}
+		if _, err := e.client.InspectContainer(ctx, swarmName); err == nil {
+			return fmt.Errorf("container deletion not yet confirmed")
+		} else if !dockerNotFound(err) {
+			return err
+		}
+		// Generated files and local data remain available for recovery.
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported action %q", action)
 	}
+}
+
+func dockerNotFound(err error) bool { return err != nil && strings.Contains(err.Error(), "(404):") }
+
+type composeResolved struct {
+	Services map[string]struct {
+		Volumes []struct {
+			Type, Source, Target string
+			ReadOnly             bool `json:"read_only"`
+		}
+	} `json:"services"`
+}
+
+func composeResolvedConfig(ctx context.Context, dir string, extraEnv, baseArgs []string) (composeResolved, error) {
+	var config composeResolved
+	args := append(append([]string{}, baseArgs...), "config", "--format", "json")
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), extraEnv...)
+	// Output may contain runtime secrets; parse in memory, never log the contents.
+	raw, err := cmd.Output()
+	if err != nil {
+		return config, fmt.Errorf("cannot resolve Compose config: %w", err)
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		return config, fmt.Errorf("cannot parse Compose config")
+	}
+	return config, nil
+}
+func verifyComposeWritableBinds(old, next composeResolved) error {
+	previous := map[string]string{}
+	for name, svc := range old.Services {
+		for _, v := range svc.Volumes {
+			if (v.Type == "bind" || v.Type == "volume") && !v.ReadOnly {
+				previous[name+"\x00"+v.Target] = v.Source
+			}
+		}
+	}
+	for name, svc := range next.Services {
+		for _, v := range svc.Volumes {
+			if (v.Type != "bind" && v.Type != "volume") || v.ReadOnly {
+				continue
+			}
+			if source, ok := previous[name+"\x00"+v.Target]; ok && filepath.Clean(source) != filepath.Clean(v.Source) {
+				return fmt.Errorf("Compose service %q writable bind target %q would move to another host path; migrate/restore explicitly before redeploy", name, v.Target)
+			}
+		}
+	}
+	return nil
+}
+
+type composeDeploymentManifest struct {
+	Path         string
+	CommitSHA    string
+	Override     bool
+	OverridePath string
+	ModelHash    string
+	Images       map[string]string
+}
+
+func composePathWithinStack(stackDir, rel string) (string, error) {
+	if filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
+		return "", fmt.Errorf("invalid compose path %q", rel)
+	}
+	full := filepath.Join(stackDir, rel)
+	relative, err := filepath.Rel(stackDir, full)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("compose path outside stack")
+	}
+	real, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(stackDir)
+	if err != nil {
+		return "", err
+	}
+	relative, err = filepath.Rel(root, real)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("compose symlink outside stack")
+	}
+	return full, nil
+}
+func deployedComposeFiles(stackDir string, svc *store.Service) (string, string, error) {
+	return composeFilesForManifest(stackDir, svc, ".tinypass-deployed.json")
+}
+func composeFilesForManifest(stackDir string, svc *store.Service, manifestName string) (string, string, error) {
+	manifest := composeDeploymentManifest{Path: "docker-compose.yml"}
+	raw, err := os.ReadFile(filepath.Join(stackDir, manifestName))
+	if err == nil {
+		if err = json.Unmarshal(raw, &manifest); err != nil {
+			return "", "", err
+		}
+	} else if os.IsNotExist(err) {
+		if svc.SourceType == "git_compose" || (svc.GitURL != "" && svc.ComposeYAML == "") {
+			if strings.TrimSpace(svc.ComposePath) != "" {
+				manifest.Path = strings.TrimSpace(svc.ComposePath)
+			}
+		}
+		manifest.Override = true // legacy deployed stacks may have an override
+	} else {
+		return "", "", err
+	}
+	f, err := composePathWithinStack(stackDir, manifest.Path)
+	if err != nil {
+		return "", "", err
+	}
+	var overlay string
+	if manifest.Override {
+		candidate := filepath.Join(filepath.Dir(f), "docker-compose.tinypass.yml")
+		if manifest.OverridePath != "" {
+			candidate = filepath.Join(stackDir, manifest.OverridePath)
+		}
+		if _, err = os.Stat(candidate); err == nil {
+			rel, _ := filepath.Rel(stackDir, candidate)
+			overlay, err = composePathWithinStack(stackDir, rel)
+			if err != nil {
+				return "", "", err
+			}
+		} else if !os.IsNotExist(err) || raw != nil {
+			return "", "", err
+		}
+	}
+	return f, overlay, nil
 }
 
 // ResolveServiceUpstream finds a routable upstream http://ip:port for a Swarm Service or Compose sub-service.

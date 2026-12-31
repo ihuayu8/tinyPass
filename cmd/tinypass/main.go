@@ -32,6 +32,23 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == docker.ManagerRepairCommand {
 		os.Exit(docker.RunManagerRepairHelper(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && (os.Args[1] == "inspect-platform" || os.Args[1] == "restore-platform") {
+		expected := 3
+		if os.Args[1] == "restore-platform" {
+			expected = 4
+		}
+		if len(os.Args) != expected {
+			_, _ = os.Stderr.WriteString("usage: inspect-platform ARCHIVE | restore-platform ARCHIVE NEW_DATA_DIR\n")
+			os.Exit(2)
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		if err := backup.RunOfflinePlatformRestore(ctx, os.Args[2:]); err != nil {
+			_, _ = os.Stderr.WriteString(err.Error() + "\n")
+			os.Exit(1)
+		}
+		return
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := config.Load()
@@ -113,6 +130,7 @@ func main() {
 	deployQueue.Start(ctx)
 
 	backupSvc := backup.NewService(st, dockerExec, cfg.DataDir, logger)
+	backupSvc.SetPlatformSecretKey(cfg.SecretKey)
 	backupSvc.SetVolumeRunner(nodeHub, cfg.AgentImage)
 	backupSvc.SetNotifyHook(notifySvc.DispatchEvent)
 	backupSvc.Start(ctx)

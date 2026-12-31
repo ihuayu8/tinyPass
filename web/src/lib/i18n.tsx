@@ -1078,6 +1078,11 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   const t = (key: TranslationKey): string => translations[lang][key] ?? key
 
   const statusLabel = (status: string): string => {
+    if(status==='route_error') return lang==='zh'?'入口未就绪':'Route pending'
+    if (status==='pending_cleanup') return lang==='zh'?'待清理':'Cleanup pending'
+    if (status==='reconciling') return lang==='zh'?'待核实':'Reconciling'
+    if (status==='interrupted') return lang==='zh'?'中断待核实':'Interrupted'
+
     const map: Record<string, TranslationKey> = {
       online: 'common.online',
       offline: 'common.offline',

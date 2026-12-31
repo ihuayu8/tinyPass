@@ -297,24 +297,51 @@ func (s *Server) handleRunBackupNow(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	rec, err := s.store.GetBackupRecordByID(r.Context(), chi.URLParam(r, "id"))
-	if errors.Is(err, store.ErrNotFound) {
+	if err != nil {
 		writeErr(w, http.StatusNotFound, "backup record not found")
 		return
 	}
 	sv, err := s.store.GetServiceByID(r.Context(), rec.ServiceID)
-	if err == nil && !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "source service not found")
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
 		writeErr(w, http.StatusForbidden, "write permission required")
 		return
 	}
-	if err := s.backup.RestoreBackup(r.Context(), rec.ID); err != nil {
+	var req struct {
+		TargetServiceID string `json:"target_service_id"`
+		AllowInPlace    bool   `json:"allow_in_place"`
+	}
+	if r.ContentLength != 0 {
+		if err = decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid restore request")
+			return
+		}
+	}
+	if sv.Type == "database" {
+		if !backup.SupportsDatabaseRestore(sv.DBEngine) {
+			writeErr(w, http.StatusBadRequest, "online restore is not supported for this engine; download for offline recovery")
+			return
+		}
+		if req.TargetServiceID == "" && !req.AllowInPlace {
+			writeErr(w, http.StatusBadRequest, "select a new empty database or explicitly confirm in-place restore")
+			return
+		}
+	}
+	if req.TargetServiceID != "" {
+		target, err := s.store.GetServiceByID(r.Context(), req.TargetServiceID)
+		if err != nil || target.ProjectID != sv.ProjectID || !s.auth.CanWriteProject(r.Context(), u, target.ProjectID) {
+			writeErr(w, http.StatusForbidden, "target service is not available")
+			return
+		}
+	}
+	if err = s.backup.RestoreBackupTo(r.Context(), rec.ID, req.TargetServiceID); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	detail := map[string]any{"record_id": rec.ID, "filename": rec.Filename}
-	if sv != nil {
-		detail["name"] = sv.Name
-	}
-	s.audit(r, "backup.restore", "service", rec.ServiceID, detail)
+	s.audit(r, "backup.restore", "service", rec.ServiceID, map[string]any{"record_id": rec.ID, "filename": rec.Filename, "name": sv.Name, "target_service_id": req.TargetServiceID})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 }
 
@@ -386,16 +413,18 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req struct {
-		TemplateID    string              `json:"template_id"`
-		ProjectID     string              `json:"project_id"`
-		EnvironmentID string              `json:"environment_id"`
-		NodeID        string              `json:"node_id"`
-		ServiceName   string              `json:"service_name"`
-		DomainHost    string              `json:"domain_host"`
-		SkipDNSCheck  bool                `json:"skip_dns_check"`
-		HTTPSEnable   bool                `json:"https_enabled"`
-		EnvValues     map[string]string   `json:"env_values"`
-		CustomTpl     *templates.Template `json:"custom_template,omitempty"`
+		TemplateID     string              `json:"template_id"`
+		ProjectID      string              `json:"project_id"`
+		EnvironmentID  string              `json:"environment_id"`
+		TemplateSource string              `json:"template_source"`
+		ConfirmChange  bool                `json:"confirm_change"`
+		NodeID         string              `json:"node_id"`
+		ServiceName    string              `json:"service_name"`
+		DomainHost     string              `json:"domain_host"`
+		SkipDNSCheck   bool                `json:"skip_dns_check"`
+		HTTPSEnable    bool                `json:"https_enabled"`
+		EnvValues      map[string]string   `json:"env_values"`
+		CustomTpl      *templates.Template `json:"custom_template,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -418,8 +447,14 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if tpl == nil {
-		writeErr(w, http.StatusNotFound, "template not found")
+	if tpl == nil || (req.TemplateID != "" && tpl.ID != req.TemplateID) {
+		writeErr(w, http.StatusNotFound, "template not found or ID mismatch")
+		return
+	}
+	req.EnvironmentID = strings.TrimSpace(req.EnvironmentID)
+	nodeID := strings.TrimSpace(req.NodeID)
+	if req.EnvironmentID == "" || nodeID == "" || !req.ConfirmChange {
+		writeErr(w, http.StatusBadRequest, "explicit environment, node and change confirmation required")
 		return
 	}
 	env, err := s.resolveProjectEnvironment(r.Context(), req.ProjectID, req.EnvironmentID)
@@ -427,14 +462,10 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "project environment not found")
 		return
 	}
-	nodeID := req.NodeID
-	if nodeID == "" {
-		nid, err := s.resolveDefaultNodeID(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		nodeID = nid
+	node, err := s.store.GetNodeByID(r.Context(), nodeID)
+	if err != nil || !node.DockerAvailable || len(store.FilterVisibleNodes([]store.Node{*node})) == 0 {
+		writeErr(w, http.StatusBadRequest, "target node is not available for deployment")
+		return
 	}
 
 	req.DomainHost = strings.TrimSpace(req.DomainHost)
@@ -466,7 +497,12 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	svcID := store.NewID()
+	for i := range vols {
+		vols[i].Source = "tp-" + strings.ToLower(svcID) + "-" + vols[i].Source
+	}
 	svc := &store.Service{
+		ID:            svcID,
 		ProjectID:     req.ProjectID,
 		EnvironmentID: env.ID,
 		NodeID:        nodeID,
@@ -510,7 +546,7 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	s.audit(r, "template.deploy", "service", svc.ID, map[string]any{"template": tpl.ID, "name": svc.Name, "skip_dns_check": req.SkipDNSCheck})
+	s.audit(r, "template.deploy", "service", svc.ID, map[string]any{"template": tpl.ID, "name": svc.Name, "skip_dns_check": req.SkipDNSCheck, "project_id": req.ProjectID, "environment_id": env.ID, "node_id": nodeID, "template_source": templates.SafeSource(req.TemplateSource, *tpl), "template_revision": templates.Revision(*tpl), "confirmed": req.ConfirmChange, "changed_env_keys": templates.ChangedEnvKeys(*tpl, req.EnvValues), "deployment_id": dep.ID})
 	writeJSON(w, http.StatusCreated, map[string]any{"service": svc, "deployment": dep})
 }
 
@@ -739,7 +775,17 @@ func (s *Server) handleDownloadPlatformSnapshot(w http.ResponseWriter, r *http.R
 
 	filename := fmt.Sprintf("tinypass-platform-backup-%s.tar.gz", time.Now().UTC().Format("20060102-150405"))
 	archivePath := filepath.Join(tmpDir, filename)
-	if _, err := s.backup.CreatePlatformArchive(r.Context(), archivePath, s.version, s.cfg.DBDSN, true); err != nil {
+	filesOnly := r.URL.Query().Get("mode") == "files_only"
+	if filesOnly {
+		filename = "tinypass-files-" + time.Now().UTC().Format("20060102-150405") + ".tar.gz"
+		archivePath = filepath.Join(tmpDir, filename)
+	}
+	if filesOnly {
+		_, err = s.backup.CreatePlatformFilesArchive(r.Context(), archivePath, s.version, true)
+	} else {
+		_, err = s.backup.CreatePlatformArchive(r.Context(), archivePath, s.version, s.cfg.DBDSN, true)
+	}
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}

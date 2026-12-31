@@ -40,12 +40,12 @@ import { formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, StatusDot } from '@/components/ui/primitives'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/overlays'
-import { ContainerTerminal } from '@/components/ContainerTerminal'
+const ContainerTerminal = React.lazy(() => import('@/components/ContainerTerminal').then(m => ({ default: m.ContainerTerminal })))
 import { DatabaseBackupsPanel } from '@/components/DatabaseBackupsPanel'
 import { DomainLink } from '@/components/ServiceLinks'
 import { ServiceOverviewTab } from '@/components/ServiceOverviewTab'
 import { ServiceLogsTab } from '@/components/ServiceLogsTab'
-import { ServiceMonitoringTab } from '@/components/ServiceMonitoringTab'
+const ServiceMonitoringTab = React.lazy(() => import('@/components/ServiceMonitoringTab').then(m => ({ default: m.ServiceMonitoringTab })))
 import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
 import { ServiceConfigTab } from '@/components/ServiceConfigTab'
 import { ServiceCronJobsPanel } from '@/components/ServiceCronJobsPanel'
@@ -170,10 +170,26 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
     }
   }
 
-  const handleRollback = async (deploymentId?: string) => {
-    if (!confirm(lang === 'zh' ? '确定回滚到该历史镜像版本？' : 'Roll back to this historical image?')) return
+  const handlePromote = async () => {
+    if (!svc) return
     try {
-      const dep = await api.rollbackService(id, deploymentId)
+      const others=(await api.listServices({project_id:svc.project_id})).filter(s=>s.type==='app'&&s.environment_id!==svc.environment_id)
+      const choices=(await Promise.all(others.map(async s=>(await api.listServiceDeployments(s.id)).filter(d=>d.status==='success'&&d.image_tag.includes('@sha256:')).map(d=>({s,d}))))).flat()
+      if (!choices.length) {toast.error(lang==='zh'?'其他环境没有可推广的镜像摘要发布':'No immutable image release in another environment');return}
+      const response=prompt((lang==='zh'?'请选择来源发布编号，目标环境保持自身配置：':'Select a source release. Target retains own configuration:')+'\n'+choices.map((x,i)=>`${i+1}. ${x.s.name} (${x.s.environment_id}) ${x.d.image_tag}`).join('\n'))
+      if(response===null)return
+      const pick=choices[Number(response)-1];if(!pick)return
+      if(!confirm(`${lang==='zh'?'将此镜像推广到当前环境？':'Promote image to current environment?'}\n${pick.d.image_tag}`))return
+      const dep=await api.promoteService(id,pick.d.id);setActiveDepId(dep.id);setTab('deployments');await loadAll()
+    }catch(err:any){toast.error(err?.message||'Promotion failed')}
+  }
+
+  const handleRollback = async (deploymentId?: string) => {
+    try {
+      const preview = await api.previewRollback(id, deploymentId)
+      const detail = `${preview.image_ref}\n${preview.commit_sha || ''}\n${(preview.changed_fields || []).join(', ')}\n${preview.immutable_digest ? '' : 'Historical local images must still exist. Missing images or changed stack inputs stop rollback.\n'}`
+      if (!confirm(`${lang === 'zh' ? '确认回退以下历史发布？数据库数据不会回退。' : 'Roll back this historical release? Database data is not rolled back.'}\n${detail}`)) return
+      const dep = await api.rollbackService(id, preview.deployment_id)
       toast.success(lang === 'zh' ? '已触发 Swarm 零停机回滚' : 'Swarm rollback triggered')
       setActiveDepId(dep.id)
       setTab('deployments')
@@ -193,10 +209,10 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
     }
   }
 
-  const handleDeleteService = async () => {
-    if (!svc || !confirm(`${t('svc.confirmDelete')} (${svc.name})`)) return
+  const handleDeleteService = async (detach = false) => {
+    if (!svc || !confirm(detach ? (lang === 'zh' ? '仅解除纳管：远端容器与数据将保留，确定继续？' : 'Detach only? Remote workloads and data will remain.') : `${t('svc.confirmDelete')} (${svc.name})`)) return
     try {
-      await api.deleteService(svc.id)
+      await api.deleteService(svc.id, detach)
       toast.success(lang === 'zh' ? '服务已删除' : 'Service deleted')
       navigate(`/projects/${svc.project_id}`)
     } catch (err: any) {
@@ -223,6 +239,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
 
   return (
     <div className="space-y-6">
+      {svc.status === 'pending_cleanup' && <div className="rounded-md border p-3 text-sm text-amber-600 flex flex-wrap items-center gap-2">{lang === 'zh' ? '待清理：远端移除未确认，将在节点在线后重试。' : 'Cleanup pending: remote removal unconfirmed; retries when node is online.'}<Button variant="outline" size="sm" onClick={() => handleDeleteService()}>{lang === 'zh' ? '重试' : 'Retry'}</Button><Button variant="outline" size="sm" onClick={() => handleDeleteService(true)}>{lang === 'zh' ? '仅解除纳管' : 'Detach only'}</Button></div>}
       {/* Top Service Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1.5">
@@ -293,7 +310,8 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <Button size="sm" onClick={handleDeploy}>
             <Rocket className="h-3.5 w-3.5" /> {t('project.deploy')}
           </Button>
-          {svc.type === 'app' && (
+          {svc.type==='app'&&<Button size="sm" variant="outline" onClick={handlePromote}>{lang==='zh'?'推广其他环境镜像':'Promote image'}</Button>}
+          {(svc.type === 'app'||svc.type==='compose') && (
             <Button size="sm" variant="outline" onClick={() => handleRollback()}>
               <RotateCcw className="h-3.5 w-3.5" /> {lang === 'zh' ? '回滚' : 'Rollback'}
             </Button>
@@ -307,7 +325,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <Button size="sm" variant="outline" onClick={() => handleAction('stop')}>
             <Square className="h-3.5 w-3.5" /> {t('svc.stop')}
           </Button>
-          <Button size="icon" variant="ghost" className="text-rose-400" onClick={handleDeleteService}>
+          <Button size="icon" variant="ghost" className="text-rose-400" onClick={() => handleDeleteService() }>
             <Trash2 className="h-4 w-4" />
           </Button>
         </div>
@@ -385,14 +403,14 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
         </TabsContent>
 
         <TabsContent value="monitoring">
-          <ServiceMonitoringTab
+          <React.Suspense fallback={<div className="p-4 text-xs text-muted-foreground">Loading…</div>}><ServiceMonitoringTab
             serviceId={svc.id}
             memLimitMB={svc.mem_limit_mb}
             liveContainer={latestContainer}
             liveApp={liveAppMetric}
             wsConnected={wsStatus === 'connected'}
             onLatestContainer={setLatestContainer}
-          />
+          /></React.Suspense>
         </TabsContent>
 
         <TabsContent value="deployments">
@@ -436,7 +454,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
                               <Square className="h-2.5 w-2.5" /> {lang === 'zh' ? '取消' : 'Cancel'}
                             </Button>
                           )}
-                          {svc.type === 'app' && d.status === 'success' && d.image_tag && d.id !== svc.current_deployment_id && (
+                          {(svc.type === 'app'||svc.type==='compose') && d.status === 'success' && d.image_tag && d.id !== svc.current_deployment_id && (
                             <Button
                               size="sm"
                               variant="ghost"
@@ -451,6 +469,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
                           )}
                           <Badge variant={d.status === 'success' ? 'success' : d.status === 'failed' ? 'destructive' : 'warning'}>
                             {statusLabel(d.status)}
+                            {d.phase && d.phase !== 'completed' && d.phase !== 'queued' && <span className="ml-1 opacity-80">· {lang === 'zh' ? ({prepare:'准备',build:'构建',deploy:'启动',healthcheck:'健康检查',route:'入口路由'} as Record<string,string>)[d.phase] ?? d.phase : d.phase}</span>}
                           </Badge>
                         </div>
                       </div>
@@ -509,7 +528,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <ContainerTerminal serviceId={svc.id} isCompose={svc.type === 'compose'} />
+              <React.Suspense fallback={<div className="p-4 text-xs text-muted-foreground">Loading…</div>}><ContainerTerminal serviceId={svc.id} isCompose={svc.type === 'compose'} /></React.Suspense>
             </CardContent>
           </Card>
         </TabsContent>

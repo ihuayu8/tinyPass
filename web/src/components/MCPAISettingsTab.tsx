@@ -109,6 +109,7 @@ export function MCPAISettingsTab({ user }: { user: User }) {
     try {
       const res = await api.createToken({ name: `mcp-client-${new Date().toISOString().slice(0, 10)}` })
       setGeneratedToken(res.plaintext)
+      toast.info(lang === 'zh' ? '默认只读状态检查；如需发布等权限，请在用户页创建服务级令牌' : 'Read-only inspection token. For deployment or other permissions, create a service-scoped token on the Users page.')
       toast.success(lang === 'zh' ? '已生成专用 MCP API Token（请及时复制保存）' : 'MCP API token created')
     } catch (err: any) {
       toast.error(err?.message || 'Failed to create token')

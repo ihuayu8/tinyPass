@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/tinypass/tinypass/internal/auth"
@@ -129,14 +130,26 @@ func TestMCPStreamableHTTPLifecycle(t *testing.T) {
 		t.Fatalf("get_monitoring_metrics control_plane failed: %s", rec.Body.String())
 	}
 
-	// 3. tools/call create_project & list_projects
+	// 3. Deny an unconfirmed mutation before touching project state.
+	rec, out = callRPC(map[string]any{
+		"jsonrpc": "2.0", "id": 30, "method": "tools/call",
+		"params": map[string]any{"name": "create_project", "arguments": map[string]any{"name": "must-not-create"}},
+	})
+	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != true || !strings.Contains(rec.Body.String(), "explicit change confirmation required") {
+		t.Fatalf("expected confirmation rejection: %s", rec.Body.String())
+	}
+	projects, err := st.ListProjectsForUser(ctx, owner.ID, owner.GlobalRole)
+	if err != nil || len(projects) != 0 {
+		t.Fatalf("unconfirmed call changed persisted state: projects=%v err=%v", projects, err)
+	}
+	// Confirmed create_project & list_projects
 	rec, out = callRPC(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      3,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "create_project",
-			"arguments": map[string]any{"name": "ai-ops-demo", "description": "Created via MCP"},
+			"arguments": map[string]any{"name": "ai-ops-demo", "description": "Created via MCP", "confirm_change": true},
 		},
 	})
 	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != false {
@@ -150,7 +163,7 @@ func TestMCPStreamableHTTPLifecycle(t *testing.T) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "create_project",
-			"arguments": map[string]any{},
+			"arguments": map[string]any{"confirm_change": true},
 		},
 	})
 	if rec.Code != http.StatusOK || out["result"].(map[string]any)["isError"] != true {
@@ -170,8 +183,8 @@ func TestMCPStreamableHTTPLifecycle(t *testing.T) {
 		t.Fatalf("list_audit_logs failed: %s", rec.Body.String())
 	}
 	auditPage, err := st.QueryAuditLogs(ctx, store.AuditLogFilter{Source: "mcp"})
-	if err != nil || auditPage.Total != 2 {
-		t.Fatalf("expected 2 mcp audit entries (1 success + 1 failed), got total=%d err=%v", auditPage.Total, err)
+	if err != nil || auditPage.Total != 3 {
+		t.Fatalf("expected 3 mcp audit entries (1 success + 2 failed), got total=%d err=%v", auditPage.Total, err)
 	}
 
 	// 4. resources/read tinypass://overview

@@ -318,6 +318,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
 			node_id TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'queued',
+			phase TEXT NOT NULL DEFAULT '',
 			trigger_type TEXT NOT NULL DEFAULT 'manual',
 			triggered_by TEXT NOT NULL DEFAULT '',
 			image_tag TEXT NOT NULL DEFAULT '',
@@ -328,6 +329,18 @@ func (s *Store) migrate(ctx context.Context) error {
 			finished_at BIGINT NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_deployments_service ON deployments(service_id, started_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS deployment_snapshots (deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE, snapshot_enc TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS deployment_jobs (
+			deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE,
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			override_image TEXT NOT NULL DEFAULT '', snapshot_id TEXT NOT NULL DEFAULT '', source_sha TEXT NOT NULL DEFAULT '',
+			prior_status TEXT NOT NULL, prior_container TEXT NOT NULL, prior_deployment TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS environment_service_shares (
+			environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			PRIMARY KEY(environment_id,service_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS domains (
 			id TEXT PRIMARY KEY,
 			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -651,6 +664,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		col   string
 		def   string
 	}{
+		{"deployments", "phase", "TEXT NOT NULL DEFAULT ''"},
 		{"services", "registry_id", "TEXT NOT NULL DEFAULT ''"},
 		{"services", "webhook_token", "TEXT NOT NULL DEFAULT ''"},
 		{"services", "auto_deploy", "BOOLEAN NOT NULL DEFAULT FALSE"},

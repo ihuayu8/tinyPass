@@ -121,7 +121,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
   const [configRefsDirty, setConfigRefsDirty] = useState(false)
   const [cmLoading, setCmLoading] = useState(false)
   const [newRefCMId, setNewRefCMId] = useState('')
-  const [newRefMountType, setNewRefMountType] = useState<'file' | 'env_from'>('file')
+  const [newRefMountType, setNewRefMountType] = useState<'file' | 'env_from' | 'build_secret'>('file')
   const [newRefSubKey, setNewRefSubKey] = useState('__all__')
   const [newRefMountPath, setNewRefMountPath] = useState('/etc/app/config')
   const [newRefFileMode, setNewRefFileMode] = useState('0644')
@@ -229,6 +229,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
         return
       }
     }
+    if(newRefMountType==='build_secret' && (selectedCM.kind!=='secret'||newRefSubKey==='__all__'||!/^[a-zA-Z0-9_.-]{1,64}$/.test(newRefMountPath.trim()))){toast.error('Select one Secret key and a valid BuildKit secret ID');return}
     const refItem: ServiceConfigRef = {
       config_map_id: selectedCM.id,
       config_map_name: selectedCM.name,
@@ -236,8 +237,8 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
       config_map_scope: selectedCM.scope,
       current_version: selectedCM.current_version,
       mount_type: newRefMountType,
-      sub_key: newRefMountType === 'file' && newRefSubKey !== '__all__' ? newRefSubKey : '',
-      mount_path: newRefMountType === 'file' ? newRefMountPath.trim() : '',
+      sub_key: newRefMountType !== 'env_from' && newRefSubKey !== '__all__' ? newRefSubKey : '',
+      mount_path: newRefMountType !== 'env_from' ? newRefMountPath.trim() : '',
       file_mode: newRefFileMode.trim() || (selectedCM.kind === 'secret' ? '0600' : '0644'),
       env_prefix: newRefMountType === 'env_from' ? newRefEnvPrefix.trim() : '',
       target_sub_service: svc.type === 'compose' ? newRefSubService.trim() : '',
@@ -935,17 +936,17 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
 
                           <div className="space-y-1">
                             <Label>{lang === 'zh' ? '消费模式' : 'Consumption Mode'}</Label>
-                            <Select value={newRefMountType} onValueChange={(v) => setNewRefMountType(v as 'file' | 'env_from')}>
+                            <Select value={newRefMountType} onValueChange={(v) => setNewRefMountType(v as 'file' | 'env_from' | 'build_secret')}>
                               <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="file">{lang === 'zh' ? '文件 / 目录只读挂载 (Swarm Config/Secret)' : 'File / Directory Mount'}</SelectItem>
-                                <SelectItem value="env_from">{lang === 'zh' ? '整包注入环境变量 (envFrom)' : 'Inject as Environment Variables (envFrom)'}</SelectItem>
+                                <SelectItem value="env_from">{lang === 'zh' ? '整包注入环境变量 (envFrom)' : 'Inject as Environment Variables (envFrom)'}</SelectItem>{selectedCM?.kind==='secret' && svc.source_type==='git' && svc.type!=='compose' && <SelectItem value="build_secret">BuildKit Secret (build only)</SelectItem>}
                               </SelectContent>
                             </Select>
                           </div>
                         </div>
 
-                        {newRefMountType === 'file' ? (
+                        {newRefMountType === 'build_secret' ? <div className="grid grid-cols-2 gap-2"><div><Label>Secret key</Label><Select value={newRefSubKey} onValueChange={setNewRefSubKey}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{(selectedCM?.keys||[]).map(k=><SelectItem key={k} value={k}>{k}</SelectItem>)}</SelectContent></Select></div><div><Label>BuildKit secret ID</Label><Input value={newRefMountPath} onChange={e=>setNewRefMountPath(e.target.value)} placeholder="npm_token" /><p className="text-xs text-muted-foreground">RUN --mount=type=secret,id=npm_token</p></div></div> : newRefMountType === 'file' ? (
                           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
                             <div className="sm:col-span-4 space-y-1">
                               <Label>{lang === 'zh' ? '挂载范围 (Key)' : 'Key Selection'}</Label>

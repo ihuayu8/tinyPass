@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tinypass/tinypass/internal/auth"
+	"github.com/tinypass/tinypass/internal/backup"
 	"github.com/tinypass/tinypass/internal/store"
 )
 
@@ -277,6 +278,15 @@ func (s *Server) handleRestorePlatformBackupRecord(w http.ResponseWriter, r *htt
 	defer s.platformBackup.finish()
 
 	id := chi.URLParam(r, "id")
+	if r.URL.Query().Get("inspect") == "1" {
+		m, err := s.backup.InspectPlatformBackup(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, m)
+		return
+	}
 	res, err := s.backup.RestorePlatformBackup(r.Context(), s.version, s.cfg.DBDSN, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "platform backup not found")
@@ -331,6 +341,15 @@ func (s *Server) handleRestorePlatformBackupUpload(w http.ResponseWriter, r *htt
 	}
 	_ = tmpFile.Close()
 
+	if r.URL.Query().Get("inspect") == "1" {
+		m, err := backup.InspectPlatformArchive(tmpPath)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, m)
+		return
+	}
 	res, err := s.backup.RestorePlatformArchive(r.Context(), s.version, s.cfg.DBDSN, tmpPath)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

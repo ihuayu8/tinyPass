@@ -79,6 +79,9 @@ export function ProjectDetailPage() {
   const [envNameInput, setEnvNameInput] = useState('')
   const [cloneFromEnvId, setCloneFromEnvId] = useState('__none__')
   const [cloneServicesFlag, setCloneServicesFlag] = useState(false)
+  const [confirmHostBinds, setConfirmHostBinds] = useState(false)
+  const [confirmSharedConfig, setConfirmSharedConfig] = useState(false)
+  const [shareServiceIds, setShareServiceIds] = useState<string[]>([])
   const [sharedEnvDraft, setSharedEnvDraft] = useState('')
   const [savingEnv, setSavingEnv] = useState(false)
 
@@ -183,12 +186,16 @@ export function ProjectDetailPage() {
     setEnvNameInput('')
     setCloneFromEnvId(currentEnv?.id ?? '__none__')
     setCloneServicesFlag(false)
+    setConfirmHostBinds(false)
+    setConfirmSharedConfig(false)
+    setShareServiceIds([])
     setEnvModalOpen(true)
   }
 
   const openEditEnv = (env: Environment) => {
     setEditingEnv(env)
     setEnvNameInput(env.name)
+    setShareServiceIds(env.shared_service_ids ?? [])
     setEnvModalOpen(true)
   }
 
@@ -198,13 +205,17 @@ export function ProjectDetailPage() {
     setSavingEnv(true)
     try {
       if (editingEnv) {
-        await api.updateEnvironment(id, editingEnv.id, { name: envNameInput.trim() })
+        const changed = JSON.stringify([...shareServiceIds].sort()) !== JSON.stringify([...(editingEnv.shared_service_ids ?? [])].sort())
+        if (changed && shareServiceIds.length && !window.confirm(lang === 'zh' ? '确认开启所选跨环境服务共享？这会允许读取对应连接配置。' : 'Enable selected cross-environment service configuration references?')) return
+        await api.updateEnvironment(id, editingEnv.id, { name: envNameInput.trim(), ...(changed ? {shared_service_ids: shareServiceIds, confirm_service_sharing: true} : {}) })
         toast.success(lang === 'zh' ? '环境名称已更新' : 'Environment renamed')
       } else {
         const res = await api.createEnvironment(id, {
           name: envNameInput.trim(),
           clone_from_env_id: cloneFromEnvId === '__none__' ? '' : cloneFromEnvId,
           clone_services: cloneServicesFlag,
+          confirm_host_binds: confirmHostBinds,
+          confirm_shared_config: confirmSharedConfig,
         })
         toast.success(
           res.cloned_services > 0
@@ -921,6 +932,16 @@ export function ProjectDetailPage() {
               <Label>{lang === 'zh' ? '环境名称' : 'Environment Name'}</Label>
               <Input className="font-mono" placeholder="staging / dev / preview" value={envNameInput} onChange={(e) => setEnvNameInput(e.target.value)} required />
             </div>
+            {editingEnv && <div className="space-y-2">
+              <Label>{lang === 'zh' ? '显式跨环境服务共享' : 'Explicit cross-environment service sharing'}</Label>
+              <p className="text-xs text-muted-foreground">{lang === 'zh' ? '默认禁用；仅同项目、同节点的选定服务可被引用。' : 'Off by default; only selected same-project, same-node services can be referenced.'}</p>
+              <div className="max-h-40 overflow-auto space-y-2">
+              {services.filter(s => s.environment_id !== editingEnv.id).map(s => <label className="flex gap-2 text-xs items-start" key={s.id}>
+                <input type="checkbox" checked={shareServiceIds.includes(s.id)} onChange={e => setShareServiceIds(prev => e.target.checked ? [...prev,s.id] : prev.filter(id=>id!==s.id))} />
+                <span>{envNameById.get(s.environment_id)}/{s.name}<br/><code>{'${{cross.' + s.id + '.HOST}}'}</code></span>
+              </label>)}
+              </div>
+            </div>}
             {!editingEnv && environments.length > 0 && (
               <>
                 <div className="space-y-1.5">
@@ -939,9 +960,11 @@ export function ProjectDetailPage() {
                   <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
                     <div className="text-xs">
                       <div className="font-medium">{lang === 'zh' ? '同时克隆源环境下的所有服务定义' : 'Clone all service definitions'}</div>
-                      <div className="text-[11px] text-muted-foreground">{lang === 'zh' ? '克隆后服务处于待部署状态，不会影响源环境运行' : 'Cloned services stay idle until deployed'}</div>
+                      <div className="text-[11px] text-muted-foreground">{lang === 'zh' ? '克隆后服务处于待部署状态，不会影响源环境运行' : 'Cloned services use fresh volumes/DB passwords; fill values before deploying'}</div>
                     </div>
                     <Switch checked={cloneServicesFlag} onCheckedChange={setCloneServicesFlag} />
+                    {cloneServicesFlag && <label className="flex gap-2 text-xs"><input type="checkbox" checked={confirmHostBinds} onChange={e=>setConfirmHostBinds(e.target.checked)} />{lang === 'zh' ? '明确允许复用宿主机绑定路径' : 'Explicitly allow reuse of host bind paths'}</label>}
+                    {cloneServicesFlag && <label className="flex gap-2 text-xs"><input type="checkbox" checked={confirmSharedConfig} onChange={e=>setConfirmSharedConfig(e.target.checked)} />{lang === 'zh' ? '显式复用项目/全局配置引用' : 'Explicitly retain shared project/global config references'}</label>}
                   </div>
                 )}
               </>

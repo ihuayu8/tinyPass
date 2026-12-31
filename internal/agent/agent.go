@@ -414,7 +414,7 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		data, _ := json.Marshal(out)
 		reply(hub.CommandResultPayload{OK: true, Data: data})
 
-	case hub.MsgDeployService:
+	case hub.MsgDeployService, hub.MsgDeployServiceWithBuildSecrets, hub.MsgDeployComposeRollback, hub.MsgDeployStorageVerified:
 		var p hub.DeployServicePayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
@@ -424,7 +424,13 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			RegistryAuth:      p.RegistryAuth,
 			ComposeRegistries: p.ComposeRegistries,
 			OverrideImageTag:  p.OverrideImageTag,
+			ComposeRollbackID: p.ComposeRollbackID,
 			ConfigMounts:      p.ConfigMounts,
+			StorageProof:      p.StorageProof,
+			OnPhase: func(phase string) {
+				raw, _ := json.Marshal(hub.DeployLogPayload{DeploymentID: p.DeploymentID, Phase: phase})
+				_ = send(hub.Envelope{Type: hub.MsgDeployLog, Payload: raw})
+			},
 		}
 		cid, tag, sha, err := r.exec.Deploy(ctx, &p.Service, p.DeploymentID, opts, func(line string) {
 			raw, _ := json.Marshal(hub.DeployLogPayload{DeploymentID: p.DeploymentID, Line: line})
@@ -436,13 +442,55 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true, ContainerID: cid, ImageTag: tag, CommitSHA: sha})
 
-	case hub.MsgServiceAction:
+	case hub.MsgServiceAction, hub.MsgServiceActionStorageVerified:
 		var p hub.ServiceActionPayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}
-		if err := r.exec.ServiceActionWithAuth(ctx, &p.Service, p.Action, p.RegistryAuth); err != nil {
+		if err := r.exec.ServiceActionWithAuth(docker.WithStorageProof(ctx, p.StorageProof), &p.Service, p.Action, p.RegistryAuth); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgStorageRequirements:
+		var p hub.ServiceActionPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		req, err := r.exec.Client().StorageRequirementForService(ctx, docker.ContainerNameForService(&p.Service))
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, err := json.Marshal(req)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgVerifyStorage:
+		var req docker.StorageRequirement
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		if err := r.exec.Client().VerifyStorageRequirement(ctx, req); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true})
+
+	case hub.MsgVerifyDeployment:
+		var p hub.VerifyDeploymentPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		if err := r.exec.VerifyDeploymentReadiness(ctx, &p.Service, p.DeploymentID); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}
@@ -720,7 +768,7 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true})
 
-	case hub.MsgBackupDatabase:
+	case hub.MsgBackupDatabase, hub.MsgBackupMongoScoped:
 		var p hub.BackupDatabasePayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: "invalid backup_database payload"})
@@ -743,7 +791,7 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		})
 		reply(hub.CommandResultPayload{OK: true, Data: data})
 
-	case hub.MsgRestoreDatabase:
+	case hub.MsgRestoreDatabase, hub.MsgRestoreDatabaseToEmpty, hub.MsgRestoreMongoScoped:
 		var p hub.RestoreDatabasePayload
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: "invalid restore_database payload"})
@@ -769,7 +817,12 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		_ = tmpFile.Close()
 		rCtx, rCancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer rCancel()
-		if err := r.exec.RestoreDatabase(rCtx, &p.Service, tmpPath); err != nil {
+		if env.Type == hub.MsgRestoreDatabaseToEmpty {
+			err = r.exec.RestoreDatabaseToEmpty(rCtx, &p.Service, tmpPath, p.SourceDatabase)
+		} else {
+			err = r.exec.RestoreDatabase(rCtx, &p.Service, tmpPath)
+		}
+		if err != nil {
 			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
 			return
 		}

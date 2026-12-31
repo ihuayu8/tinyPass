@@ -39,9 +39,10 @@ type rpcResponse struct {
 }
 
 type sseSession struct {
-	id     string
-	userID string
-	ch     chan []byte
+	id      string
+	userID  string
+	tokenID string
+	ch      chan []byte
 }
 
 // HTTPServer exposes the tinyPass MCP Engine over both Streamable HTTP (/mcp) and legacy SSE (/mcp/sse + /mcp/messages).
@@ -175,9 +176,10 @@ func (s *HTTPServer) HandleLegacySSE(w http.ResponseWriter, r *http.Request) {
 
 	sid := store.NewID()
 	sess := &sseSession{
-		id:     sid,
-		userID: u.ID,
-		ch:     make(chan []byte, 32),
+		id:      sid,
+		userID:  u.ID,
+		tokenID: auth.AuditMetaFromContext(r.Context()).TokenID,
+		ch:      make(chan []byte, 32),
 	}
 	s.mu.Lock()
 	s.sessions[sid] = sess
@@ -233,7 +235,7 @@ func (s *HTTPServer) HandleLegacyMessages(w http.ResponseWriter, r *http.Request
 	s.mu.RLock()
 	sess, ok := s.sessions[sid]
 	s.mu.RUnlock()
-	if !ok || sess.userID != u.ID {
+	if !ok || sess.userID != u.ID || sess.tokenID != auth.AuditMetaFromContext(r.Context()).TokenID {
 		http.Error(w, `{"error":"invalid or expired MCP SSE session"}`, http.StatusNotFound)
 		return
 	}
@@ -322,10 +324,14 @@ func (s *HTTPServer) dispatchRPC(ctx context.Context, u *store.User, req rpcRequ
 		tools := s.engine.Tools()
 		list := make([]map[string]any, 0, len(tools))
 		for _, td := range tools {
+			if !scopedToolVisible(ctx, td.Name) {
+				continue
+			}
+			schema := td.InputSchema
 			list = append(list, map[string]any{
 				"name":        td.Name,
 				"description": td.Description,
-				"inputSchema": td.InputSchema,
+				"inputSchema": schema,
 			})
 		}
 		return rpcResponse{
@@ -370,10 +376,14 @@ func (s *HTTPServer) dispatchRPC(ctx context.Context, u *store.User, req rpcRequ
 		}, true
 
 	case "resources/list":
+		resources := s.engine.Resources()
+		if p, err := auth.ParseTokenScope(auth.AuditMetaFromContext(ctx).TokenScope); err != nil || p != nil {
+			resources = []ResourceDef{}
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"resources": s.engine.Resources()},
+			Result:  map[string]any{"resources": resources},
 		}, true
 
 	case "resources/read":

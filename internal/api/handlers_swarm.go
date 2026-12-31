@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -375,6 +376,21 @@ func (s *Server) handleSwarmUpdateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if req.Availability == "drain" || req.Availability == "pause" {
+		affected, err := s.statefulNodeImpact(r.Context(), nodeID, swarmNodeID)
+		if err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		if r.URL.Query().Get("preview") == "true" {
+			writeJSON(w, http.StatusOK, map[string]any{"affected_services": affected})
+			return
+		}
+		if len(affected) > 0 {
+			writeErr(w, http.StatusConflict, "stateful services require migration or recovery before maintenance: "+strings.Join(affected, ", "))
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	if err := s.hub.ExecuteNodeSwarmAction(ctx, nodeID, docker.SwarmActionRequest{
@@ -415,6 +431,19 @@ func (s *Server) handleSwarmRemoveNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
+	affected, err := s.statefulNodeImpact(r.Context(), nodeID, swarmNodeID)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if r.URL.Query().Get("preview") == "true" {
+		writeJSON(w, http.StatusOK, map[string]any{"affected_services": affected})
+		return
+	}
+	if len(affected) > 0 {
+		writeErr(w, http.StatusConflict, "stateful services require migration or recovery before node removal: "+strings.Join(affected, ", "))
+		return
+	}
 	force := r.URL.Query().Get("force") == "true"
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
@@ -434,4 +463,61 @@ func (s *Server) handleSwarmRemoveNode(w http.ResponseWriter, r *http.Request) {
 		s.cacheSwarmClusterInfo(nodeID, info)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "removed", "swarm": info})
+}
+
+func (s *Server) statefulNodeImpact(ctx context.Context, managerID, swarmNodeID string) ([]string, error) {
+	nodes, err := s.store.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svcs, err := s.store.ListAllServices(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	var targetIDs = map[string]bool{}
+	var clusterIDs = map[string]bool{managerID: true}
+	var managerCluster string
+	for _, n := range nodes {
+		if n.ID == managerID {
+			managerCluster = n.SystemInfo.SwarmClusterID
+		}
+		if n.SystemInfo.SwarmNodeID == swarmNodeID {
+			targetIDs[n.ID] = true
+		}
+	}
+	if managerCluster != "" {
+		for _, n := range nodes {
+			if n.SystemInfo.SwarmClusterID == managerCluster {
+				clusterIDs[n.ID] = true
+			}
+		}
+	}
+	affected := []string{}
+	for i := range svcs {
+		sv := &svcs[i]
+		if len(sv.Volumes) == 0 && sv.Type != "database" {
+			continue
+		}
+		if sv.ContainerID == "" {
+			continue
+		}
+		if targetIDs[sv.NodeID] {
+			affected = append(affected, sv.Name)
+			continue
+		}
+		if !clusterIDs[sv.NodeID] {
+			continue
+		}
+		tasks, e := s.hub.ListServiceTasks(ctx, sv)
+		if e != nil {
+			return nil, fmt.Errorf("cannot verify stateful service %s tasks: %w", sv.Name, e)
+		}
+		for _, t := range tasks {
+			if t.NodeID == swarmNodeID && t.DesiredState == "running" {
+				affected = append(affected, sv.Name)
+				break
+			}
+		}
+	}
+	return affected, nil
 }

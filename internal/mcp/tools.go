@@ -37,10 +37,10 @@ func makeMCPSlug(name string) string {
 
 // ToolDef describes a single executable tinyPass tool exposed via both external MCP and internal AI Assistant.
 type ToolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
-	Mutating    bool           `json:"mutating"`
+	Name        string                                                                     `json:"name"`
+	Description string                                                                     `json:"description"`
+	InputSchema map[string]any                                                             `json:"inputSchema"`
+	Mutating    bool                                                                       `json:"mutating"`
 	Handler     func(ctx context.Context, u *store.User, args map[string]any) (any, error) `json:"-"`
 }
 
@@ -149,7 +149,16 @@ func (e *Engine) CallTool(ctx context.Context, u *store.User, name string, args 
 	if args == nil {
 		args = map[string]any{}
 	}
-	res, err := td.Handler(ctx, u, args)
+	var res any
+	err := e.authorizeScopedTool(ctx, u, name, args)
+	if err == nil && td.Mutating {
+		if confirmed, ok := args["confirm_change"].(bool); !ok || !confirmed {
+			err = errors.New("explicit change confirmation required")
+		}
+	}
+	if err == nil {
+		res, err = td.Handler(ctx, u, args)
+	}
 	if td.Mutating {
 		meta := auth.AuditMetaFromContext(ctx)
 		source := meta.Source
@@ -160,9 +169,25 @@ func (e *Engine) CallTool(ctx context.Context, u *store.User, name string, args 
 		errMsg := ""
 		if err != nil {
 			status = "failed"
-			errMsg = err.Error()
+			errMsg = "tool request failed or denied"
+			if err.Error() == "explicit change confirmation required" {
+				errMsg = err.Error()
+			}
 		}
-		detail, _ := json.Marshal(map[string]any{"tool": name, "args": redactArgs(args)})
+		confirmed, _ := args["confirm_change"].(bool)
+		auditDetail := map[string]any{"tool": name, "args": redactArgs(args), "confirmed": confirmed}
+		if meta.TokenID != "" {
+			auditDetail["token_id"] = meta.TokenID
+			auditDetail["token_name"] = meta.TokenName
+		}
+		if result, ok := res.(map[string]any); ok {
+			for _, k := range []string{"service_id", "deployment_id", "environment_id", "node_id", "template_revision", "template_source", "target_deployment_id", "status", "image", "image_tag", "commit_sha"} {
+				if v, ok := result[k].(string); ok && v != "" {
+					auditDetail[k] = v
+				}
+			}
+		}
+		detail, _ := json.Marshal(auditDetail)
 		resName := name
 		if n := strings.TrimSpace(strArg(args, "name")); n != "" {
 			resName = n
@@ -193,6 +218,9 @@ func (e *Engine) ReadResource(ctx context.Context, u *store.User, uri string) (s
 	if u == nil {
 		return "", errors.New("authentication required")
 	}
+	if p, err := auth.ParseTokenScope(auth.AuditMetaFromContext(ctx).TokenScope); err != nil || p != nil {
+		return "", errors.New("API token scope does not allow resource access; use permitted tools")
+	}
 	var (
 		data any
 		err  error
@@ -213,7 +241,17 @@ func (e *Engine) ReadResource(ctx context.Context, u *store.User, uri string) (s
 		if serr != nil {
 			return "", serr
 		}
-		data = map[string]any{"projects": projects, "services": summarizeServices(services)}
+		allowed := make(map[string]bool, len(projects))
+		for _, p := range projects {
+			allowed[p.ID] = true
+		}
+		visible := make([]store.Service, 0, len(services))
+		for _, svc := range services {
+			if allowed[svc.ProjectID] {
+				visible = append(visible, svc)
+			}
+		}
+		data = map[string]any{"projects": projects, "services": summarizeServices(visible)}
 	case "tinypass://alerts":
 		data, err = e.toolListAlerts(ctx, u, nil)
 	default:
@@ -230,6 +268,13 @@ func (e *Engine) ReadResource(ctx context.Context, u *store.User, uri string) (s
 }
 
 func (e *Engine) addTool(td ToolDef) {
+	if td.Mutating {
+		props, _ := td.InputSchema["properties"].(map[string]any)
+		props["confirm_change"] = map[string]any{"type": "boolean", "enum": []bool{true}, "description": "Set true only after reviewing and explicitly confirming the target and operation with the user"}
+		required, _ := td.InputSchema["required"].([]string)
+		td.InputSchema["required"] = append(required, "confirm_change")
+	}
+
 	e.tools = append(e.tools, td)
 	e.toolMap[td.Name] = td
 }
@@ -425,15 +470,15 @@ func (e *Engine) registerTools() {
 		Description: "Create a new Docker Swarm application service or managed database (postgres, mysql, mariadb, redis, mongo) in a project, with optional immediate deployment.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
-			"project_id":  strProp("Target project ID (required)"),
-			"name":        strProp("Service name, e.g. 'web-api' or 'app-redis' (required)"),
-			"node_id":     strProp("Target server node ID (defaults to first Docker-enabled online node)"),
-			"type":        enumProp("Service type", []string{"app", "database", "compose"}),
-			"image":       strProp("Docker image for app services, e.g. 'nginx:alpine'"),
-			"db_engine":   enumProp("Database engine when type='database'", []string{"postgres", "mysql", "mariadb", "redis", "mongo"}),
-			"replicas":    intProp("Docker Swarm replica count (default 1)"),
-			"env_vars":    strProp("Newline-separated KEY=VALUE environment variables"),
-			"command":     strProp("Optional custom container command"),
+			"project_id": strProp("Target project ID (required)"),
+			"name":       strProp("Service name, e.g. 'web-api' or 'app-redis' (required)"),
+			"node_id":    strProp("Target server node ID (defaults to first Docker-enabled online node)"),
+			"type":       enumProp("Service type", []string{"app", "database", "compose"}),
+			"image":      strProp("Docker image for app services, e.g. 'nginx:alpine'"),
+			"db_engine":  enumProp("Database engine when type='database'", []string{"postgres", "mysql", "mariadb", "redis", "mongo"}),
+			"replicas":   intProp("Docker Swarm replica count (default 1)"),
+			"env_vars":   strProp("Newline-separated KEY=VALUE environment variables"),
+			"command":    strProp("Optional custom container command"),
 			"ports": map[string]any{
 				"type":        "array",
 				"description": "Optional published port mappings",
@@ -528,7 +573,7 @@ func (e *Engine) registerTools() {
 
 	e.addTool(ToolDef{
 		Name:        "rollback_service",
-		Description: "Roll back a service to a specific previous successful deployment_id or the most recent prior successful image tag.",
+		Description: "Roll back a service to a previous successful deployment using its historical configuration snapshot.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
 			"service_id":    strProp("Service ID to roll back (required)"),
@@ -668,12 +713,13 @@ func (e *Engine) registerTools() {
 		Description: "Deploy a curated one-click application template into a project on a target server node.",
 		Mutating:    true,
 		InputSchema: objSchema(map[string]any{
-			"template_id": strProp("Template ID from list_templates (required)"),
-			"project_id":  strProp("Target project ID (required)"),
-			"node_id":     strProp("Target server node ID (optional, defaults to first Docker-enabled online node)"),
-			"name":        strProp("Optional custom service name"),
-			"domain":      strProp("Optional domain hostname to bind automatically"),
-		}, []string{"template_id", "project_id"}),
+			"template_id":    strProp("Template ID from list_templates (required)"),
+			"environment_id": strProp("Target environment ID (required)"),
+			"project_id":     strProp("Target project ID (required)"),
+			"node_id":        strProp("Target server node ID (required)"),
+			"name":           strProp("Optional custom service name"),
+			"domain":         strProp("Optional domain hostname to bind automatically"),
+		}, []string{"template_id", "project_id", "environment_id", "node_id"}),
 		Handler: e.toolDeployTemplate,
 	})
 
@@ -858,25 +904,25 @@ func (e *Engine) toolGetOverview(ctx context.Context, u *store.User, _ map[strin
 	}
 
 	return map[string]any{
-		"version":               e.version,
-		"db_dialect":            e.store.Dialect(),
-		"nodes_total":           len(clusters),
-		"nodes_online":          onlineNodes,
-		"nodes_docker":          dockerNodes,
-		"cluster_servers_total": len(servers),
+		"version":                e.version,
+		"db_dialect":             e.store.Dialect(),
+		"nodes_total":            len(clusters),
+		"nodes_online":           onlineNodes,
+		"nodes_docker":           dockerNodes,
+		"cluster_servers_total":  len(servers),
 		"cluster_servers_online": serversOnline,
-		"swarm_members_online":  swarmMembersOnline,
-		"outdated_agents":       outdatedAgents,
-		"projects_total":        len(projects),
-		"services_total":        len(services),
-		"services_running":      runningServices,
-		"services_error":        errorServices,
-		"tls_error_domains":     tlsErrorDomains,
-		"firing_alerts":         firingAlerts,
-		"live_hosts":            filteredHosts,
-		"live_containers":       liveContainersTotal,
-		"containers_running":    liveContainersRunning,
-		"containers_unhealthy":  unhealthyContainers,
+		"swarm_members_online":   swarmMembersOnline,
+		"outdated_agents":        outdatedAgents,
+		"projects_total":         len(projects),
+		"services_total":         len(services),
+		"services_running":       runningServices,
+		"services_error":         errorServices,
+		"tls_error_domains":      tlsErrorDomains,
+		"firing_alerts":          firingAlerts,
+		"live_hosts":             filteredHosts,
+		"live_containers":        liveContainersTotal,
+		"containers_running":     liveContainersRunning,
+		"containers_unhealthy":   unhealthyContainers,
 	}, nil
 }
 
@@ -1235,9 +1281,6 @@ func (e *Engine) toolRollbackService(ctx context.Context, u *store.User, args ma
 	if err := e.ensureProjectWrite(ctx, u, sv.ProjectID); err != nil {
 		return nil, err
 	}
-	if sv.Type == "compose" {
-		return nil, errors.New("image rollback applies to App/Database services, not Compose stacks")
-	}
 	if e.queue == nil {
 		return nil, errors.New("deployment queue unavailable")
 	}
@@ -1245,7 +1288,7 @@ func (e *Engine) toolRollbackService(ctx context.Context, u *store.User, args ma
 	var target *store.Deployment
 	if depID != "" {
 		d, derr := e.store.GetDeploymentByID(ctx, depID)
-		if derr != nil || d.ServiceID != sv.ID || d.ImageTag == "" {
+		if derr != nil || d.ServiceID != sv.ID || d.Status != "success" || d.ImageTag == "" {
 			return nil, errors.New("invalid rollback target deployment_id")
 		}
 		target = d
@@ -1256,7 +1299,7 @@ func (e *Engine) toolRollbackService(ctx context.Context, u *store.User, args ma
 		}
 		target = d
 	}
-	dep, err := e.queue.EnqueueRollback(ctx, sv, target.ImageTag, u.Email)
+	dep, err := e.queue.EnqueueReleaseRollback(ctx, sv, target.ID, u.Email)
 	if err != nil {
 		return nil, err
 	}
@@ -1782,9 +1825,18 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		return nil, fmt.Errorf("template %q not found", tplID)
 	}
 
-	nodeID, err := e.resolveDefaultNodeID(ctx, strArg(args, "node_id"))
-	if err != nil {
-		return nil, err
+	envID := strings.TrimSpace(strArg(args, "environment_id"))
+	if envID == "" || strings.TrimSpace(strArg(args, "node_id")) == "" {
+		return nil, errors.New("explicit template environment and node required")
+	}
+	env, err := e.store.GetEnvironmentByID(ctx, envID)
+	if err != nil || env.ProjectID != projectID {
+		return nil, errors.New("project environment not found")
+	}
+	nodeID := strings.TrimSpace(strArg(args, "node_id"))
+	node, err := e.store.GetNodeByID(ctx, nodeID)
+	if err != nil || !node.DockerAvailable || node.IsHiddenControlPlane() {
+		return nil, errors.New("target node is not available for deployment")
 	}
 
 	svcName := strings.TrimSpace(strArg(args, "name"))
@@ -1807,12 +1859,13 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		}
 	}
 
-	envID := ""
-	if env, eerr := e.store.GetDefaultEnvironment(ctx, projectID); eerr == nil && env != nil {
-		envID = env.ID
+	svcID := store.NewID()
+	for i := range vols {
+		vols[i].Source = "tp-" + strings.ToLower(svcID) + "-" + vols[i].Source
 	}
 
 	sv := &store.Service{
+		ID:            svcID,
 		ProjectID:     projectID,
 		EnvironmentID: envID,
 		NodeID:        nodeID,
@@ -1828,6 +1881,9 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		RestartPolicy: "unless-stopped",
 		ZeroDowntime:  true,
 		Status:        "stopped",
+	}
+	if sv.Type == "compose" {
+		sv.SourceType = "raw_compose"
 	}
 	if err := e.store.CreateService(ctx, sv); err != nil {
 		return nil, err
@@ -1856,12 +1912,15 @@ func (e *Engine) toolDeployTemplate(ctx context.Context, u *store.User, args map
 		return nil, err
 	}
 	return map[string]any{
-		"service_id":    sv.ID,
-		"name":          sv.Name,
-		"template":      matched.Name,
-		"node_id":       nodeID,
-		"deployment_id": dep.ID,
-		"domain":        domainHost,
+		"service_id":        sv.ID,
+		"name":              sv.Name,
+		"template":          matched.Name,
+		"template_revision": templates.Revision(*matched),
+		"template_source":   "builtin",
+		"environment_id":    envID,
+		"node_id":           nodeID,
+		"deployment_id":     dep.ID,
+		"domain":            domainHost,
 	}, nil
 }
 
@@ -1926,10 +1985,16 @@ func redactArgs(args map[string]any) map[string]any {
 	out := make(map[string]any, len(args))
 	for k, v := range args {
 		kl := strings.ToLower(k)
-		if strings.Contains(kl, "env") || strings.Contains(kl, "secret") || strings.Contains(kl, "password") || strings.Contains(kl, "token") {
+		switch kl {
+		case "service_id", "project_id", "environment_id", "deployment_id", "node_id", "swarm_node_id", "domain_id", "template_id", "cluster_id", "action", "availability", "replicas", "deploy_now", "confirm_change", "dry_run":
+			switch v.(type) {
+			case string, bool, float64, int:
+				out[k] = v
+			default:
+				out[k] = "[REDACTED]"
+			}
+		default:
 			out[k] = "[REDACTED]"
-		} else {
-			out[k] = v
 		}
 	}
 	return out

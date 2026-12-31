@@ -18,6 +18,8 @@
 
 **tinyPass** 是一款参考 Dokploy 核心体验、面向个人开发者与中小团队打造的**极轻量级自托管 PaaS 与多服务器容器管理平台**。单个约 `35 MB` 的多架构 Docker 镜像即可同时承担控制面（空载约 `35–65 MB` 内存）与远端工作节点 Agent（空载约 `15–25 MB` 内存）角色，**零 Redis / Traefik / Caddy / Prometheus 额外组件依赖**。
 
+[MCP 能力清单](docs/mcp-capabilities.md) · [部署与恢复支持范围](docs/p0-p1-support.md)
+
 ---
 
 ## 目录
@@ -79,7 +81,7 @@
 ### 安全权限、开发体验与 AI / MCP
 - **多用户 RBAC 与安全**：全局角色（`owner` / `admin` / `member`）与项目级权限（`developer` / `viewer`）、RFC 6238 **TOTP 二步验证（2FA）**、个人 API Token（`tp_...`）、AES-256-GCM 密文存储、完整操作审计日志与一键平台热备份快照导出。
 - **Web Terminal 交互终端**：内置 `xterm.js` PTY 容器终端，同时支持本机与远端 Agent 节点容器。
-- **外部 MCP Server**：内置 Model Context Protocol 服务端（Streamable HTTP `/mcp` 与兼容 SSE `/mcp/sse`），暴露 **19 个 DevOps 工具**与 **4 类实时资源**，可直接接入 Cursor、Claude Desktop、Windsurf、Antigravity 等 AI 客户端。
+- **外部 MCP Server**：内置 Model Context Protocol 服务端（Streamable HTTP `/mcp` 与兼容 SSE `/mcp/sse`），暴露 **37 个 DevOps 工具**与 **5 类实时资源**，可直接接入 Cursor、Claude Desktop、Windsurf、Antigravity 等 AI 客户端。
 - **站内 AI 运维助手**：全局 `⌘J` / `Ctrl+J` 唤起，支持 OpenAI、DeepSeek、Gemini、Anthropic Claude、OpenRouter、Ollama，提供持久化多会话、Markdown 渲染、流式输出与工具调用轨迹卡片。
 - **中英双语与移动端适配**：内嵌 React 19 + Tailwind CSS v4 + shadcn/ui 控制台，原生支持中文 / English 切换及手机端响应式交互。
 
@@ -239,7 +241,7 @@ tinyPass/
 │   ├── crypto/          # 密码哈希与 AES-256-GCM 密文加解密
 │   ├── docker/          # 轻量 Docker Engine / Swarm 客户端、应用迁移与 PTY 终端
 │   ├── hub/             # 控制面 <-> 远端 Agent WebSocket 通信中枢
-│   ├── mcp/             # Model Context Protocol 服务端（19 工具 + 4 资源）
+│   ├── mcp/             # Model Context Protocol 服务端（37 工具 + 5 资源）
 │   ├── monitor/         # 三层指标采集、多粒度聚合、Uptime 拨测与告警引擎
 │   ├── netutil/         # 公网 IP 识别与校验工具
 │   ├── proxy/           # 内置 Go 反向代理、certmagic 自动 HTTPS 与 Cloudflare DNS-01

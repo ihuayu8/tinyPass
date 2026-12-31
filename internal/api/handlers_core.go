@@ -335,11 +335,20 @@ func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req struct {
-		Name          string `json:"name"`
-		ExpiresInDays int    `json:"expires_in_days"`
+		Name                string   `json:"name"`
+		ExpiresInDays       int      `json:"expires_in_days"`
+		Scope               string   `json:"scope"`
+		ServiceID           string   `json:"service_id"`
+		Permissions         []string `json:"permissions"`
+		RequireConfirmation bool     `json:"require_confirmation"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	policy, err := s.createTokenPolicy(r.Context(), u, req.Scope, req.ServiceID, req.Permissions, req.RequireConfirmation)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	rawHex, err := crypto.RandomToken(24)
@@ -357,7 +366,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		Name:      strings.TrimSpace(req.Name),
 		TokenHash: crypto.HashToken(plain),
 		Prefix:    plain[:10],
-		Scope:     "full",
+		Scope:     policy,
 		ExpiresAt: exp,
 	}
 	if tok.Name == "" {
@@ -367,7 +376,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "token.create", "api_token", tok.ID, map[string]any{"name": tok.Name})
+	s.audit(r, "token.create", "api_token", tok.ID, map[string]any{"name": tok.Name, "scope": tok.Scope})
 	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "plaintext": plain})
 }
 
@@ -1139,9 +1148,16 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	proj, _ := s.store.GetProjectByID(r.Context(), id)
-	services, _ := s.store.ListServicesByProject(r.Context(), id)
+	services, err := s.store.ListServicesByProject(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	for _, sv := range services {
-		_ = s.hub.ServiceAction(r.Context(), &sv, "remove")
+		if err := s.queue.CleanupService(r.Context(), &sv, false); err != nil {
+			writeErr(w, http.StatusConflict, "project deletion incomplete; service "+sv.Name+": "+err.Error())
+			return
+		}
 	}
 	if err := s.store.DeleteProject(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1347,6 +1363,15 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 	req.ID = existing.ID
 	req.ProjectID = existing.ProjectID
+	if existing.Status == "pending_cleanup" || existing.Status == "reconciling" || existing.Status == "deploying" {
+		writeErr(w, http.StatusConflict, "service operation pending")
+		return
+	}
+	if req.NodeID != "" && req.NodeID != existing.NodeID && len(existing.Volumes) > 0 && existing.ContainerID != "" {
+		writeErr(w, http.StatusConflict, "stateful service is bound to its original node; migrate or restore its data first")
+		return
+	}
+
 	if req.EnvironmentID != "" && req.EnvironmentID != existing.EnvironmentID {
 		if env, err := s.resolveProjectEnvironment(r.Context(), existing.ProjectID, req.EnvironmentID); err == nil && env != nil {
 			req.EnvironmentID = env.ID
@@ -1408,9 +1433,15 @@ func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "write permission required")
 		return
 	}
-	_ = s.hub.ServiceAction(r.Context(), sv, "remove")
-	if err := s.store.DeleteService(r.Context(), sv.ID); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	detach := r.URL.Query().Get("mode") == "detach"
+	if err := s.queue.CleanupService(r.Context(), sv, detach); err != nil {
+		s.audit(r, "service.cleanup_pending", "service", sv.ID, map[string]any{"name": sv.Name})
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if detach {
+		s.audit(r, "service.detach", "service", sv.ID, map[string]any{"name": sv.Name})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "detached"})
 		return
 	}
 	_ = s.hub.SyncNodeRoutes(r.Context(), sv.NodeID)
@@ -1429,7 +1460,12 @@ func (s *Server) handleDeployService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "write permission required")
 		return
 	}
-	dep, err := s.queue.Enqueue(r.Context(), sv, "manual", u.Email)
+	var dep *store.Deployment
+	if source := strings.TrimSpace(r.URL.Query().Get("promote_deployment_id")); source != "" {
+		dep, err = s.queue.EnqueuePromotion(r.Context(), sv, source, u.Email)
+	} else {
+		dep, err = s.queue.Enqueue(r.Context(), sv, "manual", u.Email)
+	}
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -1450,6 +1486,10 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := chi.URLParam(r, "action")
+	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
+		writeErr(w, http.StatusConflict, "service operation pending")
+		return
+	}
 	if err := s.hub.ServiceAction(r.Context(), sv, action); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

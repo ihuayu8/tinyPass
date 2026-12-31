@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,13 +21,15 @@ import (
 
 // PlatformManifest describes the contents of a tinyPass control-plane backup snapshot.
 type PlatformManifest struct {
-	Version        string `json:"version"`
-	DBDialect      string `json:"db_dialect"`
-	CreatedAt      int64  `json:"created_at"`
-	IncludesCerts  bool   `json:"includes_certs"`
-	IncludesStacks bool   `json:"includes_stacks"`
-	HasDatabase    bool   `json:"has_database"`
-	HasSecretKey   bool   `json:"has_secret_key"`
+	Mode           string           `json:"mode"`
+	Files          map[string]int64 `json:"files,omitempty"`
+	Version        string           `json:"version"`
+	DBDialect      string           `json:"db_dialect"`
+	CreatedAt      int64            `json:"created_at"`
+	IncludesCerts  bool             `json:"includes_certs"`
+	IncludesStacks bool             `json:"includes_stacks"`
+	HasDatabase    bool             `json:"has_database"`
+	HasSecretKey   bool             `json:"has_secret_key"`
 }
 
 // PlatformRestoreResult summarizes what was staged/restored from a control-plane backup archive.
@@ -80,6 +84,15 @@ func addBytesToTar(tw *tar.Writer, data []byte, tarName string) error {
 // CreatePlatformArchive writes a complete control-plane snapshot (.tar.gz) to dstPath:
 // SQLite hot snapshot (VACUUM INTO) or pg_dump, master .secret_key, Compose stacks/, and optional ACME certs/.
 func (s *Service) CreatePlatformArchive(ctx context.Context, dstPath, version, dbDSN string, includeCerts bool) (*PlatformManifest, error) {
+	return s.createPlatformArchive(ctx, dstPath, version, dbDSN, includeCerts, false)
+}
+
+// CreatePlatformFilesArchive explicitly exports only the filesystem assets; not a database backup.
+func (s *Service) CreatePlatformFilesArchive(ctx context.Context, dstPath, version string, includeCerts bool) (*PlatformManifest, error) {
+	return s.createPlatformArchive(ctx, dstPath, version, "", includeCerts, true)
+}
+
+func (s *Service) createPlatformArchive(ctx context.Context, dstPath, version, dbDSN string, includeCerts, filesOnly bool) (*PlatformManifest, error) {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return nil, err
 	}
@@ -89,13 +102,14 @@ func (s *Service) CreatePlatformArchive(ctx context.Context, dstPath, version, d
 	}
 	defer os.RemoveAll(tmpDir)
 
-	outFile, err := os.Create(dstPath)
+	outFile, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
+			_ = outFile.Close()
 			_ = os.Remove(dstPath)
 		}
 	}()
@@ -110,76 +124,115 @@ func (s *Service) CreatePlatformArchive(ctx context.Context, dstPath, version, d
 		IncludesCerts: includeCerts,
 	}
 
-	// 1. Consistent database snapshot
-	if s.store.Dialect() == store.DialectSQLite {
-		snapDB := filepath.Join(tmpDir, "tinypass.db")
-		if err := s.store.SnapshotSQLite(ctx, snapDB); err != nil {
-			_ = tw.Close()
-			_ = gz.Close()
-			_ = outFile.Close()
-			return nil, fmt.Errorf("sqlite hot snapshot failed: %w", err)
+	manifest.Mode = "full"
+	manifest.Files = make(map[string]int64)
+	if filesOnly {
+		manifest.Mode = "files_only"
+	}
+	add := func(src, name string) error {
+		st, err := os.Lstat(src)
+		if err != nil {
+			return err
 		}
-		if err := addFileToTar(tw, snapDB, "tinypass.db"); err != nil {
-			_ = tw.Close()
-			_ = gz.Close()
-			_ = outFile.Close()
-			return nil, err
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("unsupported backup file %q", name)
+		}
+		if err = addFileToTar(tw, src, name); err != nil {
+			return err
+		}
+		manifest.Files[name] = st.Size()
+		return nil
+	}
+	if !filesOnly {
+		switch s.store.Dialect() {
+		case store.DialectSQLite:
+			snap := filepath.Join(tmpDir, "tinypass.db")
+			if err := s.store.SnapshotSQLite(ctx, snap); err != nil {
+				return nil, fmt.Errorf("sqlite hot snapshot failed: %w", err)
+			}
+			if err := add(snap, "tinypass.db"); err != nil {
+				return nil, err
+			}
+		case store.DialectPostgres:
+			if strings.TrimSpace(dbDSN) == "" {
+				return nil, errors.New("PostgreSQL backup requires database DSN")
+			}
+			bin, err := exec.LookPath("pg_dump")
+			if err != nil {
+				return nil, errors.New("PostgreSQL full backup requires pg_dump")
+			}
+			dump := filepath.Join(tmpDir, "tinypass-pg.sql")
+			cmd := exec.CommandContext(ctx, bin, "--no-owner", "--no-acl", "--no-password", "-f", dump, dbDSN)
+			if err = cmd.Run(); err != nil {
+				return nil, fmt.Errorf("pg_dump failed: %w", err)
+			}
+			st, err := os.Stat(dump)
+			if err != nil || st.Size() == 0 {
+				return nil, errors.New("pg_dump produced no database dump")
+			}
+			if err = add(dump, "tinypass-pg.sql"); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("unsupported control-plane database")
 		}
 		manifest.HasDatabase = true
-	} else if s.store.Dialect() == store.DialectPostgres && strings.TrimSpace(dbDSN) != "" {
-		if pgDumpBin, lookErr := exec.LookPath("pg_dump"); lookErr == nil && pgDumpBin != "" {
-			dumpPath := filepath.Join(tmpDir, "tinypass-pg.sql")
-			cmd := exec.CommandContext(ctx, pgDumpBin, "--no-owner", "--no-acl", "-f", dumpPath, dbDSN)
-			if runErr := cmd.Run(); runErr == nil {
-				if err := addFileToTar(tw, dumpPath, "tinypass-pg.sql"); err == nil {
-					manifest.HasDatabase = true
-				}
-			}
-		}
-	}
-
-	// 2. AES-256-GCM master secret key
-	secretPath := filepath.Join(s.dataDir, ".secret_key")
-	if st, err := os.Stat(secretPath); err == nil && !st.IsDir() {
-		if err := addFileToTar(tw, secretPath, ".secret_key"); err == nil {
-			manifest.HasSecretKey = true
-		}
-	}
-
-	// 3. Compose stacks directory
-	stacksDir := filepath.Join(s.dataDir, "stacks")
-	_ = filepath.Walk(stacksDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil || info == nil || info.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(s.dataDir, path)
-		if err != nil {
-			return nil
-		}
-		if err := addFileToTar(tw, path, filepath.ToSlash(rel)); err == nil {
-			manifest.IncludesStacks = true
-		}
-		return nil
-	})
-
-	// 4. Optional ACME TLS certificates (certs/)
-	if includeCerts {
-		certsDir := filepath.Join(s.dataDir, "certs")
-		_ = filepath.Walk(certsDir, func(path string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil || info == nil || info.IsDir() {
-				return nil
-			}
-			rel, err := filepath.Rel(s.dataDir, path)
+		key := s.platformSecretKey
+		if key == "" {
+			raw, err := os.ReadFile(filepath.Join(s.dataDir, ".secret_key"))
 			if err != nil {
+				return nil, errors.New("full backup requires active master key")
+			}
+			key = strings.TrimSpace(string(raw))
+		}
+		if len(key) < 16 {
+			return nil, errors.New("full backup requires valid master key")
+		}
+		raw := []byte(key + "\n")
+		if err := addBytesToTar(tw, raw, ".secret_key"); err != nil {
+			return nil, err
+		}
+		manifest.Files[".secret_key"] = int64(len(raw))
+		manifest.HasSecretKey = true
+	}
+	for _, dir := range []string{"stacks", "certs"} {
+		if dir == "certs" && !includeCerts {
+			continue
+		}
+		root := filepath.Join(s.dataDir, dir)
+		if _, err := os.Stat(root); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if err := filepath.Walk(root, func(p string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if info.IsDir() {
 				return nil
 			}
-			return addFileToTar(tw, path, filepath.ToSlash(rel))
-		})
+			rel, err := filepath.Rel(s.dataDir, p)
+			if err != nil {
+				return err
+			}
+			if err := add(p, filepath.ToSlash(rel)); err != nil {
+				return err
+			}
+			if dir == "stacks" {
+				manifest.IncludesStacks = true
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 	}
-
-	// 5. Write manifest.json
-	if rawManifest, err := json.MarshalIndent(manifest, "", "  "); err == nil {
-		_ = addBytesToTar(tw, rawManifest, "manifest.json")
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err = addBytesToTar(tw, raw, "manifest.json"); err != nil {
+		return nil, err
 	}
 
 	if err := tw.Close(); err != nil {
@@ -223,7 +276,7 @@ func (s *Service) RunPlatformBackup(ctx context.Context, version, dbDSN, trigger
 	if triggerType == "" {
 		triggerType = "manual"
 	}
-	ts := time.Now().UTC().Format("20060102-150405")
+	ts := time.Now().UTC().Format("20060102-150405.000000000")
 	filename := fmt.Sprintf("tinypass-controlplane-%s.tar.gz", ts)
 	if triggerType == "pre_restore" {
 		filename = fmt.Sprintf("tinypass-pre-restore-%s.tar.gz", ts)
@@ -286,7 +339,9 @@ func (s *Service) RunPlatformBackup(ctx context.Context, version, dbDSN, trigger
 	}
 
 	finishedAt := time.Now().Unix()
-	_ = s.store.UpdatePlatformBackup(ctx, rec.ID, "success", remoteKey, size, "", finishedAt)
+	if err := s.store.UpdatePlatformBackup(ctx, rec.ID, "success", remoteKey, size, "", finishedAt); err != nil {
+		return nil, fmt.Errorf("backup archive saved but recording success failed: %w", err)
+	}
 	rec.Status = "success"
 	rec.RemoteKey = remoteKey
 	rec.SizeBytes = size
@@ -354,11 +409,32 @@ func (s *Service) DeletePlatformBackup(ctx context.Context, recordID string) err
 	return s.store.DeletePlatformBackup(ctx, recordID)
 }
 
+// InspectPlatformBackup verifies the stored archive without applying it.
+func (s *Service) InspectPlatformBackup(ctx context.Context, recordID string) (*PlatformManifest, error) {
+	f, err := os.CreateTemp("", "tp-inspect-*.tar.gz")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	_, err = s.DownloadPlatformBackup(ctx, recordID, f)
+	closeErr := f.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return InspectPlatformArchive(f.Name())
+}
+
 // RestorePlatformBackup restores from a saved platform_backups record (local or S3).
 func (s *Service) RestorePlatformBackup(ctx context.Context, version, dbDSN, recordID string) (*PlatformRestoreResult, error) {
 	rec, err := s.store.GetPlatformBackupByID(ctx, recordID)
 	if err != nil {
 		return nil, err
+	}
+	if rec.Status != "success" {
+		return nil, errors.New("restore requires a successful backup record")
 	}
 	srcPath := rec.LocalPath
 	if _, serr := os.Stat(srcPath); serr != nil {
@@ -382,77 +458,111 @@ func (s *Service) RestorePlatformBackup(ctx context.Context, version, dbDSN, rec
 // RestorePlatformArchive validates a .tar.gz control-plane snapshot, creates a safety pre-restore backup,
 // restores stacks/ and certs/, and stages tinypass.db + .secret_key for atomic swap on restart.
 func (s *Service) RestorePlatformArchive(ctx context.Context, version, dbDSN, archivePath string) (*PlatformRestoreResult, error) {
-	// 1. Validate archive contents first (no path traversal, must contain valid control-plane files).
-	var hasValidFile bool
-	if err := inspectPlatformTar(archivePath, func(cleanName string, hdr *tar.Header, r io.Reader) error {
-		if cleanName == "tinypass.db" || cleanName == ".secret_key" ||
-			strings.HasPrefix(cleanName, "stacks/") || strings.HasPrefix(cleanName, "certs/") {
-			hasValidFile = true
+	manifest, err := InspectPlatformArchive(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	if manifest.Mode != "full" {
+		return nil, errors.New("file-only snapshot is not a control-plane restore")
+	}
+	if manifest.DBDialect != string(s.store.Dialect()) {
+		return nil, errors.New("backup database dialect differs from target")
+	}
+	if s.store.Dialect() == store.DialectPostgres {
+		return nil, errors.New("PostgreSQL restore requires an empty target database and data directory; use offline restore-platform command")
+	}
+	if os.Getenv("TINYPASS_SECRET_KEY") != "" {
+		return nil, errors.New("restore with an externally configured master key requires offline recovery; refusing to replace key")
+	}
+	// Refuse to overwrite an earlier pending restore.
+	sqlitePath := s.store.SQLitePath()
+	if sqlitePath == "" {
+		sqlitePath = filepath.Join(s.dataDir, "tinypass.db")
+	}
+	for _, p := range []string{sqlitePath + ".pending_restore", filepath.Join(s.dataDir, ".secret_key.pending_restore")} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return nil, fmt.Errorf("pending restore already exists or cannot be checked: %s", p)
 		}
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("无效的控制面备份归档: %w", err)
 	}
-	if !hasValidFile {
-		return nil, errors.New("压缩包中未检测到有效的控制面数据（tinypass.db / .secret_key / stacks / certs）")
+	// Stage and verify the entire archive in a new directory before touching live paths.
+	stage, err := os.MkdirTemp("", "tp-verify-restore-")
+	if err != nil {
+		return nil, err
 	}
-
-	// 2. Always create a local safety snapshot before applying changes.
-	res := &PlatformRestoreResult{}
-	if preRec, err := s.RunPlatformBackup(ctx, version, dbDSN, "pre_restore", "", "恢复前自动应急快照", true, 0); err == nil && preRec != nil {
-		res.PreBackupID = preRec.ID
-		res.PreBackupFilename = preRec.Filename
-	}
-
-	// 3. Extract validated files cleanly.
-	sqliteTarget := s.store.SQLitePath()
-	if sqliteTarget == "" {
-		sqliteTarget = filepath.Join(s.dataDir, "tinypass.db")
-	}
-
-	err := inspectPlatformTar(archivePath, func(cleanName string, hdr *tar.Header, r io.Reader) error {
-		if hdr.Typeflag != tar.TypeReg {
+	defer os.RemoveAll(stage)
+	err = inspectPlatformTar(archivePath, func(name string, h *tar.Header, r io.Reader) error {
+		if name == "manifest.json" {
 			return nil
 		}
-		switch {
-		case cleanName == "tinypass.db":
-			if s.store.Dialect() != store.DialectSQLite {
-				return nil
-			}
-			pendingDB := sqliteTarget + ".pending_restore"
-			if err := writeReaderToFile(pendingDB, r, 0o600); err != nil {
-				return err
-			}
-			res.RestoredDB = true
-			res.RequiresRestart = true
-
-		case cleanName == ".secret_key":
-			pendingKey := filepath.Join(s.dataDir, ".secret_key.pending_restore")
-			if err := writeReaderToFile(pendingKey, r, 0o600); err != nil {
-				return err
-			}
-			res.RestoredSecretKey = true
-			res.RequiresRestart = true
-
-		case strings.HasPrefix(cleanName, "stacks/"):
-			dst := filepath.Join(s.dataDir, filepath.FromSlash(cleanName))
-			if err := writeReaderToFile(dst, r, 0o644); err != nil {
-				return err
-			}
-			res.RestoredStacks++
-
-		case strings.HasPrefix(cleanName, "certs/"):
-			dst := filepath.Join(s.dataDir, filepath.FromSlash(cleanName))
-			if err := writeReaderToFile(dst, r, 0o600); err != nil {
-				return err
-			}
-			res.RestoredCerts++
-		}
-		return nil
+		return writeReaderToFile(filepath.Join(stage, filepath.FromSlash(name)), r, 0600)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("恢复控制面数据失败: %w", err)
+		return nil, err
 	}
+	if err = validateRestoredSQLite(ctx, filepath.Join(stage, "tinypass.db")); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(stage, ".secret_key"))
+	if err != nil || len(strings.TrimSpace(string(raw))) < 32 {
+		return nil, errors.New("restored key does not support file-based configuration")
+	}
+	for name := range manifest.Files {
+		if strings.HasPrefix(name, "stacks/") || strings.HasPrefix(name, "certs/") {
+			if err = checkNoSymlink(s.dataDir, filepath.FromSlash(name)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	res := &PlatformRestoreResult{}
+	preRec, err := s.RunPlatformBackup(ctx, version, dbDSN, "pre_restore", "", "automatic pre-restore safety snapshot", true, 0)
+	if err != nil {
+		return nil, fmt.Errorf("pre-restore snapshot failed: %w", err)
+	}
+	res.PreBackupID = preRec.ID
+	res.PreBackupFilename = preRec.Filename
+
+	// Apply only validated staged bytes. Never leave a single pending key or database
+	// on an ordinary error; the safety archive protects preexisting stack/cert files.
+	copyFile := func(src, dst string, perm os.FileMode) error {
+		f, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return writeReaderToFile(dst, f, perm)
+	}
+	for name := range manifest.Files {
+		if !strings.HasPrefix(name, "stacks/") && !strings.HasPrefix(name, "certs/") {
+			continue
+		}
+		if err = copyFile(filepath.Join(stage, filepath.FromSlash(name)), filepath.Join(s.dataDir, filepath.FromSlash(name)), 0600); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(name, "stacks/") {
+			res.RestoredStacks++
+		} else {
+			res.RestoredCerts++
+		}
+	}
+	pendingDB := sqlitePath + ".pending_restore"
+	pendingKey := filepath.Join(s.dataDir, ".secret_key.pending_restore")
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(pendingDB)
+			_ = os.Remove(pendingKey)
+		}
+	}()
+	if err = copyFile(filepath.Join(stage, "tinypass.db"), pendingDB, 0600); err != nil {
+		return nil, err
+	}
+	if err = copyFile(filepath.Join(stage, ".secret_key"), pendingKey, 0600); err != nil {
+		return nil, err
+	}
+	res.RestoredDB = true
+	res.RestoredSecretKey = true
+	res.RequiresRestart = true
+	ok = true
 
 	if res.RequiresRestart {
 		res.Message = "恢复文件已安全就绪（含恢复前应急快照），重启 tinyPass 控制面容器后将自动原子生效。"
@@ -474,6 +584,7 @@ func inspectPlatformTar(archivePath string, fn func(cleanName string, hdr *tar.H
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	seen := map[string]bool{}
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -482,12 +593,121 @@ func inspectPlatformTar(archivePath string, fn func(cleanName string, hdr *tar.H
 		if err != nil {
 			return err
 		}
-		clean := filepath.ToSlash(filepath.Clean(strings.TrimLeft(hdr.Name, "/")))
-		if clean == "." || clean == "" || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+		clean := path.Clean(hdr.Name)
+		if clean != hdr.Name || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || strings.ContainsAny(clean, "\\\\:") {
 			return fmt.Errorf("illegal archive path %q", hdr.Name)
 		}
-		if err := fn(clean, hdr, tr); err != nil {
+		if seen[clean] {
+			return fmt.Errorf("duplicate archive path %q", clean)
+		}
+		seen[clean] = true
+		if hdr.Typeflag != tar.TypeReg {
+			return fmt.Errorf("unsupported archive entry %q", clean)
+		}
+		if clean != "manifest.json" && clean != "tinypass.db" && clean != "tinypass-pg.sql" && clean != ".secret_key" && !strings.HasPrefix(clean, "stacks/") && !strings.HasPrefix(clean, "certs/") {
+			return fmt.Errorf("unknown archive entry %q", clean)
+		}
+		if err = fn(clean, hdr, tr); err != nil {
 			return err
+		}
+	}
+	_, err = io.Copy(io.Discard, gz)
+	return err
+}
+
+// InspectPlatformArchive checks the actual tar members against the manifest before restore.
+func InspectPlatformArchive(archivePath string) (*PlatformManifest, error) {
+	var m *PlatformManifest
+	files := map[string]int64{}
+	err := inspectPlatformTar(archivePath, func(name string, h *tar.Header, r io.Reader) error {
+		if name == "manifest.json" {
+			if h.Size > 1<<20 {
+				return errors.New("manifest too large")
+			}
+			m = &PlatformManifest{}
+			return json.NewDecoder(r).Decode(m)
+		}
+		files[name] = h.Size
+		if name == ".secret_key" {
+			if h.Size > 4096 {
+				return errors.New("invalid master key size")
+			}
+			raw, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			if len(strings.TrimSpace(string(raw))) < 16 {
+				return errors.New("invalid master key")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("backup manifest missing")
+	}
+	if m.Mode == "" {
+		if m.HasDatabase {
+			m.Mode = "full"
+		} else {
+			m.Mode = "files_only"
+		}
+	}
+	if m.Mode != "full" && m.Mode != "files_only" {
+		return nil, errors.New("invalid backup mode")
+	}
+	dbName := "tinypass.db"
+	if m.DBDialect == string(store.DialectPostgres) {
+		dbName = "tinypass-pg.sql"
+	} else if m.DBDialect != string(store.DialectSQLite) {
+		return nil, errors.New("unknown backup dialect")
+	}
+	if m.Mode == "full" {
+		if !m.HasDatabase || !m.HasSecretKey || files[dbName] <= 0 || files[".secret_key"] <= 0 {
+			return nil, errors.New("full snapshot missing database or master key")
+		}
+		if dbName == "tinypass.db" && files["tinypass-pg.sql"] > 0 || dbName == "tinypass-pg.sql" && files["tinypass.db"] > 0 {
+			return nil, errors.New("ambiguous database files")
+		}
+	} else if m.HasDatabase || files["tinypass.db"] > 0 || files["tinypass-pg.sql"] > 0 {
+		return nil, errors.New("file-only snapshot contains database")
+	}
+	if m.Files != nil {
+		if len(m.Files) != len(files) {
+			return nil, errors.New("manifest member count mismatch")
+		}
+		names := make([]string, 0, len(files))
+		for name := range files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			size, ok := m.Files[name]
+			if !ok || size != files[name] {
+				return nil, fmt.Errorf("manifest member mismatch: %s", name)
+			}
+		}
+	}
+	m.Files = files
+	return m, nil
+}
+
+// Refuse archive writes through symlinks below the configured data directory.
+func checkNoSymlink(root, relative string) error {
+	current := root
+	for _, component := range strings.Split(filepath.ToSlash(relative), "/") {
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("restore path contains a symlink: %s", relative)
 		}
 	}
 	return nil

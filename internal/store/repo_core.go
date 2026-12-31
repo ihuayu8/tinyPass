@@ -506,7 +506,17 @@ func (s *Store) ListEnvironments(ctx context.Context, projectID string) ([]Envir
 		e.SharedEnv = s.decrypt(enc)
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range out {
+		out[i].SharedServiceIDs, err = s.ListEnvironmentServiceShares(ctx, out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) GetDefaultEnvironment(ctx context.Context, projectID string) (*Environment, error) {
@@ -551,6 +561,10 @@ func (s *Store) GetEnvironmentByID(ctx context.Context, id string) (*Environment
 		return nil, err
 	}
 	e.SharedEnv = s.decrypt(enc)
+	e.SharedServiceIDs, err = s.ListEnvironmentServiceShares(ctx, e.ID)
+	if err != nil {
+		return nil, err
+	}
 	return &e, nil
 }
 

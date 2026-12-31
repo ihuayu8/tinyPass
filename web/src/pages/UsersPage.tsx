@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ArrowUpRight, Copy, Key, Plus, ScrollText, ShieldCheck, Trash2, UserPlus } from 'lucide-react'
-import { api, type APIToken, type User } from '@/lib/api'
+import { api, type APIToken, type User, type Service } from '@/lib/api'
 import { formatDateTime, formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label } from '@/components/ui/primitives'
@@ -45,6 +45,11 @@ export function UsersPage() {
   const [uRole, setURole] = useState<'admin' | 'member'>('member')
 
   const [tokenName, setTokenName] = useState('')
+  const [tokenService, setTokenService] = useState('all')
+  const [tokenMode, setTokenMode] = useState<'scoped' | 'full'>('scoped')
+  const [tokenPermissions, setTokenPermissions] = useState<string[]>(['inspect'])
+  const [tokenConfirm, setTokenConfirm] = useState(true)
+  const [tokenServices, setTokenServices] = useState<Service[]>([])
   const [newTokenPlain, setNewTokenPlain] = useState('')
 
   const load = async () => {
@@ -62,6 +67,7 @@ export function UsersPage() {
 
   useEffect(() => {
     load()
+    api.listServices().then(setTokenServices).catch(() => {})
   }, [])
 
   const handleCreateUser = async (e: React.FormEvent) => {
@@ -103,7 +109,9 @@ export function UsersPage() {
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault()
     try {
-      const res = await api.createToken({ name: tokenName || 'CI/CD Token', expires_in_days: 90 })
+      if (tokenMode === 'full' && !confirm(lang === 'zh' ? '确认创建完整用户权限令牌?' : 'Create a token with all of your account permissions?')) return
+      const target = tokenService === 'all' ? undefined : tokenService
+      const res = await api.createToken({ name: tokenName || 'CI/CD Token', expires_in_days: 90, scope: tokenMode, ...(tokenMode === 'scoped' ? { service_id: target, permissions: target ? tokenPermissions : ['inspect'], require_confirmation: !!target && tokenConfirm } : {}) })
       setNewTokenPlain(res.plaintext)
       setTokenName('')
       toast.success(lang === 'zh' ? 'API 令牌已生成，请立即复制保存（此后不再展示明文）' : 'API token created — copy it now.')
@@ -249,9 +257,34 @@ export function UsersPage() {
               <CardDescription>{t('users.tokenDesc')}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <form onSubmit={handleCreateToken} className="flex max-w-md flex-col gap-2 sm:flex-row">
+              <form onSubmit={handleCreateToken} className="space-y-3 max-w-lg">
                 <Input placeholder={t('users.tokenPlaceholder')} value={tokenName} onChange={(e) => setTokenName(e.target.value)} />
-                <Button type="submit" size="sm">
+                <Select value={tokenMode} onValueChange={(v) => setTokenMode(v as 'scoped' | 'full')}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="scoped">{lang === 'zh' ? '最小权限令牌' : 'Scoped token'}</SelectItem>
+                    <SelectItem value="full">{lang === 'zh' ? '完整用户权限' : 'Full account permissions'}</SelectItem>
+                  </SelectContent>
+                </Select>
+                {tokenMode === 'scoped' && <>
+                  <Select value={tokenService} onValueChange={(v) => { setTokenService(v); setTokenPermissions(['inspect']) }}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">{lang === 'zh' ? '所有可见服务（仅状态）' : 'All visible services (status only)'}</SelectItem>
+                      {tokenServices.map(s => <SelectItem key={s.id} value={s.id}>{s.name} · {s.environment_id} · {s.project_id}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  {tokenService !== 'all' && <div className="space-y-2">
+                    {['inspect','deploy','logs','secrets','terminal','change','delete'].map(permission => (
+                      <label key={permission} className="flex items-center gap-2 text-xs">
+                        <input type="checkbox" checked={tokenPermissions.includes(permission)} onChange={(e) => setTokenPermissions(prev => e.target.checked ? [...prev, permission] : prev.filter(p => p !== permission))} />
+                        {permission}
+                      </label>
+                    ))}
+                    <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={tokenConfirm} onChange={e => setTokenConfirm(e.target.checked)} />{lang === 'zh' ? '变更需要显式确认' : 'Require explicit confirmation for changes'}</label>
+                  </div>}
+                </>}
+                <Button type="submit" size="sm" disabled={tokenMode === 'scoped' && tokenService !== 'all' && tokenPermissions.length === 0}>
                   <Plus className="h-3.5 w-3.5" /> {t('users.generateToken')}
                 </Button>
               </form>
@@ -275,6 +308,7 @@ export function UsersPage() {
                   <TableRow>
                     <TableHead>{t('users.colTokenName')}</TableHead>
                     <TableHead>{t('users.colPrefix')}</TableHead>
+                    <TableHead>{lang === 'zh' ? '权限范围' : 'Scope'}</TableHead>
                     <TableHead>{t('users.colLastUsed')}</TableHead>
                     <TableHead className="text-right">{t('users.colRevoke')}</TableHead>
                   </TableRow>
@@ -284,6 +318,7 @@ export function UsersPage() {
                     <TableRow key={tok.id}>
                       <TableCell className="font-medium">{tok.name}</TableCell>
                       <TableCell className="font-mono text-muted-foreground">{tok.prefix}••••••••</TableCell>
+                      <TableCell className="max-w-48 break-all text-xs">{tok.scope || 'full'}</TableCell>
                       <TableCell className="font-mono text-muted-foreground">{formatRelativeTime(tok.last_used_at, lang)}</TableCell>
                       <TableCell className="text-right">
                         <Button variant="ghost" size="icon" className="h-7 w-7 text-rose-400" onClick={() => handleDeleteToken(tok.id)}>

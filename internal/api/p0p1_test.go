@@ -222,7 +222,7 @@ func TestP0P1APIs_EndToEnd(t *testing.T) {
 		ClonedServices int               `json:"cloned_services"`
 	}
 	_ = json.Unmarshal(cloneRec.Body.Bytes(), &cloneOut)
-	if cloneOut.ClonedServices != 1 || cloneOut.Environment.SharedEnv != "GLOBAL_KEY=prod_val" {
+	if cloneOut.ClonedServices != 1 || cloneOut.Environment.SharedEnv != "GLOBAL_KEY="+store.RequiredCloneValue {
 		t.Fatalf("unexpected clone output: %+v", cloneOut)
 	}
 

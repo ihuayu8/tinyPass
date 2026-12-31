@@ -66,6 +66,7 @@ func setupNodeVisibilityServer(t *testing.T, localDockerAvail bool) (*Server, *s
 	q := queue.NewManager(st, h, dir, 1, logger)
 	mon := monitor.NewService(st, localNode.ID, monitor.NewNodeCollector(dc), nil, "0.5.0", logger)
 	bkp := backup.NewService(st, exec, dir, logger)
+	bkp.SetPlatformSecretKey("test-secret-key-32-chars-minimum!!")
 	authSvc := auth.NewService(st, "test-secret-key-32-chars-minimum!!")
 	srv := NewServer(cfg, "0.5.0", st, authSvc, h, q, mon, bkp, nil, nil, logger)
 	return srv, st, mon, localNode.ID, rawToken

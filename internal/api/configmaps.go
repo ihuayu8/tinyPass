@@ -471,8 +471,8 @@ func (s *Server) handleUpdateConfigMap(w http.ResponseWriter, r *http.Request) {
 		"auto_reloaded_service": autoReloaded,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"configmap":             maskConfigMapForAPI(*loaded, false),
-		"data_changed":          dataChanged,
+		"configmap":              maskConfigMapForAPI(*loaded, false),
+		"data_changed":           dataChanged,
 		"auto_reloaded_services": autoReloaded,
 	})
 }
@@ -874,13 +874,30 @@ func (s *Server) handleUpdateServiceConfigRefs(w http.ResponseWriter, r *http.Re
 		if mt == "" {
 			mt = "file"
 		}
-		if mt != "file" && mt != "env_from" {
-			writeErr(w, http.StatusBadRequest, "mount_type must be file or env_from")
+		if mt != "file" && mt != "env_from" && mt != "build_secret" {
+			writeErr(w, http.StatusBadRequest, "mount_type must be file, env_from or build_secret")
 			return
 		}
 		ref.MountType = mt
 
-		if mt == "file" {
+		if mt == "build_secret" {
+			if cm.Kind != "secret" || svc.Type == "compose" || svc.SourceType != "git" || !docker.ValidBuildSecretID(strings.TrimSpace(ref.MountPath)) || strings.TrimSpace(ref.SubKey) == "" {
+				writeErr(w, http.StatusBadRequest, "build_secret requires a Git app, Secret key, and valid BuildKit secret ID")
+				return
+			}
+			if _, ok := data[ref.SubKey]; !ok {
+				writeErr(w, http.StatusBadRequest, "build secret key not found")
+				return
+			}
+			key := "build_secret:" + ref.MountPath
+			if seenMountTarget[key] {
+				writeErr(w, http.StatusBadRequest, "duplicate BuildKit secret ID")
+				return
+			}
+			seenMountTarget[key] = true
+			ref.EnvPrefix = ""
+			ref.TargetSubService = ""
+		} else if mt == "file" {
 			if err := validateConfigMapMountPath(ref.MountPath); err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return

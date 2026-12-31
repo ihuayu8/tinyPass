@@ -39,6 +39,8 @@
 
 ---
 
+[MCP capability inventory](docs/mcp-capabilities.md) · [Deployment and recovery support matrix](docs/p0-p1-support.md)
+
 ## Key Features
 
 ### Container Delivery & Docker Swarm Orchestration
@@ -79,7 +81,7 @@
 ### Security, Developer Experience & AI / MCP
 - **Multi-User RBAC & Security**: Global roles (`owner`, `admin`, `member`), project-scoped roles (`developer`, `viewer`), RFC 6238 **TOTP 2FA**, Personal API Tokens (`tp_...`), AES-256-GCM secret encryption, full audit log, and one-click hot platform snapshot export.
 - **Interactive Web Terminal**: Built-in `xterm.js` PTY terminal over WebSocket for both local and remote Agent containers.
-- **External MCP Server**: Built-in Model Context Protocol server (Streamable HTTP `/mcp` and legacy SSE `/mcp/sse`) exposing **19 DevOps tools** and **4 live resources** for Cursor, Claude Desktop, Windsurf, and Antigravity.
+- **External MCP Server**: Built-in Model Context Protocol server (Streamable HTTP `/mcp` and legacy SSE `/mcp/sse`) exposing **37 DevOps tools** and **5 live resources** for Cursor, Claude Desktop, Windsurf, and Antigravity.
 - **In-Page AI DevOps Copilot**: Global `⌘J` / `Ctrl+J` assistant supporting OpenAI, DeepSeek, Gemini, Anthropic Claude, OpenRouter, and Ollama with persistent chat sessions, Markdown rendering, real-time streaming, and tool execution trace cards.
 - **Bilingual & Mobile-Ready UI**: Embedded React 19 + Tailwind CSS v4 + shadcn/ui console with English / 简体中文 switching and responsive mobile adaptation.
 
@@ -239,7 +241,7 @@ tinyPass/
 │   ├── crypto/          # Password hashing & AES-256-GCM secret encryption
 │   ├── docker/          # Lightweight Docker Engine & Swarm REST client, migration & PTY exec
 │   ├── hub/             # Control plane <-> Agent WebSocket hub & protocol
-│   ├── mcp/             # Model Context Protocol server (19 tools, 4 resources)
+│   ├── mcp/             # Model Context Protocol server (37 tools, 5 resources)
 │   ├── monitor/         # 3-tier telemetry collector, downsampling, uptime probes & alerting
 │   ├── netutil/         # Public IP validation & helpers
 │   ├── proxy/           # Built-in Go reverse proxy, certmagic TLS & Cloudflare DNS-01

@@ -20,6 +20,8 @@ type job struct {
 	deploymentID     string
 	serviceID        string
 	overrideImageTag string
+	snapshotID       string
+	sourceCommitSHA  string
 }
 
 // NotifyHook dispatches system notifications (deploy_success / deploy_failed).
@@ -35,7 +37,9 @@ type Manager struct {
 	logger     *slog.Logger
 	notifyHook NotifyHook
 
-	ch chan job
+	ch             chan job
+	enqueueMu      sync.Mutex
+	activeServices map[string]string
 
 	runMu          sync.Mutex
 	runningCancels map[string]context.CancelFunc
@@ -56,6 +60,7 @@ func NewManager(st *store.Store, h *hub.Hub, dataDir string, workers int, logger
 		workers:        workers,
 		logger:         logger,
 		ch:             make(chan job, 64),
+		activeServices: make(map[string]string),
 		runningCancels: make(map[string]context.CancelFunc),
 		cancelled:      make(map[string]bool),
 		logSubs:        make(map[string]map[chan string]struct{}),
@@ -74,6 +79,7 @@ func (m *Manager) notifyDeploy(eventType, title, body, severity string) {
 }
 
 func (m *Manager) Start(ctx context.Context) {
+	go m.reconcileLoop(ctx)
 	for i := 0; i < m.workers; i++ {
 		go m.worker(ctx)
 	}
@@ -81,15 +87,44 @@ func (m *Manager) Start(ctx context.Context) {
 
 // Enqueue creates a Deployment record and schedules it for execution.
 func (m *Manager) Enqueue(ctx context.Context, svc *store.Service, triggerType, triggeredBy string) (*store.Deployment, error) {
-	return m.enqueueInternal(ctx, svc, triggerType, triggeredBy, "")
+	return m.enqueueInternal(ctx, svc, triggerType, triggeredBy, "", "")
 }
 
 // EnqueueRollback re-deploys a historical successful image tag via the same zero-downtime pipeline.
 func (m *Manager) EnqueueRollback(ctx context.Context, svc *store.Service, targetImageTag, triggeredBy string) (*store.Deployment, error) {
-	return m.enqueueInternal(ctx, svc, "rollback", triggeredBy, targetImageTag)
+	return m.enqueueInternal(ctx, svc, "rollback", triggeredBy, targetImageTag, "")
 }
 
-func (m *Manager) enqueueInternal(ctx context.Context, svc *store.Service, triggerType, triggeredBy, overrideImageTag string) (*store.Deployment, error) {
+func automaticTrigger(t string) bool {
+	return t == "webhook" || t == "cron" || t == "auto" || t == "autodeploy"
+}
+func fromDurable(j store.DeploymentJob) job {
+	return job{deploymentID: j.DeploymentID, serviceID: j.ServiceID, overrideImageTag: j.OverrideImage, snapshotID: j.SnapshotID, sourceCommitSHA: j.SourceSHA}
+}
+func (m *Manager) enqueueInternal(ctx context.Context, svc *store.Service, triggerType, triggeredBy, overrideImageTag, snapshotID string, sourceSHA ...string) (*store.Deployment, error) {
+	m.enqueueMu.Lock()
+	defer m.enqueueMu.Unlock()
+	if m.activeServices == nil {
+		m.activeServices = map[string]string{}
+	}
+	if active := m.activeServices[svc.ID]; active != "" {
+		dep, err := m.store.GetDeploymentByID(ctx, active)
+		if automaticTrigger(triggerType) && err == nil && dep.Status == "queued" && automaticTrigger(dep.TriggerType) {
+			return dep, nil
+		}
+		return nil, fmt.Errorf("service already has a queued or active deployment")
+	}
+	if fresh, err := m.store.GetServiceByID(ctx, svc.ID); err != nil {
+		return nil, err
+	} else {
+		svc = fresh
+	}
+	if svc.Status == "pending_cleanup" || svc.Status == "reconciling" {
+		return nil, fmt.Errorf("service is pending cleanup")
+	}
+	if len(m.ch) >= cap(m.ch) {
+		return nil, fmt.Errorf("deployment queue full")
+	}
 	depID := store.NewID()
 	logPath := filepath.Join(m.dataDir, "logs", "deployments", depID+".log")
 	dep := &store.Deployment{
@@ -98,22 +133,30 @@ func (m *Manager) enqueueInternal(ctx context.Context, svc *store.Service, trigg
 		ServiceName: svc.Name,
 		NodeID:      svc.NodeID,
 		Status:      "queued",
+		Phase:       "queued",
 		TriggerType: triggerType,
 		TriggeredBy: triggeredBy,
 		ImageTag:    overrideImageTag,
 		LogPath:     logPath,
 		StartedAt:   time.Now().Unix(),
 	}
-	if err := m.store.CreateDeployment(ctx, dep); err != nil {
+	var promotionSHA string
+	if len(sourceSHA) > 0 {
+		promotionSHA = sourceSHA[0]
+	}
+	durable := store.DeploymentJob{DeploymentID: depID, ServiceID: svc.ID, OverrideImage: overrideImageTag, SnapshotID: snapshotID, SourceSHA: promotionSHA, PriorStatus: svc.Status, PriorContainer: svc.ContainerID, PriorDeployment: svc.CurrentDeploymentID}
+	if err := m.store.CreateQueuedDeployment(ctx, dep, durable); err != nil {
 		return nil, err
 	}
-	_ = m.store.UpdateServiceRuntime(ctx, svc.ID, "deploying", svc.ContainerID, depID)
-
+	m.activeServices[svc.ID] = depID
 	select {
-	case m.ch <- job{deploymentID: depID, serviceID: svc.ID, overrideImageTag: overrideImageTag}:
+	case m.ch <- fromDurable(durable):
 		return dep, nil
 	default:
-		_ = m.store.UpdateDeployment(ctx, depID, "failed", "", "", "deployment queue full", time.Now().Unix())
+		delete(m.activeServices, svc.ID)
+		if err := m.store.RejectQueuedDeployment(ctx, durable, "failed", "deployment queue full"); err != nil {
+			return nil, fmt.Errorf("deployment queue full; state restoration failed: %w", err)
+		}
 		return nil, fmt.Errorf("deployment queue full")
 	}
 }
@@ -173,13 +216,30 @@ func (m *Manager) worker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case j := <-m.ch:
-			m.runJob(ctx, j)
+			// Serialize the queued-to-building transition with admission/dedup.
+			m.enqueueMu.Lock()
+			dep, err := m.store.GetDeploymentByID(ctx, j.deploymentID)
+			started := err == nil && dep.Status == "queued"
+			if started {
+				started = m.store.UpdateDeployment(ctx, j.deploymentID, "building", "", "", "", 0) == nil
+			}
+			m.enqueueMu.Unlock()
+			if started {
+				m.runJob(ctx, j)
+			}
+			m.enqueueMu.Lock()
+			if m.activeServices[j.serviceID] == j.deploymentID {
+				delete(m.activeServices, j.serviceID)
+			}
+			m.enqueueMu.Unlock()
 		}
 	}
 }
 
 // Cancel aborts a queued or currently executing deployment cleanly.
 func (m *Manager) Cancel(ctx context.Context, deploymentID string) error {
+	m.enqueueMu.Lock()
+	defer m.enqueueMu.Unlock()
 	dep, err := m.store.GetDeploymentByID(ctx, deploymentID)
 	if err != nil {
 		return err
@@ -188,6 +248,28 @@ func (m *Manager) Cancel(ctx context.Context, deploymentID string) error {
 		return fmt.Errorf("deployment already finished (%s)", dep.Status)
 	}
 
+	if dep.Status == "queued" {
+		d, err := m.store.GetDeploymentJob(ctx, deploymentID)
+		if err != nil {
+			// Pre-upgrade queued record: no exact predecessor is available. Cancel
+			// it without claiming a prior version is ready or overwriting another job.
+			if err = m.store.UpdateDeployment(ctx, dep.ID, "cancelled", dep.ImageTag, dep.CommitSHA, "legacy queued deployment cancelled", time.Now().Unix()); err != nil {
+				return err
+			}
+			if svc, e := m.store.GetServiceByID(ctx, dep.ServiceID); e == nil && svc.CurrentDeploymentID == dep.ID && svc.Status == "deploying" {
+				return m.store.RestoreServiceRuntime(ctx, svc.ID, "error", svc.ContainerID, dep.ID)
+			}
+			return nil
+		}
+		if err = m.store.RejectQueuedDeployment(ctx, d, "cancelled", "cancelled by user"); err != nil {
+			return err
+		}
+		// Worker will ignore the cancelled durable record even if already buffered.
+		if m.activeServices[dep.ServiceID] == deploymentID {
+			delete(m.activeServices, dep.ServiceID)
+		}
+		return nil
+	}
 	m.runMu.Lock()
 	m.cancelled[deploymentID] = true
 	cancelFn := m.runningCancels[deploymentID]
@@ -209,7 +291,7 @@ func (m *Manager) Cancel(ctx context.Context, deploymentID string) error {
 	if svc, serr := m.store.GetServiceByID(ctx, dep.ServiceID); serr == nil && svc != nil && svc.Status == "deploying" {
 		nextSt := "idle"
 		if svc.ContainerID != "" {
-			nextSt = "running"
+			nextSt = "error"
 		}
 		_ = m.store.UpdateServiceRuntime(ctx, svc.ID, nextSt, svc.ContainerID, "")
 	}
@@ -223,11 +305,14 @@ func (m *Manager) isCancelled(deploymentID string) bool {
 }
 
 func (m *Manager) runJob(ctx context.Context, j job) {
-	if m.isCancelled(j.deploymentID) {
-		return
-	}
 	depCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	m.runMu.Lock()
+	if m.cancelled[j.deploymentID] {
+		delete(m.cancelled, j.deploymentID)
+		m.runMu.Unlock()
+		cancel()
+		return
+	}
 	m.runningCancels[j.deploymentID] = cancel
 	m.runMu.Unlock()
 	defer func() {
@@ -255,7 +340,6 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		m.emitLog(j.deploymentID, logFile, line)
 	}
 
-	_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "building", "", "", "", 0)
 	logFn(fmt.Sprintf("Starting deployment %s for service %q on node %s", j.deploymentID, svc.Name, svc.NodeID))
 
 	// Resolve private registry credentials (explicit registry_id first, then automatic match by image host)
@@ -309,23 +393,49 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 	}
 
 	opts := docker.DeployOptions{
+		OnPhase: func(phase string) {
+			if err := m.store.SetDeploymentPhase(depCtx, j.deploymentID, phase); err != nil {
+				m.logger.Warn("deployment phase", "deployment", j.deploymentID, "err", err)
+			}
+		},
 		RegistryAuth:      regAuth,
 		ComposeRegistries: composeRegs,
 		OverrideImageTag:  j.overrideImageTag,
 		OnContainerReady: func(newCID string) error {
 			// Persist new container ID and atomically flip Go reverse proxy routes BEFORE stopping old container
-			_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, "running", newCID, j.deploymentID)
+			_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, "deploying", newCID, j.deploymentID)
 			return m.hub.SyncNodeRoutes(depCtx, svc.NodeID)
 		},
 	}
 
 	deploySvc, configMounts, appliedByRefID, prepErr := m.prepareServiceForDeploy(depCtx, svc, logFn)
+	originalSHA := j.sourceCommitSHA
+	if j.snapshotID != "" {
+		v, e := m.loadReleaseSnapshot(depCtx, j.snapshotID, svc)
+		prepErr = e
+		if e == nil {
+			cp := v.Service
+			cp.ContainerID = svc.ContainerID
+			cp.CurrentDeploymentID = svc.CurrentDeploymentID
+			cp.GitToken = svc.GitToken
+			cp.GitSSHKey = svc.GitSSHKey
+			cp.Domains = svc.Domains
+			deploySvc = &cp
+			configMounts = v.ConfigMounts
+			appliedByRefID = v.RefVersions
+			originalSHA = v.CommitSHA
+		}
+	}
+	if prepErr == nil {
+		prepErr = m.saveReleaseSnapshot(depCtx, j.deploymentID, deploySvc, configMounts, appliedByRefID, effectiveImage, originalSHA)
+	}
+
 	if prepErr != nil {
 		logFn("ERROR: " + prepErr.Error())
 		_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "failed", "", "", prepErr.Error(), time.Now().Unix())
 		nextStatus := "error"
 		if svc.ContainerID != "" && svc.ZeroDowntime {
-			nextStatus = "running"
+			nextStatus = "error" // remote state may have rolled back; do not infer readiness
 		}
 		_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, nextStatus, svc.ContainerID, j.deploymentID)
 		m.notifyDeploy(
@@ -337,7 +447,20 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		return
 	}
 	opts.ConfigMounts = configMounts
+	if svc.Type == "compose" && j.snapshotID != "" {
+		opts.ComposeRollbackID = j.snapshotID
+		opts.OverrideImageTag = ""
+	}
 	cid, imageTag, commitSHA, err := m.hub.DeployService(depCtx, deploySvc, j.deploymentID, opts, logFn)
+	if m.isCancelled(j.deploymentID) && err == nil {
+		err = context.Canceled
+	}
+	if commitSHA == "" {
+		commitSHA = originalSHA
+	}
+	if e := m.saveReleaseSnapshot(context.Background(), j.deploymentID, deploySvc, configMounts, appliedByRefID, imageTag, commitSHA, err == nil); e != nil && err == nil {
+		err = fmt.Errorf("deployment snapshot update failed: %w", e)
+	}
 	if err != nil {
 		if m.isCancelled(j.deploymentID) {
 			logFn("==> Deployment aborted due to cancellation")
@@ -360,20 +483,6 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		if svc.ContainerID != "" && svc.ZeroDowntime {
 			nextStatus = "running"
 		}
-		// Double-check live Swarm tasks: a replica may already be running even if readiness probing timed out.
-		if svc.Type != "compose" && effectiveCID != "" {
-			chkCtx, chkCancel := context.WithTimeout(context.Background(), 6*time.Second)
-			if tasks, terr := m.hub.ListServiceTasks(chkCtx, svc); terr == nil {
-				for _, t := range tasks {
-					if t.DesiredState == "running" && t.State == "running" && t.ContainerID != "" {
-						nextStatus = "running"
-						logFn(fmt.Sprintf("==> Detected running Swarm replica task (%.12s); keeping service status as running", t.ContainerID))
-						break
-					}
-				}
-			}
-			chkCancel()
-		}
 
 		_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, nextStatus, effectiveCID, j.deploymentID)
 		if nextStatus == "running" {
@@ -389,10 +498,14 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		return
 	}
 
-	_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, "running", cid, j.deploymentID)
+	_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, "deploying", cid, j.deploymentID)
+	_ = m.store.SetDeploymentPhase(depCtx, j.deploymentID, "route")
 	logFn("==> Syncing reverse proxy routes & automatic HTTPS ...")
-	if syncErr := m.hub.SyncNodeRoutes(depCtx, svc.NodeID); syncErr != nil {
-		logFn("[warn] route sync: " + syncErr.Error())
+	if syncErr := m.hub.ConfirmServiceRoutes(depCtx, svc); syncErr != nil {
+		logFn("ERROR: workload ready, entrance route sync failed: " + syncErr.Error())
+		_ = m.store.UpdateServiceRuntime(context.Background(), svc.ID, "route_error", cid, j.deploymentID)
+		_ = m.store.UpdateDeployment(context.Background(), j.deploymentID, "failed", imageTag, commitSHA, "workload ready; route sync failed: "+syncErr.Error(), time.Now().Unix())
+		return
 	}
 
 	if len(appliedByRefID) > 0 {
@@ -401,6 +514,8 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		}
 	}
 	_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "success", imageTag, commitSHA, "", time.Now().Unix())
+	_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, "running", cid, j.deploymentID)
+	logFn("==> All target workload replicas ready; configured proxy acknowledged. External DNS/TLS/HTTP reachability is monitored separately.")
 	logFn("==> Deployment succeeded!")
 	m.logger.Info("deployment succeeded", "deployment", j.deploymentID, "service", svc.Name)
 	m.notifyDeploy(
