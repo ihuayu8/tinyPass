@@ -567,6 +567,65 @@ type PlatformBackupRecord struct {
 	FinishedAt    int64  `json:"finished_at"`
 }
 
+// ConfigMap represents a reusable, versioned configuration or encrypted secret bundle
+// scoped to global, project, or environment level (Kubernetes ConfigMap / Secret equivalent).
+type ConfigMap struct {
+	ID             string            `json:"id"`
+	Scope          string            `json:"scope"` // global | project | environment
+	ProjectID      string            `json:"project_id"`
+	ProjectName    string            `json:"project_name,omitempty"`
+	EnvironmentID  string            `json:"environment_id"`
+	EnvironmentName string           `json:"environment_name,omitempty"`
+	Name           string            `json:"name"`
+	Kind           string            `json:"kind"` // config | secret
+	Description    string            `json:"description"`
+	Data           map[string]string `json:"data"`
+	Keys           []string          `json:"keys,omitempty"`
+	CurrentVersion int               `json:"current_version"`
+	Immutable      bool              `json:"immutable"`
+	Labels         map[string]string `json:"labels"`
+	RefCount       int               `json:"ref_count,omitempty"`
+	OutdatedCount  int               `json:"outdated_count,omitempty"`
+	CreatedBy      string            `json:"created_by"`
+	CreatedAt      int64             `json:"created_at"`
+	UpdatedAt      int64             `json:"updated_at"`
+}
+
+type ConfigMapRevision struct {
+	ID          string            `json:"id"`
+	ConfigMapID string            `json:"config_map_id"`
+	Version     int               `json:"version"`
+	Data        map[string]string `json:"data"`
+	ChangeNote  string            `json:"change_note"`
+	CreatedBy   string            `json:"created_by"`
+	CreatedAt   int64             `json:"created_at"`
+}
+
+// ServiceConfigRef binds a ConfigMap/Secret to a service as either a file/dir mount or envFrom injection.
+type ServiceConfigRef struct {
+	ID               string `json:"id"`
+	ServiceID        string `json:"service_id"`
+	ServiceName      string `json:"service_name,omitempty"`
+	ServiceStatus    string `json:"service_status,omitempty"`
+	ServiceType      string `json:"service_type,omitempty"`
+	ProjectID        string `json:"project_id,omitempty"`
+	ConfigMapID      string `json:"config_map_id"`
+	ConfigMapName    string `json:"config_map_name,omitempty"`
+	ConfigMapKind    string `json:"config_map_kind,omitempty"`
+	ConfigMapScope   string `json:"config_map_scope,omitempty"`
+	CurrentVersion   int    `json:"current_version,omitempty"`
+	MountType        string `json:"mount_type"` // file | env_from
+	SubKey           string `json:"sub_key"`    // empty = mount all keys as files under MountPath; non-empty = single key to MountPath
+	MountPath        string `json:"mount_path"` // container path when MountType == "file"
+	FileMode         string `json:"file_mode"`  // octal e.g. "0644" or "0600"
+	EnvPrefix        string `json:"env_prefix"` // optional prefix when MountType == "env_from"
+	TargetSubService string `json:"target_sub_service"`
+	PinnedVersion    int    `json:"pinned_version"`  // 0 = follow latest
+	AppliedVersion   int    `json:"applied_version"` // version active in last successful deploy
+	AutoReload       bool   `json:"auto_reload"`
+	CreatedAt        int64  `json:"created_at"`
+}
+
 type AISession struct {
 	ID           string `json:"id"`
 	UserID       string `json:"-"`

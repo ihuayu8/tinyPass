@@ -986,6 +986,7 @@ func (h *Hub) DeployService(ctx context.Context, svc *store.Service, deploymentI
 		RegistryAuth:      opts.RegistryAuth,
 		ComposeRegistries: opts.ComposeRegistries,
 		OverrideImageTag:  opts.OverrideImageTag,
+		ConfigMounts:      opts.ConfigMounts,
 	})
 	if err != nil {
 		return res.ContainerID, res.ImageTag, res.CommitSHA, err

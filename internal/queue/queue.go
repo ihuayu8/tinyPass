@@ -319,7 +319,24 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		},
 	}
 
-	deploySvc := m.prepareServiceForDeploy(depCtx, svc, logFn)
+	deploySvc, configMounts, appliedByRefID, prepErr := m.prepareServiceForDeploy(depCtx, svc, logFn)
+	if prepErr != nil {
+		logFn("ERROR: " + prepErr.Error())
+		_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "failed", "", "", prepErr.Error(), time.Now().Unix())
+		nextStatus := "error"
+		if svc.ContainerID != "" && svc.ZeroDowntime {
+			nextStatus = "running"
+		}
+		_ = m.store.UpdateServiceRuntime(depCtx, svc.ID, nextStatus, svc.ContainerID, j.deploymentID)
+		m.notifyDeploy(
+			"deploy_failed",
+			fmt.Sprintf("服务「%s」部署失败", svc.Name),
+			fmt.Sprintf("部署 ID: %s\n节点: %s\n错误: %s", j.deploymentID, svc.NodeID, prepErr.Error()),
+			"critical",
+		)
+		return
+	}
+	opts.ConfigMounts = configMounts
 	cid, imageTag, commitSHA, err := m.hub.DeployService(depCtx, deploySvc, j.deploymentID, opts, logFn)
 	if err != nil {
 		if m.isCancelled(j.deploymentID) {
@@ -378,6 +395,11 @@ func (m *Manager) runJob(ctx context.Context, j job) {
 		logFn("[warn] route sync: " + syncErr.Error())
 	}
 
+	if len(appliedByRefID) > 0 {
+		if err := m.store.MarkServiceConfigRefsApplied(depCtx, svc.ID, appliedByRefID); err != nil {
+			logFn("[warn] mark configmap applied versions: " + err.Error())
+		}
+	}
 	_ = m.store.UpdateDeployment(depCtx, j.deploymentID, "success", imageTag, commitSHA, "", time.Now().Unix())
 	logFn("==> Deployment succeeded!")
 	m.logger.Info("deployment succeeded", "deployment", j.deploymentID, "service", svc.Name)

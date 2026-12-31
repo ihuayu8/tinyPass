@@ -8,6 +8,7 @@ import {
   Copy,
   Database,
   Edit3,
+  FileKey2,
   GitBranch,
   Globe,
   KeyRound,
@@ -33,6 +34,7 @@ import {
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, StatusDot, Switch, Textarea } from '@/components/ui/primitives'
 import { NodeSelect, pickLowestLoadNode } from '@/components/NodeSelect'
+import { ConfigMapsPanel } from '@/components/ConfigMapsPanel'
 import { ServiceCronJobsPanel } from '@/components/ServiceCronJobsPanel'
 import {
   Dialog,
@@ -652,6 +654,9 @@ export function ProjectDetailPage() {
           <TabsTrigger value="shared-env">
             <KeyRound className="h-3.5 w-3.5 text-amber-400" /> {lang === 'zh' ? '共享变量与引用' : 'Shared .env & Refs'}
           </TabsTrigger>
+          <TabsTrigger value="configmaps">
+            <FileKey2 className="h-3.5 w-3.5 text-sky-400" /> {lang === 'zh' ? '配置中心' : 'ConfigMaps'}
+          </TabsTrigger>
           <TabsTrigger value="cron">
             <Clock className="h-3.5 w-3.5 text-sky-400" /> {lang === 'zh' ? '定时任务' : 'Cron Jobs'}
           </TabsTrigger>
@@ -808,6 +813,15 @@ export function ProjectDetailPage() {
               </CardContent>
             </Card>
           </div>
+        </TabsContent>
+
+        <TabsContent value="configmaps">
+          <ConfigMapsPanel
+            projectId={project.id}
+            projectName={project.name}
+            environments={environments}
+            activeEnvId={activeEnvId}
+          />
         </TabsContent>
 
         <TabsContent value="cron">

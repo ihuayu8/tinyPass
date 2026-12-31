@@ -424,6 +424,7 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 			RegistryAuth:      p.RegistryAuth,
 			ComposeRegistries: p.ComposeRegistries,
 			OverrideImageTag:  p.OverrideImageTag,
+			ConfigMounts:      p.ConfigMounts,
 		}
 		cid, tag, sha, err := r.exec.Deploy(ctx, &p.Service, p.DeploymentID, opts, func(line string) {
 			raw, _ := json.Marshal(hub.DeployLogPayload{DeploymentID: p.DeploymentID, Line: line})

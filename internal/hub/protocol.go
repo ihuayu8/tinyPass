@@ -189,11 +189,12 @@ type RetryTLSResult struct {
 }
 
 type DeployServicePayload struct {
-	DeploymentID      string                `json:"deployment_id"`
-	Service           store.Service         `json:"service"`
-	RegistryAuth      *docker.RegistryAuth  `json:"registry_auth,omitempty"`
-	ComposeRegistries []docker.RegistryAuth `json:"compose_registries,omitempty"`
-	OverrideImageTag  string                `json:"override_image_tag,omitempty"`
+	DeploymentID      string                       `json:"deployment_id"`
+	Service           store.Service                `json:"service"`
+	RegistryAuth      *docker.RegistryAuth         `json:"registry_auth,omitempty"`
+	ComposeRegistries []docker.RegistryAuth        `json:"compose_registries,omitempty"`
+	OverrideImageTag  string                       `json:"override_image_tag,omitempty"`
+	ConfigMounts      []docker.ResolvedConfigMount `json:"config_mounts,omitempty"`
 }
 
 type DeployLogPayload struct {

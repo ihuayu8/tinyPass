@@ -591,6 +591,52 @@ func (s *Store) migrate(ctx context.Context) error {
 			finished_at BIGINT NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_platform_backups_created ON platform_backups(created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS config_maps (
+			id TEXT PRIMARY KEY,
+			scope TEXT NOT NULL DEFAULT 'project',
+			project_id TEXT NOT NULL DEFAULT '',
+			environment_id TEXT NOT NULL DEFAULT '',
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL DEFAULT 'config',
+			description TEXT NOT NULL DEFAULT '',
+			data_enc TEXT NOT NULL DEFAULT '',
+			current_version INTEGER NOT NULL DEFAULT 1,
+			immutable BOOLEAN NOT NULL DEFAULT FALSE,
+			labels_json TEXT NOT NULL DEFAULT '{}',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			UNIQUE(scope, project_id, environment_id, name)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_config_maps_scope ON config_maps(scope, project_id, environment_id)`,
+		`CREATE TABLE IF NOT EXISTS config_map_revisions (
+			id TEXT PRIMARY KEY,
+			config_map_id TEXT NOT NULL REFERENCES config_maps(id) ON DELETE CASCADE,
+			version INTEGER NOT NULL,
+			data_enc TEXT NOT NULL DEFAULT '',
+			change_note TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			UNIQUE(config_map_id, version)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_config_map_revisions_cm ON config_map_revisions(config_map_id, version DESC)`,
+		`CREATE TABLE IF NOT EXISTS service_config_refs (
+			id TEXT PRIMARY KEY,
+			service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+			config_map_id TEXT NOT NULL REFERENCES config_maps(id) ON DELETE RESTRICT,
+			mount_type TEXT NOT NULL DEFAULT 'file',
+			sub_key TEXT NOT NULL DEFAULT '',
+			mount_path TEXT NOT NULL DEFAULT '',
+			file_mode TEXT NOT NULL DEFAULT '0644',
+			env_prefix TEXT NOT NULL DEFAULT '',
+			target_sub_service TEXT NOT NULL DEFAULT '',
+			pinned_version INTEGER NOT NULL DEFAULT 0,
+			applied_version INTEGER NOT NULL DEFAULT 0,
+			auto_reload BOOLEAN NOT NULL DEFAULT FALSE,
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_service_config_refs_svc ON service_config_refs(service_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_service_config_refs_cm ON service_config_refs(config_map_id)`,
 	}
 
 	for _, stmt := range stmts {

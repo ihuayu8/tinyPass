@@ -17,6 +17,7 @@ import { UsersPage } from '@/pages/UsersPage'
 import { AuditLogsPage } from '@/pages/AuditLogsPage'
 import { RegistriesPage } from '@/pages/RegistriesPage'
 import { TemplatesPage } from '@/pages/TemplatesPage'
+import { ConfigMapsPage } from '@/pages/ConfigMapsPage'
 import { MigratePage } from '@/pages/MigratePage'
 import { SettingsPage } from '@/pages/SettingsPage'
 
@@ -88,6 +89,7 @@ function AppRoutes() {
             <Route path="/nodes" element={<NodesPage canDiagnose={canDiagnose} />} />
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/projects/:id" element={<ProjectDetailPage />} />
+            <Route path="/configmaps" element={<ConfigMapsPage user={user} />} />
             <Route path="/templates" element={<TemplatesPage />} />
             <Route path="/migrate" element={<MigratePage />} />
             <Route path="/services/:id" element={<ServiceDetailPage canDiagnose={canDiagnose} />} />

@@ -1,13 +1,17 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
+  AlertTriangle,
   Box,
+  CheckCircle2,
   Code2,
   Copy,
   Cpu,
   Eye,
   EyeOff,
   FileCode,
+  FileKey2,
   HardDrive,
   HeartPulse,
   KeyRound,
@@ -22,10 +26,12 @@ import {
 } from 'lucide-react'
 import {
   api,
+  type ConfigMapItem,
   type FileMount,
   type NodeItem,
   type Registry,
   type Service,
+  type ServiceConfigRef,
   type VolumeMount,
 } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
@@ -66,7 +72,7 @@ interface ServiceConfigTabProps {
   onDeploy: () => Promise<void>
 }
 
-type SectionKey = 'general' | 'env' | 'mounts' | 'swarm' | 'health' | 'advanced'
+type SectionKey = 'general' | 'env' | 'configmaps' | 'mounts' | 'swarm' | 'health' | 'advanced'
 
 export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }: ServiceConfigTabProps) {
   const { lang, t } = useI18n()
@@ -108,6 +114,21 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
   const [fileMounts, setFileMounts] = useState<FileMount[]>(svc.file_mounts ?? [])
   const [newFilePath, setNewFilePath] = useState('')
   const [newFileContent, setNewFileContent] = useState('')
+
+  // ConfigMap / Secret Bindings
+  const [availableCMs, setAvailableCMs] = useState<ConfigMapItem[]>([])
+  const [configRefs, setConfigRefs] = useState<ServiceConfigRef[]>([])
+  const [configRefsDirty, setConfigRefsDirty] = useState(false)
+  const [cmLoading, setCmLoading] = useState(false)
+  const [newRefCMId, setNewRefCMId] = useState('')
+  const [newRefMountType, setNewRefMountType] = useState<'file' | 'env_from'>('file')
+  const [newRefSubKey, setNewRefSubKey] = useState('__all__')
+  const [newRefMountPath, setNewRefMountPath] = useState('/etc/app/config')
+  const [newRefFileMode, setNewRefFileMode] = useState('0644')
+  const [newRefEnvPrefix, setNewRefEnvPrefix] = useState('')
+  const [newRefSubService, setNewRefSubService] = useState('')
+  const [newRefPinnedVer, setNewRefPinnedVer] = useState('0')
+  const [newRefAutoReload, setNewRefAutoReload] = useState(false)
 
   // Swarm, Replicas, Resources & Restart
   const [replicas, setReplicas] = useState(String(svc.replicas || 1))
@@ -166,6 +187,85 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
     setWebhookSecret(svc.webhook_secret || '')
     setLabelRows(Object.entries(svc.custom_labels ?? {}).map(([k, v]) => ({ key: k, value: v })))
   }, [svc.id, svc.updated_at])
+
+  const loadConfigMaps = async () => {
+    setCmLoading(true)
+    try {
+      const [avail, bound] = await Promise.all([
+        api.listConfigMaps({ service_id: svc.id }),
+        api.listServiceConfigRefs(svc.id),
+      ])
+      setAvailableCMs(avail)
+      setConfigRefs(bound)
+      setConfigRefsDirty(false)
+      if (!newRefCMId && avail.length > 0) {
+        setNewRefCMId(avail[0].id)
+      }
+    } catch {
+      // ignore if user has limited access
+    } finally {
+      setCmLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadConfigMaps()
+  }, [svc.id, svc.updated_at])
+
+  const selectedCM = useMemo(
+    () => availableCMs.find((c) => c.id === newRefCMId) ?? null,
+    [availableCMs, newRefCMId],
+  )
+
+  const handleAddConfigRef = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedCM) {
+      toast.error(lang === 'zh' ? '请先选择一个配置项' : 'Select a ConfigMap or Secret')
+      return
+    }
+    if (newRefMountType === 'file') {
+      if (!newRefMountPath.trim() || !newRefMountPath.trim().startsWith('/')) {
+        toast.error(lang === 'zh' ? '文件/目录挂载路径必须以 / 开头' : 'Mount path must start with /')
+        return
+      }
+    }
+    const refItem: ServiceConfigRef = {
+      config_map_id: selectedCM.id,
+      config_map_name: selectedCM.name,
+      config_map_kind: selectedCM.kind,
+      config_map_scope: selectedCM.scope,
+      current_version: selectedCM.current_version,
+      mount_type: newRefMountType,
+      sub_key: newRefMountType === 'file' && newRefSubKey !== '__all__' ? newRefSubKey : '',
+      mount_path: newRefMountType === 'file' ? newRefMountPath.trim() : '',
+      file_mode: newRefFileMode.trim() || (selectedCM.kind === 'secret' ? '0600' : '0644'),
+      env_prefix: newRefMountType === 'env_from' ? newRefEnvPrefix.trim() : '',
+      target_sub_service: svc.type === 'compose' ? newRefSubService.trim() : '',
+      pinned_version: Math.max(0, Number(newRefPinnedVer) || 0),
+      applied_version: 0,
+      auto_reload: newRefAutoReload,
+      needs_rollout: true,
+    }
+    setConfigRefs((prev) => [...prev, refItem])
+    setConfigRefsDirty(true)
+    setNewRefSubKey('__all__')
+    setNewRefEnvPrefix('')
+    setNewRefPinnedVer('0')
+  }
+
+  const handleSaveConfigRefsOnly = async () => {
+    setSaving(true)
+    try {
+      const saved = await api.updateServiceConfigRefs(svc.id, configRefs)
+      setConfigRefs(saved)
+      setConfigRefsDirty(false)
+      toast.success(lang === 'zh' ? '配置中心绑定已保存（部署后生效）' : 'ConfigMap bindings saved')
+    } catch (err: any) {
+      toast.error(err?.message || 'Save failed')
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const switchEnvMode = (next: 'kv' | 'raw') => {
     if (next === envMode) return
@@ -259,6 +359,12 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
         custom_labels: labelsMap,
       })
 
+      if (configRefsDirty) {
+        const savedRefs = await api.updateServiceConfigRefs(svc.id, configRefs)
+        setConfigRefs(savedRefs)
+        setConfigRefsDirty(false)
+      }
+
       toast.success(
         andDeploy
           ? lang === 'zh' ? '配置已保存，正在触发 Docker Swarm 更新...' : 'Saved! Triggering Swarm rollout...'
@@ -282,6 +388,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
   const sections: { id: SectionKey; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
     { id: 'general', label: lang === 'zh' ? '基础与源码构建' : 'General & Source', icon: Box },
     { id: 'env', label: lang === 'zh' ? '环境变量' : 'Environment', icon: KeyRound, badge: envMode === 'kv' ? envRows.length : parseEnvToRows(envRaw).length },
+    { id: 'configmaps', label: lang === 'zh' ? '配置中心 (ConfigMap)' : 'ConfigMaps & Secrets', icon: FileKey2, badge: configRefs.length },
     { id: 'mounts', label: lang === 'zh' ? '数据卷与文件挂载' : 'Volumes & Mounts', icon: HardDrive, badge: volumes.length + fileMounts.length },
     { id: 'swarm', label: lang === 'zh' ? 'Swarm 与资源配额' : 'Swarm & Resources', icon: Cpu },
     { id: 'health', label: lang === 'zh' ? '健康检查与滚动更新' : 'Health & Rollout', icon: HeartPulse },
@@ -658,6 +765,338 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                 )}
               </CardContent>
             </Card>
+          )}
+
+          {/* SECTION 2.5: CONFIGMAPS & SECRETS */}
+          {section === 'configmaps' && (
+            <div className="space-y-4">
+              <Card>
+                <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2">
+                      <FileKey2 className="h-4 w-4 text-sky-400" />
+                      {lang === 'zh' ? '绑定配置中心 (ConfigMap / Secret)' : 'Bound ConfigMaps & Secrets'}
+                    </CardTitle>
+                    <CardDescription>
+                      {lang === 'zh'
+                        ? '支持挂载为容器只读文件/目录（通过 Docker Swarm 原生 Config/Secret 安全分发）或整包注入环境变量 (envFrom)。'
+                        : 'Mount reusable ConfigMaps/Secrets as read-only files/directories via native Docker Swarm Config/Secret, or inject as envFrom.'}
+                    </CardDescription>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Link to="/configmaps">
+                      <Button type="button" size="sm" variant="outline" className="h-7 text-xs">
+                        {lang === 'zh' ? '管理配置中心' : 'Manage ConfigMaps'}
+                      </Button>
+                    </Link>
+                    {configRefsDirty && (
+                      <Button type="button" size="sm" className="h-7 text-xs" disabled={saving} onClick={handleSaveConfigRefsOnly}>
+                        <Save className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存绑定' : 'Save Bindings'}
+                      </Button>
+                    )}
+                  </div>
+                </CardHeader>
+
+                <CardContent className="space-y-4">
+                  {cmLoading ? (
+                    <div className="py-6 text-center text-xs font-mono text-muted-foreground">
+                      {lang === 'zh' ? '加载配置绑定中...' : 'Loading bindings...'}
+                    </div>
+                  ) : configRefs.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+                      {lang === 'zh'
+                        ? '暂未绑定任何 ConfigMap 或 Secret，可在下方选择可用配置项进行挂载或注入。'
+                        : 'No ConfigMaps or Secrets bound to this service yet.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {configRefs.map((ref, idx) => (
+                        <div
+                          key={ref.id || `${ref.config_map_id}-${idx}`}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-secondary/25 px-3 py-2.5 text-xs"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge
+                                variant={ref.config_map_kind === 'secret' ? 'warning' : 'info'}
+                                className="text-[10px] font-mono uppercase"
+                              >
+                                {ref.config_map_kind === 'secret' ? 'Secret' : 'ConfigMap'}
+                              </Badge>
+                              <span className="font-mono font-semibold text-foreground">
+                                {ref.config_map_name || ref.config_map_id}
+                              </span>
+                              <Badge variant="outline" className="text-[10px] font-mono">
+                                {ref.mount_type === 'env_from'
+                                  ? `envFrom${ref.env_prefix ? ` (${ref.env_prefix}*)` : ''}`
+                                  : ref.sub_key
+                                    ? `${ref.sub_key} → ${ref.mount_path}`
+                                    : `dir → ${ref.mount_path}`}
+                              </Badge>
+                              {ref.mount_type === 'file' && (
+                                <Badge variant="secondary" className="text-[10px] font-mono">
+                                  mode {ref.file_mode || '0644'}
+                                </Badge>
+                              )}
+                              {ref.target_sub_service && (
+                                <Badge variant="secondary" className="text-[10px] font-mono">
+                                  sub: {ref.target_sub_service}
+                                </Badge>
+                              )}
+                              {ref.auto_reload && (
+                                <Badge variant="info" className="text-[10px]">
+                                  {lang === 'zh' ? '自动重载' : 'Auto-Reload'}
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted-foreground">
+                              {ref.pinned_version > 0 ? (
+                                <span>
+                                  {lang === 'zh'
+                                    ? `锁定版本 v${ref.pinned_version}（已生效 v${ref.applied_version || 0}）`
+                                    : `Pinned v${ref.pinned_version} (applied v${ref.applied_version || 0})`}
+                                </span>
+                              ) : (
+                                <span>
+                                  {lang === 'zh'
+                                    ? `已生效 v${ref.applied_version || 0} / 最新 v${ref.current_version || 1}`
+                                    : `Applied v${ref.applied_version || 0} / Latest v${ref.current_version || 1}`}
+                                </span>
+                              )}
+                              {ref.needs_rollout ? (
+                                <span className="inline-flex items-center gap-1 text-amber-400">
+                                  <AlertTriangle className="h-3 w-3" />
+                                  {lang === 'zh' ? '待部署生效' : 'Pending deploy'}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-emerald-400">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  {lang === 'zh' ? '已生效' : 'Active'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-rose-400"
+                            onClick={() => {
+                              setConfigRefs((prev) => prev.filter((_, i) => i !== idx))
+                              setConfigRefsDirty(true)
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Add Binding Form */}
+                  <form onSubmit={handleAddConfigRef} className="rounded-lg border border-border/70 bg-background/40 p-3.5 space-y-3">
+                    <div className="text-xs font-medium">
+                      {lang === 'zh' ? '新增配置中心绑定' : 'Attach ConfigMap / Secret'}
+                    </div>
+
+                    {availableCMs.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">
+                        {lang === 'zh'
+                          ? '当前项目及全局作用域下暂无可用配置项，请先前往「配置中心」创建。'
+                          : 'No ConfigMaps available for this service yet. Create one in Configuration Center first.'}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label>{lang === 'zh' ? '选择配置项' : 'ConfigMap / Secret'}</Label>
+                            <Select
+                              value={newRefCMId}
+                              onValueChange={(id) => {
+                                setNewRefCMId(id)
+                                setNewRefSubKey('__all__')
+                                const found = availableCMs.find((c) => c.id === id)
+                                if (found) {
+                                  setNewRefFileMode(found.kind === 'secret' ? '0600' : '0644')
+                                }
+                              }}
+                            >
+                              <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                              <SelectContent>
+                                {availableCMs.map((cm) => (
+                                  <SelectItem key={cm.id} value={cm.id}>
+                                    [{cm.kind === 'secret' ? 'Secret' : 'CM'} · {cm.scope}] {cm.name} (v{cm.current_version}, {(cm.keys || []).length} keys)
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label>{lang === 'zh' ? '消费模式' : 'Consumption Mode'}</Label>
+                            <Select value={newRefMountType} onValueChange={(v) => setNewRefMountType(v as 'file' | 'env_from')}>
+                              <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="file">{lang === 'zh' ? '文件 / 目录只读挂载 (Swarm Config/Secret)' : 'File / Directory Mount'}</SelectItem>
+                                <SelectItem value="env_from">{lang === 'zh' ? '整包注入环境变量 (envFrom)' : 'Inject as Environment Variables (envFrom)'}</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+
+                        {newRefMountType === 'file' ? (
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                            <div className="sm:col-span-4 space-y-1">
+                              <Label>{lang === 'zh' ? '挂载范围 (Key)' : 'Key Selection'}</Label>
+                              <Select
+                                value={newRefSubKey}
+                                onValueChange={(val) => {
+                                  setNewRefSubKey(val)
+                                  if (val !== '__all__' && (newRefMountPath === '/etc/app/config' || !newRefMountPath.includes('.'))) {
+                                    setNewRefMountPath(`/etc/app/${val}`)
+                                  }
+                                }}
+                              >
+                                <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="__all__">{lang === 'zh' ? '整包作为目录挂载全部 Key' : 'Mount entire bundle to directory'}</SelectItem>
+                                  {(selectedCM?.keys || []).map((k) => (
+                                    <SelectItem key={k} value={k}>{lang === 'zh' ? `单文件: ${k}` : `Single key: ${k}`}</SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                            <div className="sm:col-span-5 space-y-1">
+                              <Label>
+                                {newRefSubKey === '__all__'
+                                  ? lang === 'zh' ? '容器内目标目录路径' : 'Target Container Directory'
+                                  : lang === 'zh' ? '容器内目标文件路径' : 'Target Container File Path'}
+                              </Label>
+                              <Input
+                                className="h-8 font-mono text-xs"
+                                placeholder={newRefSubKey === '__all__' ? '/etc/app/config' : '/etc/nginx/nginx.conf'}
+                                value={newRefMountPath}
+                                onChange={(e) => setNewRefMountPath(e.target.value)}
+                              />
+                            </div>
+                            <div className="sm:col-span-3 space-y-1">
+                              <Label>{lang === 'zh' ? '文件权限 (Mode)' : 'File Mode'}</Label>
+                              <Input
+                                className="h-8 font-mono text-xs"
+                                placeholder="0644"
+                                value={newRefFileMode}
+                                onChange={(e) => setNewRefFileMode(e.target.value)}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <div className="space-y-1">
+                              <Label>{lang === 'zh' ? '环境变量前缀（可选）' : 'Env Var Prefix (optional)'}</Label>
+                              <Input
+                                className="h-8 font-mono text-xs"
+                                placeholder="例如 APP_ 或 REDIS_"
+                                value={newRefEnvPrefix}
+                                onChange={(e) => setNewRefEnvPrefix(e.target.value)}
+                              />
+                            </div>
+                            <div className="flex items-end text-[11px] text-muted-foreground pb-1.5">
+                              {lang === 'zh'
+                                ? '合并优先级：服务自身环境变量 > envFrom > 环境共享 .env'
+                                : 'Precedence: Service env > envFrom > Shared .env'}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 items-end">
+                          <div className="space-y-1">
+                            <Label>{lang === 'zh' ? '版本锁定（0 = 跟随最新）' : 'Pinned Version (0 = latest)'}</Label>
+                            <Input
+                              type="number"
+                              min={0}
+                              className="h-8 font-mono text-xs"
+                              value={newRefPinnedVer}
+                              onChange={(e) => setNewRefPinnedVer(e.target.value)}
+                            />
+                          </div>
+                          {svc.type === 'compose' && (
+                            <div className="space-y-1">
+                              <Label>{lang === 'zh' ? '目标 Compose 子服务（留空全部）' : 'Compose Sub-Service (optional)'}</Label>
+                              <Input
+                                className="h-8 font-mono text-xs"
+                                placeholder="web"
+                                value={newRefSubService}
+                                onChange={(e) => setNewRefSubService(e.target.value)}
+                              />
+                            </div>
+                          )}
+                          <div className="flex items-center gap-2 pb-1">
+                            <Switch checked={newRefAutoReload} onCheckedChange={setNewRefAutoReload} />
+                            <Label className="text-[11px] text-muted-foreground">
+                              {lang === 'zh' ? '配置更新时自动滚动更新' : 'Auto-reload on change'}
+                            </Label>
+                          </div>
+                        </div>
+
+                        <Button type="submit" size="sm" variant="secondary">
+                          <Plus className="h-3.5 w-3.5" /> {lang === 'zh' ? '添加到绑定列表' : 'Add Binding'}
+                        </Button>
+                      </>
+                    )}
+                  </form>
+                </CardContent>
+              </Card>
+
+              {/* Expression Reference Cheatsheet */}
+              {availableCMs.length > 0 && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="text-sm">
+                      {lang === 'zh' ? '环境变量动态表达式引用速查' : 'Dynamic Expression Reference'}
+                    </CardTitle>
+                    <CardDescription>
+                      {lang === 'zh'
+                        ? '无需整包挂载，也可以直接在「环境变量」的值中使用 ${{cm.<名称>.<Key>}} 或 ${{secret.<名称>.<Key>}} 引用单个配置值（点击复制）。'
+                        : 'Click to copy expressions usable directly inside Environment Variables.'}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-2 max-h-[240px] overflow-y-auto">
+                    {availableCMs.map((cm) => {
+                      const prefix = cm.kind === 'secret' ? 'secret' : 'cm'
+                      const keys = cm.keys ?? []
+                      if (keys.length === 0) return null
+                      return (
+                        <div key={cm.id} className="rounded-lg border border-border/70 p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-mono font-medium">{cm.name}</span>
+                            <Badge variant="outline" className="text-[10px]">{cm.scope}</Badge>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {keys.map((k) => {
+                              const expr = `\${{${prefix}.${cm.name}.${k}}}`
+                              return (
+                                <button
+                                  key={k}
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(expr)
+                                    toast.success(lang === 'zh' ? `已复制 ${expr}` : `Copied ${expr}`)
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-sky-400 hover:bg-secondary/80 cursor-pointer"
+                                >
+                                  <Copy className="h-2.5 w-2.5" /> {expr}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </CardContent>
+                </Card>
+              )}
+            </div>
           )}
 
           {/* SECTION 3: VOLUMES, BIND MOUNTS & FILE MOUNTS */}

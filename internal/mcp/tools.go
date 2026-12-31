@@ -691,6 +691,27 @@ func (e *Engine) registerTools() {
 		}, nil),
 		Handler: e.toolListAuditLogs,
 	})
+
+	e.addTool(ToolDef{
+		Name:        "list_configmaps",
+		Description: "List ConfigMaps and Secrets across global, project, or environment scopes (returns metadata, keys, version, reference count, and outdated service count; secret values are always redacted).",
+		InputSchema: objSchema(map[string]any{
+			"scope":          enumProp("Optional scope filter", []string{"global", "project", "environment"}),
+			"project_id":     strProp("Optional project ID filter"),
+			"environment_id": strProp("Optional environment ID filter"),
+			"kind":           enumProp("Optional kind filter", []string{"config", "secret"}),
+		}, nil),
+		Handler: e.toolListConfigMaps,
+	})
+
+	e.addTool(ToolDef{
+		Name:        "inspect_configmap",
+		Description: "Inspect a ConfigMap or Secret by ID, including its data (Secret values are ALWAYS redacted for security), recent version history, and referencing services with rollout drift status.",
+		InputSchema: objSchema(map[string]any{
+			"configmap_id": strProp("ConfigMap ID (required)"),
+		}, []string{"configmap_id"}),
+		Handler: e.toolInspectConfigMap,
+	})
 }
 
 // ---- Tool Implementations ----
@@ -1987,6 +2008,122 @@ func (e *Engine) toolListAuditLogs(ctx context.Context, u *store.User, args map[
 		Page:         1,
 		PageSize:     limit,
 	})
+}
+
+func (e *Engine) toolListConfigMaps(ctx context.Context, u *store.User, args map[string]any) (any, error) {
+	scope := strings.ToLower(strings.TrimSpace(strArg(args, "scope")))
+	projectID := strings.TrimSpace(strArg(args, "project_id"))
+	envID := strings.TrimSpace(strArg(args, "environment_id"))
+	kind := strings.ToLower(strings.TrimSpace(strArg(args, "kind")))
+
+	if projectID != "" {
+		if err := e.ensureProjectRead(ctx, u, projectID); err != nil {
+			return nil, err
+		}
+	}
+	list, err := e.store.ListConfigMaps(ctx, scope, projectID, envID, kind)
+	if err != nil {
+		return nil, err
+	}
+	type cmSummary struct {
+		ID              string            `json:"id"`
+		Name            string            `json:"name"`
+		Kind            string            `json:"kind"`
+		Scope           string            `json:"scope"`
+		ProjectID       string            `json:"project_id,omitempty"`
+		ProjectName     string            `json:"project_name,omitempty"`
+		EnvironmentID   string            `json:"environment_id,omitempty"`
+		EnvironmentName string            `json:"environment_name,omitempty"`
+		Description     string            `json:"description,omitempty"`
+		Keys            []string          `json:"keys"`
+		CurrentVersion  int               `json:"current_version"`
+		Immutable       bool              `json:"immutable"`
+		Labels          map[string]string `json:"labels,omitempty"`
+		RefCount        int               `json:"ref_count"`
+		OutdatedCount   int               `json:"outdated_count"`
+		UpdatedAt       int64             `json:"updated_at"`
+	}
+	out := make([]cmSummary, 0, len(list))
+	for _, cm := range list {
+		if cm.Scope != "global" {
+			if err := e.ensureProjectRead(ctx, u, cm.ProjectID); err != nil {
+				continue
+			}
+		}
+		out = append(out, cmSummary{
+			ID:              cm.ID,
+			Name:            cm.Name,
+			Kind:            cm.Kind,
+			Scope:           cm.Scope,
+			ProjectID:       cm.ProjectID,
+			ProjectName:     cm.ProjectName,
+			EnvironmentID:   cm.EnvironmentID,
+			EnvironmentName: cm.EnvironmentName,
+			Description:     cm.Description,
+			Keys:            cm.Keys,
+			CurrentVersion:  cm.CurrentVersion,
+			Immutable:       cm.Immutable,
+			Labels:          cm.Labels,
+			RefCount:        cm.RefCount,
+			OutdatedCount:   cm.OutdatedCount,
+			UpdatedAt:       cm.UpdatedAt,
+		})
+	}
+	return map[string]any{"count": len(out), "configmaps": out}, nil
+}
+
+func (e *Engine) toolInspectConfigMap(ctx context.Context, u *store.User, args map[string]any) (any, error) {
+	id := strings.TrimSpace(strArg(args, "configmap_id"))
+	if id == "" {
+		return nil, errors.New("configmap_id is required")
+	}
+	cm, err := e.store.GetConfigMapByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if cm.Scope != "global" {
+		if err := e.ensureProjectRead(ctx, u, cm.ProjectID); err != nil {
+			return nil, err
+		}
+	}
+
+	safeData := make(map[string]string, len(cm.Data))
+	for k, v := range cm.Data {
+		if cm.Kind == "secret" {
+			safeData[k] = "••••••••"
+		} else {
+			safeData[k] = v
+		}
+	}
+	cmCopy := *cm
+	cmCopy.Data = safeData
+
+	revs, _ := e.store.ListConfigMapRevisions(ctx, id, 10)
+	revMeta := make([]map[string]any, 0, len(revs))
+	for _, r := range revs {
+		revMeta = append(revMeta, map[string]any{
+			"version":     r.Version,
+			"change_note": r.ChangeNote,
+			"created_by":  r.CreatedBy,
+			"created_at":  r.CreatedAt,
+			"key_count":   len(r.Data),
+		})
+	}
+
+	refs, _ := e.store.ListConfigMapReferences(ctx, id)
+	visibleRefs := make([]store.ServiceConfigRef, 0, len(refs))
+	for _, ref := range refs {
+		if ref.ProjectID != "" && e.ensureProjectRead(ctx, u, ref.ProjectID) != nil {
+			continue
+		}
+		visibleRefs = append(visibleRefs, ref)
+	}
+
+	return map[string]any{
+		"configmap":  cmCopy,
+		"revisions":  revMeta,
+		"references": visibleRefs,
+	}, nil
 }
 
 func objSchema(props map[string]any, required []string) map[string]any {

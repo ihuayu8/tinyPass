@@ -48,11 +48,12 @@ func ParseEnvLines(raw string) []string {
 	return out
 }
 
-// DeployOptions customizes a deployment (private registry auth, rollback image override, ready callback).
+// DeployOptions customizes a deployment (private registry auth, rollback image override, config mounts, ready callback).
 type DeployOptions struct {
 	RegistryAuth      *RegistryAuth
 	ComposeRegistries []RegistryAuth
 	OverrideImageTag  string
+	ConfigMounts      []ResolvedConfigMount
 	OnContainerReady  func(newContainerID string) error
 }
 
@@ -252,26 +253,110 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		})
 	}
 
-	// Materialize File Mounts on host filesystem and mount into Swarm tasks
-	if len(svc.FileMounts) > 0 {
-		filesDir := filepath.Join(e.dataDir, "files", svc.ID)
-		if absDir, err := filepath.Abs(filesDir); err == nil {
-			filesDir = absDir
+	var swarmConfigs []SwarmConfigMount
+	var swarmSecrets []SwarmSecretMount
+	activeConfigIDs := map[string]bool{}
+	activeSecretIDs := map[string]bool{}
+	seenTargetPaths := map[string]bool{}
+
+	// 1. Mount referenced ConfigMaps & Secrets via Docker Swarm native Config/Secret objects
+	//    (automatically replicated via Swarm Raft across ALL Manager & Worker nodes).
+	for _, cm := range opts.ConfigMounts {
+		targetPath := strings.TrimSpace(cm.TargetPath)
+		if targetPath == "" || seenTargetPaths[targetPath] {
+			continue
 		}
-		_ = os.MkdirAll(filesDir, 0o755)
+		seenTargetPaths[targetPath] = true
+		objLabels := map[string]string{
+			"tinypass.managed":           "true",
+			"tinypass.service_id":        svc.ID,
+			"tinypass.configmap_id":      cm.ConfigMapID,
+			"tinypass.configmap_version": fmt.Sprintf("%d", cm.Version),
+		}
+		if cm.Kind == "secret" {
+			objName := swarmConfigObjectName("sec", svc.ID, fmt.Sprintf("%s-%s-v%d", cm.ConfigMapName, cm.Key, cm.Version), cm.Content)
+			secID, serr := e.client.EnsureSwarmSecret(ctx, objName, cm.Content, objLabels)
+			if serr != nil {
+				return "", imageTag, commitSHA, fmt.Errorf("mount secret %s/%s: %w", cm.ConfigMapName, cm.Key, serr)
+			}
+			activeSecretIDs[secID] = true
+			swarmSecrets = append(swarmSecrets, SwarmSecretMount{
+				SecretID:   secID,
+				SecretName: objName,
+				File: SwarmConfigFileTarget{
+					Name: targetPath,
+					UID:  "0",
+					GID:  "0",
+					Mode: ParseFileMode(cm.FileMode, 0o600),
+				},
+			})
+		} else {
+			objName := swarmConfigObjectName("cm", svc.ID, fmt.Sprintf("%s-%s-v%d", cm.ConfigMapName, cm.Key, cm.Version), cm.Content)
+			cfgID, cerr := e.client.EnsureSwarmConfig(ctx, objName, cm.Content, objLabels)
+			if cerr != nil {
+				return "", imageTag, commitSHA, fmt.Errorf("mount configmap %s/%s: %w", cm.ConfigMapName, cm.Key, cerr)
+			}
+			activeConfigIDs[cfgID] = true
+			swarmConfigs = append(swarmConfigs, SwarmConfigMount{
+				ConfigID:   cfgID,
+				ConfigName: objName,
+				File: SwarmConfigFileTarget{
+					Name: targetPath,
+					UID:  "0",
+					GID:  "0",
+					Mode: ParseFileMode(cm.FileMode, 0o644),
+				},
+			})
+		}
+	}
+	if len(opts.ConfigMounts) > 0 {
+		logFn(fmt.Sprintf("==> Synced %d ConfigMap/Secret file mount(s) to Docker Swarm Raft", len(swarmConfigs)+len(swarmSecrets)))
+	}
+
+	// 2. Upgrade legacy inline File Mounts to Swarm native Configs so multi-node Swarm workers
+	//    never fail with missing local host bind paths (falling back to local bind only if Swarm config fails).
+	if len(svc.FileMounts) > 0 {
 		for idx, fm := range svc.FileMounts {
-			if strings.TrimSpace(fm.MountPath) == "" {
+			targetPath := strings.TrimSpace(fm.MountPath)
+			if targetPath == "" || seenTargetPaths[targetPath] {
 				continue
 			}
-			base := sanitizeName(filepath.Base(fm.MountPath))
+			seenTargetPaths[targetPath] = true
+			objName := swarmConfigObjectName("fm", svc.ID, fmt.Sprintf("%d-%s", idx, filepath.Base(targetPath)), fm.Content)
+			objLabels := map[string]string{
+				"tinypass.managed":    "true",
+				"tinypass.service_id": svc.ID,
+				"tinypass.file_mount": "true",
+			}
+			if cfgID, cerr := e.client.EnsureSwarmConfig(ctx, objName, fm.Content, objLabels); cerr == nil && cfgID != "" {
+				activeConfigIDs[cfgID] = true
+				swarmConfigs = append(swarmConfigs, SwarmConfigMount{
+					ConfigID:   cfgID,
+					ConfigName: objName,
+					File: SwarmConfigFileTarget{
+						Name: targetPath,
+						UID:  "0",
+						GID:  "0",
+						Mode: 0o644,
+					},
+				})
+				continue
+			}
+			// Fallback to local bind mount if Swarm config creation is unavailable
+			filesDir := filepath.Join(e.dataDir, "files", svc.ID)
+			if absDir, err := filepath.Abs(filesDir); err == nil {
+				filesDir = absDir
+			}
+			_ = os.MkdirAll(filesDir, 0o755)
+			base := sanitizeName(filepath.Base(targetPath))
 			hostFile := filepath.Join(filesDir, fmt.Sprintf("%d-%s", idx, base))
 			if err := os.WriteFile(hostFile, []byte(fm.Content), 0o644); err != nil {
-				return "", imageTag, commitSHA, fmt.Errorf("write file mount %s: %w", fm.MountPath, err)
+				return "", imageTag, commitSHA, fmt.Errorf("write file mount %s: %w", targetPath, err)
 			}
 			mounts = append(mounts, SwarmServiceMount{
 				Type:     "bind",
 				Source:   hostFile,
-				Target:   fm.MountPath,
+				Target:   targetPath,
 				ReadOnly: true,
 			})
 		}
@@ -395,6 +480,8 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		Workdir:             strings.TrimSpace(svc.Workdir),
 		Labels:              labels,
 		Mounts:              mounts,
+		Configs:             swarmConfigs,
+		Secrets:             swarmSecrets,
 		Ports:               ports,
 		Network:             primaryNetTarget,
 		NetworkAliases:      primaryAliases,
@@ -434,6 +521,10 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		if err := opts.OnContainerReady(swarmID); err != nil {
 			logFn("[warn] route sync callback: " + err.Error())
 		}
+	}
+	// Clean up orphaned old versioned Swarm Configs/Secrets once the new deployment has converged.
+	if len(activeConfigIDs) > 0 || len(activeSecretIDs) > 0 || len(svc.FileMounts) > 0 {
+		e.client.PruneUnusedServiceSwarmConfigs(ctx, svc.ID, activeConfigIDs, activeSecretIDs)
 	}
 	logFn(fmt.Sprintf("==> Swarm service %s converged (active task container %.12s)", swarmSvcName, runningCID))
 	return swarmID, imageTag, commitSHA, nil
@@ -892,11 +983,44 @@ func (e *Executor) deployCompose(ctx context.Context, svc *store.Service, opts D
 		}
 	}
 
+	// Materialize ConfigMap/Secret file mounts for Compose stacks into .configmaps/
+	var composeConfigMounts []composeFileBindMount
+	if len(opts.ConfigMounts) > 0 {
+		cmBaseDir := filepath.Join(composeWorkDir, ".configmaps")
+		_ = os.RemoveAll(cmBaseDir)
+		if err := os.MkdirAll(cmBaseDir, 0o755); err != nil {
+			return "", "", commitSHA, fmt.Errorf("prepare compose configmaps dir: %w", err)
+		}
+		for idx, cm := range opts.ConfigMounts {
+			if strings.TrimSpace(cm.TargetPath) == "" {
+				continue
+			}
+			perm := os.FileMode(ParseFileMode(cm.FileMode, 0o644))
+			if cm.Kind == "secret" && strings.TrimSpace(cm.FileMode) == "" {
+				perm = 0o600
+			}
+			fname := fmt.Sprintf("%d-%s-%s", idx, sanitizeName(cm.ConfigMapName), sanitizeName(cm.Key))
+			hostPath := filepath.Join(cmBaseDir, fname)
+			if absPath, aerr := filepath.Abs(hostPath); aerr == nil {
+				hostPath = absPath
+			}
+			if err := os.WriteFile(hostPath, []byte(cm.Content), perm); err != nil {
+				return "", "", commitSHA, fmt.Errorf("write compose configmap %s/%s: %w", cm.ConfigMapName, cm.Key, err)
+			}
+			composeConfigMounts = append(composeConfigMounts, composeFileBindMount{
+				HostPath:         hostPath,
+				TargetPath:       cm.TargetPath,
+				TargetSubService: strings.TrimSpace(cm.TargetSubService),
+			})
+		}
+		logFn(fmt.Sprintf("==> Materialized %d ConfigMap/Secret file mount(s) for Compose stack", len(composeConfigMounts)))
+	}
+
 	proj := composeProjectName(svc)
 	args := []string{"compose", "-p", proj, "-f", composeFile}
 	svcForOverride := *svc
 	svcForOverride.ComposeYAML = composeContent
-	if overrideYAML, ok := buildComposeOverrideYAML(&svcForOverride, sharedNets); ok {
+	if overrideYAML, ok := buildComposeOverrideYAMLWithMounts(&svcForOverride, sharedNets, composeConfigMounts); ok {
 		overrideFile := filepath.Join(composeWorkDir, "docker-compose.tinypass.yml")
 		if err := os.WriteFile(overrideFile, overrideYAML, 0o644); err == nil {
 			args = append(args, "-f", overrideFile)
@@ -917,10 +1041,20 @@ func buildComposeLabelsOverrideYAML(svc *store.Service) ([]byte, bool) {
 	return buildComposeOverrideYAML(svc, nil)
 }
 
+type composeFileBindMount struct {
+	HostPath         string
+	TargetPath       string
+	TargetSubService string
+}
+
 // buildComposeOverrideYAML builds a docker-compose override file that stamps tinyPass management
 // labels and attaches non-host-networked Compose services to tinyPass's shared overlay network(s)
 // so Compose stacks and Swarm services can discover each other via Docker DNS.
 func buildComposeOverrideYAML(svc *store.Service, sharedNets []string) ([]byte, bool) {
+	return buildComposeOverrideYAMLWithMounts(svc, sharedNets, nil)
+}
+
+func buildComposeOverrideYAMLWithMounts(svc *store.Service, sharedNets []string, configMounts []composeFileBindMount) ([]byte, bool) {
 	var parsed struct {
 		Services map[string]map[string]any `yaml:"services"`
 	}
@@ -994,6 +1128,20 @@ func buildComposeOverrideYAML(svc *store.Service, sharedNets []string) ([]byte, 
 					}
 				}
 				svcOverride["networks"] = netsMap
+			}
+		}
+
+		// Attach matching read-only ConfigMap/Secret file mounts for this Compose sub-service.
+		if len(configMounts) > 0 {
+			var volSpecs []string
+			for _, cm := range configMounts {
+				if cm.TargetSubService != "" && cm.TargetSubService != name {
+					continue
+				}
+				volSpecs = append(volSpecs, fmt.Sprintf("%s:%s:ro", cm.HostPath, cm.TargetPath))
+			}
+			if len(volSpecs) > 0 {
+				svcOverride["volumes"] = volSpecs
 			}
 		}
 

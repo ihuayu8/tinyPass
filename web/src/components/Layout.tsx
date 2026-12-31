@@ -12,6 +12,7 @@ import {
   Container,
   Cpu,
   Database,
+  FileKey2,
   FolderKanban,
   Languages,
   LayoutDashboard,
@@ -63,6 +64,7 @@ const navGroups: NavGroup[] = [
     items: [
       { to: '/', key: 'nav.overview', icon: LayoutDashboard, end: true },
       { to: '/projects', key: 'nav.projects', icon: FolderKanban, matchPrefixes: ['/services/'] },
+      { to: '/configmaps', key: 'nav.configmaps', icon: FileKey2 },
       { to: '/templates', key: 'nav.templates', icon: Sparkles },
       { to: '/migrate', key: 'nav.migrate', icon: ArrowRightLeft, adminOnly: true },
     ],

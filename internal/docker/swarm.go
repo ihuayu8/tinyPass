@@ -64,6 +64,8 @@ type SwarmDeploySpec struct {
 	Workdir             string
 	Labels              map[string]string
 	Mounts              []SwarmServiceMount
+	Configs             []SwarmConfigMount
+	Secrets             []SwarmSecretMount
 	Ports               []SwarmPortConfig
 	Network             string
 	NetworkAliases      []string
@@ -349,6 +351,12 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 	}
 	if len(spec.Mounts) > 0 {
 		containerSpec["Mounts"] = spec.Mounts
+	}
+	if len(spec.Configs) > 0 {
+		containerSpec["Configs"] = spec.Configs
+	}
+	if len(spec.Secrets) > 0 {
+		containerSpec["Secrets"] = spec.Secrets
 	}
 
 	resources := map[string]any{}

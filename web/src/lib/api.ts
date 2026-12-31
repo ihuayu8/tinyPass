@@ -1387,6 +1387,63 @@ export interface MigrateImportResult {
   deployments?: Deployment[]
 }
 
+export interface ConfigMapItem {
+  id: string
+  scope: 'global' | 'project' | 'environment'
+  project_id: string
+  project_name?: string
+  environment_id: string
+  environment_name?: string
+  name: string
+  kind: 'config' | 'secret'
+  description: string
+  data: Record<string, string>
+  keys?: string[]
+  current_version: number
+  immutable: boolean
+  labels: Record<string, string>
+  ref_count?: number
+  outdated_count?: number
+  created_by: string
+  created_at: number
+  updated_at: number
+}
+
+export interface ConfigMapRevision {
+  id: string
+  config_map_id: string
+  version: number
+  data: Record<string, string>
+  change_note: string
+  created_by: string
+  created_at: number
+}
+
+export interface ServiceConfigRef {
+  id?: string
+  service_id?: string
+  service_name?: string
+  service_status?: string
+  service_type?: string
+  project_id?: string
+  config_map_id: string
+  config_map_name?: string
+  config_map_kind?: 'config' | 'secret'
+  config_map_scope?: 'global' | 'project' | 'environment'
+  current_version?: number
+  mount_type: 'file' | 'env_from'
+  sub_key: string
+  mount_path: string
+  file_mode: string
+  env_prefix: string
+  target_sub_service: string
+  pinned_version: number
+  applied_version?: number
+  auto_reload: boolean
+  needs_rollout?: boolean
+  created_at?: number
+}
+
 export interface DomainDNSCheck {
   host: string
   expected_ip: string
@@ -2081,6 +2138,90 @@ export const api = {
     }),
   stopAISession: (id: string) =>
     request<{ status: string }>(`/api/v1/ai/sessions/${id}/stop`, { method: 'POST' }),
+
+  // ConfigMaps & Secrets (Configuration Center)
+  listConfigMaps: (params?: {
+    scope?: string
+    project_id?: string
+    environment_id?: string
+    kind?: string
+    service_id?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.scope) qs.set('scope', params.scope)
+    if (params?.project_id) qs.set('project_id', params.project_id)
+    if (params?.environment_id) qs.set('environment_id', params.environment_id)
+    if (params?.kind) qs.set('kind', params.kind)
+    if (params?.service_id) qs.set('service_id', params.service_id)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<ConfigMapItem[]>(`/api/v1/configmaps${suffix}`)
+  },
+  getConfigMap: (id: string, reveal = false) =>
+    request<ConfigMapItem>(`/api/v1/configmaps/${id}${reveal ? '?reveal=1' : ''}`),
+  createConfigMap: (body: {
+    scope: 'global' | 'project' | 'environment'
+    project_id?: string
+    environment_id?: string
+    name: string
+    kind: 'config' | 'secret'
+    description?: string
+    data: Record<string, string>
+    immutable?: boolean
+    labels?: Record<string, string>
+    change_note?: string
+  }) =>
+    request<ConfigMapItem>('/api/v1/configmaps', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateConfigMap: (
+    id: string,
+    body: {
+      name?: string
+      description?: string
+      data?: Record<string, string>
+      immutable?: boolean
+      labels?: Record<string, string>
+      change_note?: string
+    },
+  ) =>
+    request<{ configmap: ConfigMapItem; data_changed: boolean; auto_reloaded_services?: string[] }>(
+      `/api/v1/configmaps/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
+  deleteConfigMap: (id: string) =>
+    request<{ status: string }>(`/api/v1/configmaps/${id}`, { method: 'DELETE' }),
+  listConfigMapRevisions: (id: string, reveal = false) =>
+    request<ConfigMapRevision[]>(`/api/v1/configmaps/${id}/revisions${reveal ? '?reveal=1' : ''}`),
+  rollbackConfigMap: (id: string, version: number, changeNote?: string) =>
+    request<{ configmap: ConfigMapItem; auto_reloaded_services?: string[] }>(
+      `/api/v1/configmaps/${id}/rollback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ version, change_note: changeNote || '' }),
+      },
+    ),
+  listConfigMapReferences: (id: string) =>
+    request<ServiceConfigRef[]>(`/api/v1/configmaps/${id}/references`),
+  rolloutConfigMap: (id: string, body?: { service_ids?: string[]; all?: boolean }) =>
+    request<{
+      configmap_id: string
+      version: number
+      triggered: { service_id: string; service_name: string; deployment_id?: string; error?: string }[]
+    }>(`/api/v1/configmaps/${id}/rollout`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  listServiceConfigRefs: (serviceId: string) =>
+    request<ServiceConfigRef[]>(`/api/v1/services/${serviceId}/configmaps`),
+  updateServiceConfigRefs: (serviceId: string, refs: ServiceConfigRef[]) =>
+    request<ServiceConfigRef[]>(`/api/v1/services/${serviceId}/configmaps`, {
+      method: 'PUT',
+      body: JSON.stringify({ refs }),
+    }),
 }
 
 async function consumeSSE(

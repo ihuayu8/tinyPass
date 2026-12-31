@@ -264,6 +264,17 @@ func (s *Server) Router() http.Handler {
 			r.Post("/registries", s.handleCreateRegistry)
 			r.Delete("/registries/{id}", s.handleDeleteRegistry)
 
+			// ConfigMaps & Secrets (Configuration Center)
+			r.Get("/configmaps", s.handleListConfigMaps)
+			r.Post("/configmaps", s.handleCreateConfigMap)
+			r.Get("/configmaps/{id}", s.handleGetConfigMap)
+			r.Patch("/configmaps/{id}", s.handleUpdateConfigMap)
+			r.Delete("/configmaps/{id}", s.handleDeleteConfigMap)
+			r.Get("/configmaps/{id}/revisions", s.handleListConfigMapRevisions)
+			r.Post("/configmaps/{id}/rollback", s.handleRollbackConfigMap)
+			r.Get("/configmaps/{id}/references", s.handleListConfigMapReferences)
+			r.Post("/configmaps/{id}/rollout", s.handleRolloutConfigMap)
+
 			// Multi-Server Nodes
 			r.Get("/nodes", s.handleListNodes)
 			r.Post("/nodes", s.handleCreateNode)
@@ -348,6 +359,8 @@ func (s *Server) Router() http.Handler {
 			r.Delete("/services/{id}/files", s.handleDeleteServiceFile)
 			r.Get("/services/{id}/domains", s.handleListServiceDomains)
 			r.Post("/services/{id}/domains", s.handleCreateDomain)
+			r.Get("/services/{id}/configmaps", s.handleListServiceConfigRefs)
+			r.Put("/services/{id}/configmaps", s.handleUpdateServiceConfigRefs)
 			r.Get("/domains/{id}/dns", s.handleCheckDomainDNS)
 			r.Patch("/domains/{id}", s.handleUpdateDomain)
 			r.Post("/domains/{id}/tls/retry", s.handleRetryDomainTLS)

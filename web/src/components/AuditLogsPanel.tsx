@@ -102,6 +102,12 @@ const ACTION_CATALOG: Record<string, ActionMeta> = {
   'service.file.write': { zh: '编辑/上传容器文件', en: 'Write Service File', tone: 'warning' },
   'service.file.mkdir': { zh: '创建容器目录', en: 'Create Service Dir', tone: 'info' },
   'service.file.delete': { zh: '删除容器文件', en: 'Delete Service File', tone: 'destructive' },
+  'service.configmaps.update': { zh: '更新服务配置中心绑定', en: 'Update Service ConfigMaps', tone: 'warning' },
+  'configmap.create': { zh: '创建配置项 (ConfigMap)', en: 'Create ConfigMap', tone: 'success' },
+  'configmap.update': { zh: '更新配置项 (ConfigMap)', en: 'Update ConfigMap', tone: 'warning' },
+  'configmap.delete': { zh: '删除配置项 (ConfigMap)', en: 'Delete ConfigMap', tone: 'destructive' },
+  'configmap.rollback': { zh: '回滚配置版本', en: 'Rollback ConfigMap', tone: 'warning' },
+  'configmap.rollout': { zh: '批量滚动更新配置', en: 'Rollout ConfigMap', tone: 'info' },
   'deployment.cancel': { zh: '取消部署任务', en: 'Cancel Deployment', tone: 'warning' },
   'cron_job.create': { zh: '创建定时任务', en: 'Create Cron Job', tone: 'success' },
   'cron_job.update': { zh: '更新定时任务', en: 'Update Cron Job', tone: 'warning' },
@@ -177,6 +183,8 @@ function resourceLink(log: AuditLog): string | null {
       return `/services/${log.resource_id}`
     case 'node':
       return '/nodes'
+    case 'configmap':
+      return '/configmaps'
     default:
       return null
   }

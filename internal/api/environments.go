@@ -92,6 +92,39 @@ func (s *Server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	clonedConfigMaps := 0
+	cmIDMap := map[string]string{}
+	if srcEnv != nil {
+		if srcCMs, cmErr := s.store.ListConfigMaps(r.Context(), "environment", projectID, srcEnv.ID, ""); cmErr == nil {
+			for _, srcCM := range srcCMs {
+				dataCopy := make(map[string]string, len(srcCM.Data))
+				for k, v := range srcCM.Data {
+					dataCopy[k] = v
+				}
+				labelsCopy := make(map[string]string, len(srcCM.Labels))
+				for k, v := range srcCM.Labels {
+					labelsCopy[k] = v
+				}
+				clonedCM := &store.ConfigMap{
+					Scope:         "environment",
+					ProjectID:     projectID,
+					EnvironmentID: env.ID,
+					Name:          srcCM.Name,
+					Kind:          srcCM.Kind,
+					Description:   srcCM.Description,
+					Data:          dataCopy,
+					Immutable:     srcCM.Immutable,
+					Labels:        labelsCopy,
+					CreatedBy:     u.Email,
+				}
+				if err := s.store.CreateConfigMap(r.Context(), clonedCM, "Cloned from environment "+srcEnv.Name); err == nil {
+					cmIDMap[srcCM.ID] = clonedCM.ID
+					clonedConfigMaps++
+				}
+			}
+		}
+	}
+
 	clonedCount := 0
 	if srcEnv != nil && req.CloneServices {
 		svcs, err := s.store.ListServicesByProject(r.Context(), projectID)
@@ -110,20 +143,37 @@ func (s *Server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request)
 				clone.Domains = nil
 				if err := s.store.CreateService(r.Context(), &clone); err == nil {
 					clonedCount++
+					if origRefs, rerr := s.store.ListServiceConfigRefs(r.Context(), sv.ID); rerr == nil && len(origRefs) > 0 {
+						clonedRefs := make([]store.ServiceConfigRef, 0, len(origRefs))
+						for _, ref := range origRefs {
+							nr := ref
+							nr.ID = ""
+							nr.ServiceID = clone.ID
+							nr.AppliedVersion = 0
+							if mappedCMID, ok := cmIDMap[ref.ConfigMapID]; ok {
+								nr.ConfigMapID = mappedCMID
+								nr.PinnedVersion = 0
+							}
+							clonedRefs = append(clonedRefs, nr)
+						}
+						_ = s.store.ReplaceServiceConfigRefs(r.Context(), clone.ID, clonedRefs)
+					}
 				}
 			}
 		}
 	}
 
 	s.audit(r, "environment.create", "environment", env.ID, map[string]any{
-		"project_id":      projectID,
-		"name":            env.Name,
-		"clone_from":      req.CloneFromEnvID,
-		"cloned_services": clonedCount,
+		"project_id":        projectID,
+		"name":              env.Name,
+		"clone_from":        req.CloneFromEnvID,
+		"cloned_services":   clonedCount,
+		"cloned_configmaps": clonedConfigMaps,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"environment":     env,
-		"cloned_services": clonedCount,
+		"environment":       env,
+		"cloned_services":   clonedCount,
+		"cloned_configmaps": clonedConfigMaps,
 	})
 }
 

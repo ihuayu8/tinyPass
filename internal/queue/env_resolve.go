@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -12,7 +14,7 @@ import (
 	"github.com/tinypass/tinypass/internal/store"
 )
 
-var crossRefPattern = regexp.MustCompile(`\$\{\{\s*([a-zA-Z0-9_.-]+)\.([a-zA-Z0-9_]+)\s*\}\}`)
+var exprRefPattern = regexp.MustCompile(`\$\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}`)
 
 type envPair struct {
 	key string
@@ -51,6 +53,15 @@ func parseEnvMap(raw string) map[string]string {
 		m[p.key] = p.val
 	}
 	return m
+}
+
+func sanitizeEnvValue(val string) string {
+	if !strings.ContainsAny(val, "\r\n") {
+		return val
+	}
+	val = strings.ReplaceAll(val, "\r\n", "\n")
+	val = strings.ReplaceAll(val, "\r", "\n")
+	return strings.ReplaceAll(val, "\n", `\n`)
 }
 
 func defaultServicePort(svc *store.Service) int {
@@ -136,20 +147,32 @@ func lookupSiblingValue(sib *store.Service, key string) (string, bool) {
 // ResolveEnvVars merges environment-level shared .env with service-level .env (service wins),
 // then expands cross-service references like ${{postgres.DATABASE_URL}}, ${{redis.HOST}}, or ${{shared.KEY}}.
 func ResolveEnvVars(sharedEnv, serviceEnv string, siblings []store.Service) (string, []string) {
+	return ResolveEnvVarsWithConfigMaps(sharedEnv, "", serviceEnv, siblings, nil)
+}
+
+// ResolveEnvVarsWithConfigMaps merges shared .env, ConfigMap envFrom pairs, and service-level .env
+// (precedence: serviceEnv > envFromEnv > sharedEnv), then expands cross-service references as well as
+// ConfigMap/Secret references (${{cm.<name>.<key>}} and ${{secret.<name>.<key>}}).
+// configMaps should be ordered from lowest to highest scope precedence (global -> project -> environment).
+func ResolveEnvVarsWithConfigMaps(sharedEnv, envFromEnv, serviceEnv string, siblings []store.Service, configMaps []store.ConfigMap) (string, []string) {
 	sharedMap := parseEnvMap(sharedEnv)
 	merged := parseEnvOrdered(sharedEnv)
 	idxByKey := make(map[string]int, len(merged))
 	for i, p := range merged {
 		idxByKey[p.key] = i
 	}
-	for _, p := range parseEnvOrdered(serviceEnv) {
-		if idx, exists := idxByKey[p.key]; exists {
-			merged[idx].val = p.val
-		} else {
-			idxByKey[p.key] = len(merged)
-			merged = append(merged, p)
+	overlay := func(raw string) {
+		for _, p := range parseEnvOrdered(raw) {
+			if idx, exists := idxByKey[p.key]; exists {
+				merged[idx].val = p.val
+			} else {
+				idxByKey[p.key] = len(merged)
+				merged = append(merged, p)
+			}
 		}
 	}
+	overlay(envFromEnv)
+	overlay(serviceEnv)
 
 	// Build lookup index for siblings by exact lowercase name and sanitized DNS alias.
 	sibByName := make(map[string]*store.Service, len(siblings)*2)
@@ -157,6 +180,68 @@ func ResolveEnvVars(sharedEnv, serviceEnv string, siblings []store.Service) (str
 		s := &siblings[i]
 		sibByName[strings.ToLower(strings.TrimSpace(s.Name))] = s
 		sibByName[strings.ToLower(docker.SanitizeServiceDNSName(s.Name))] = s
+	}
+
+	// Build lookup index for ConfigMaps/Secrets (later items override earlier ones for scope precedence).
+	cmByKindName := make(map[string]*store.ConfigMap, len(configMaps))
+	cmByName := make(map[string]*store.ConfigMap, len(configMaps))
+	nameSet := make(map[string]bool, len(configMaps))
+	for i := range configMaps {
+		cm := &configMaps[i]
+		lname := strings.ToLower(strings.TrimSpace(cm.Name))
+		if lname == "" {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(cm.Kind))
+		if kind != "secret" {
+			kind = "config"
+		}
+		cmByKindName[kind+":"+lname] = cm
+		cmByName[lname] = cm
+		nameSet[lname] = true
+	}
+	cmNamesByLen := make([]string, 0, len(nameSet))
+	for n := range nameSet {
+		cmNamesByLen = append(cmNamesByLen, n)
+	}
+	sort.Slice(cmNamesByLen, func(i, j int) bool {
+		if len(cmNamesByLen[i]) != len(cmNamesByLen[j]) {
+			return len(cmNamesByLen[i]) > len(cmNamesByLen[j])
+		}
+		return cmNamesByLen[i] < cmNamesByLen[j]
+	})
+
+	pickCM := func(wantKind, lowerName string) *store.ConfigMap {
+		if cm, ok := cmByKindName[wantKind+":"+lowerName]; ok {
+			return cm
+		}
+		if cm, ok := cmByName[lowerName]; ok {
+			return cm
+		}
+		return nil
+	}
+
+	lookupConfigMapExpr := func(wantKind, rest string) (string, bool) {
+		if name, key, ok := strings.Cut(rest, "."); ok && name != "" && key != "" {
+			if cm := pickCM(wantKind, strings.ToLower(name)); cm != nil {
+				if v, exists := cm.Data[key]; exists {
+					return sanitizeEnvValue(v), true
+				}
+			}
+		}
+		lowerRest := strings.ToLower(rest)
+		for _, lname := range cmNamesByLen {
+			prefix := lname + "."
+			if strings.HasPrefix(lowerRest, prefix) && len(rest) > len(prefix) {
+				key := rest[len(prefix):]
+				if cm := pickCM(wantKind, lname); cm != nil {
+					if v, exists := cm.Data[key]; exists {
+						return sanitizeEnvValue(v), true
+					}
+				}
+			}
+		}
+		return "", false
 	}
 
 	resolvedSet := map[string]bool{}
@@ -169,23 +254,46 @@ func ResolveEnvVars(sharedEnv, serviceEnv string, siblings []store.Service) (str
 	}
 
 	for i := range merged {
-		merged[i].val = crossRefPattern.ReplaceAllStringFunc(merged[i].val, func(match string) string {
-			sub := crossRefPattern.FindStringSubmatch(match)
-			if len(sub) != 3 {
+		merged[i].val = exprRefPattern.ReplaceAllStringFunc(merged[i].val, func(match string) string {
+			sub := exprRefPattern.FindStringSubmatch(match)
+			if len(sub) != 2 {
 				return match
 			}
-			target := strings.ToLower(strings.TrimSpace(sub[1]))
-			key := strings.TrimSpace(sub[2])
+			expr := strings.TrimSpace(sub[1])
+			lowerExpr := strings.ToLower(expr)
+
+			if strings.HasPrefix(lowerExpr, "cm.") {
+				if v, ok := lookupConfigMapExpr("config", expr[3:]); ok {
+					recordRef(expr)
+					return v
+				}
+				return match
+			}
+			if strings.HasPrefix(lowerExpr, "secret.") {
+				if v, ok := lookupConfigMapExpr("secret", expr[7:]); ok {
+					recordRef(expr)
+					return v
+				}
+				return match
+			}
+
+			dotIdx := strings.LastIndex(expr, ".")
+			if dotIdx <= 0 || dotIdx >= len(expr)-1 {
+				return match
+			}
+			targetRaw := strings.TrimSpace(expr[:dotIdx])
+			target := strings.ToLower(targetRaw)
+			key := strings.TrimSpace(expr[dotIdx+1:])
 			if target == "shared" || target == "env" {
 				if v, ok := sharedMap[key]; ok {
-					recordRef(sub[1] + "." + key)
+					recordRef(targetRaw + "." + key)
 					return v
 				}
 				return match
 			}
 			if sib, ok := sibByName[target]; ok {
 				if v, found := lookupSiblingValue(sib, key); found {
-					recordRef(sub[1] + "." + key)
+					recordRef(targetRaw + "." + key)
 					return v
 				}
 			}
@@ -200,9 +308,9 @@ func ResolveEnvVars(sharedEnv, serviceEnv string, siblings []store.Service) (str
 	return strings.Join(lines, "\n"), resolvedRefs
 }
 
-func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Service, logFn func(string)) *store.Service {
+func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Service, logFn func(string)) (*store.Service, []docker.ResolvedConfigMount, map[string]int, error) {
 	if svc == nil || m.store == nil {
-		return svc
+		return svc, nil, nil, nil
 	}
 	var sharedEnv string
 	if svc.EnvironmentID != "" {
@@ -229,9 +337,118 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 	// Put otherEnv first so sameEnv overwrites in sibByName map.
 	siblings := append(otherEnv, sameEnv...)
 
-	mergedEnv, refs := ResolveEnvVars(sharedEnv, svc.EnvVars, siblings)
-	if mergedEnv == svc.EnvVars && len(refs) == 0 {
-		return svc
+	availableCMs, err := m.store.ListAvailableConfigMapsForService(ctx, svc.ProjectID, svc.EnvironmentID)
+	if err != nil {
+		availableCMs = nil
+	}
+	cmByID := make(map[string]*store.ConfigMap, len(availableCMs))
+	for i := range availableCMs {
+		cmByID[availableCMs[i].ID] = &availableCMs[i]
+	}
+
+	refs, err := m.store.ListServiceConfigRefs(ctx, svc.ID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("load service configmap bindings: %w", err)
+	}
+
+	var envFromLines []string
+	var configMounts []docker.ResolvedConfigMount
+	appliedByRefID := make(map[string]int, len(refs))
+
+	for _, ref := range refs {
+		cm := cmByID[ref.ConfigMapID]
+		if cm == nil {
+			loaded, gerr := m.store.GetConfigMapByID(ctx, ref.ConfigMapID)
+			if gerr != nil {
+				return nil, nil, nil, fmt.Errorf("bound configmap %q not found: %w", ref.ConfigMapID, gerr)
+			}
+			cm = loaded
+		}
+
+		data := cm.Data
+		effectiveVer := cm.CurrentVersion
+		if ref.PinnedVersion > 0 {
+			rev, rerr := m.store.GetConfigMapRevision(ctx, cm.ID, ref.PinnedVersion)
+			if rerr != nil {
+				return nil, nil, nil, fmt.Errorf("configmap %q pinned version v%d not found: %w", cm.Name, ref.PinnedVersion, rerr)
+			}
+			data = rev.Data
+			effectiveVer = rev.Version
+		}
+		appliedByRefID[ref.ID] = effectiveVer
+
+		keys := make([]string, 0, len(data))
+		for k := range data {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		if strings.EqualFold(strings.TrimSpace(ref.MountType), "env_from") {
+			prefix := strings.TrimSpace(ref.EnvPrefix)
+			for _, k := range keys {
+				envKey := prefix + k
+				if strings.TrimSpace(envKey) == "" {
+					continue
+				}
+				envFromLines = append(envFromLines, envKey+"="+sanitizeEnvValue(data[k]))
+			}
+			if logFn != nil {
+				logFn(fmt.Sprintf("==> Bound %s %q (v%d) as envFrom (%d keys)", cm.Kind, cm.Name, effectiveVer, len(keys)))
+			}
+			continue
+		}
+
+		mountPath := strings.TrimSpace(ref.MountPath)
+		if mountPath == "" {
+			return nil, nil, nil, fmt.Errorf("configmap %q file mount requires a non-empty mount_path", cm.Name)
+		}
+		subKey := strings.TrimSpace(ref.SubKey)
+		if subKey != "" {
+			content, ok := data[subKey]
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("configmap %q (v%d) does not contain key %q", cm.Name, effectiveVer, subKey)
+			}
+			configMounts = append(configMounts, docker.ResolvedConfigMount{
+				ConfigMapID:      cm.ID,
+				ConfigMapName:    cm.Name,
+				Kind:             cm.Kind,
+				Version:          effectiveVer,
+				Key:              subKey,
+				TargetPath:       mountPath,
+				Content:          content,
+				FileMode:         ref.FileMode,
+				TargetSubService: ref.TargetSubService,
+			})
+			if logFn != nil {
+				logFn(fmt.Sprintf("==> Mounted %s %q (v%d) key %q -> %s", cm.Kind, cm.Name, effectiveVer, subKey, mountPath))
+			}
+		} else {
+			for _, k := range keys {
+				if strings.Contains(k, "/") || strings.Contains(k, "\\") || k == "." || k == ".." {
+					return nil, nil, nil, fmt.Errorf("configmap %q contains unsafe file key %q", cm.Name, k)
+				}
+				configMounts = append(configMounts, docker.ResolvedConfigMount{
+					ConfigMapID:      cm.ID,
+					ConfigMapName:    cm.Name,
+					Kind:             cm.Kind,
+					Version:          effectiveVer,
+					Key:              k,
+					TargetPath:       path.Join(mountPath, k),
+					Content:          data[k],
+					FileMode:         ref.FileMode,
+					TargetSubService: ref.TargetSubService,
+				})
+			}
+			if logFn != nil {
+				logFn(fmt.Sprintf("==> Mounted %s %q (v%d) directory (%d files) -> %s", cm.Kind, cm.Name, effectiveVer, len(keys), mountPath))
+			}
+		}
+	}
+
+	envFromRaw := strings.Join(envFromLines, "\n")
+	mergedEnv, resolvedExprs := ResolveEnvVarsWithConfigMaps(sharedEnv, envFromRaw, svc.EnvVars, siblings, availableCMs)
+	if mergedEnv == svc.EnvVars && len(resolvedExprs) == 0 {
+		return svc, configMounts, appliedByRefID, nil
 	}
 	cp := *svc
 	cp.EnvVars = mergedEnv
@@ -239,9 +456,9 @@ func (m *Manager) prepareServiceForDeploy(ctx context.Context, svc *store.Servic
 		if strings.TrimSpace(sharedEnv) != "" {
 			logFn("==> Merged environment shared .env variables")
 		}
-		if len(refs) > 0 {
-			logFn("==> Resolved cross-service references: " + strings.Join(refs, ", "))
+		if len(resolvedExprs) > 0 {
+			logFn("==> Resolved dynamic references: " + strings.Join(resolvedExprs, ", "))
 		}
 	}
-	return &cp
+	return &cp, configMounts, appliedByRefID, nil
 }
