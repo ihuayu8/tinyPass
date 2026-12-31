@@ -536,6 +536,10 @@ func (e *Engine) registerTools() {
 			"expose_port":         intProp("Optional host port to expose for managed database"),
 			"replicas":            intProp("Docker Swarm replica count (default 1)"),
 			"update_order":        enumProp("Swarm rolling update order", []string{"start-first", "stop-first"}),
+			"swarm_config": map[string]any{
+				"type":        "object",
+				"description": "Optional Docker Swarm scheduling & orchestration config (mode: replicated|global, constraints, preferences, max_replicas_per_node, update/rollback/restart settings, stop_grace_period_sec, endpoint_mode, hostname)",
+			},
 			"restart_policy":      strProp("Container restart policy (default 'unless-stopped')"),
 			"cpu_limit":           numProp("Optional CPU core limit, e.g. 1.0"),
 			"mem_limit_mb":        intProp("Optional memory limit in MB, e.g. 512"),
@@ -626,6 +630,10 @@ func (e *Engine) registerTools() {
 			"mem_reservation_mb":   intProp("Memory reservation in MB, e.g. 256"),
 			"restart_policy":       strProp("Container restart policy"),
 			"update_order":         enumProp("Swarm rolling update order", []string{"start-first", "stop-first"}),
+			"swarm_config": map[string]any{
+				"type":        "object",
+				"description": "Optional Docker Swarm scheduling & orchestration config (mode: replicated|global, constraints, preferences, max_replicas_per_node, update/rollback/restart settings, stop_grace_period_sec, endpoint_mode, hostname)",
+			},
 			"healthcheck_path":     strProp("Optional HTTP healthcheck path, e.g. /health"),
 			"healthcheck_port":     intProp("Optional HTTP healthcheck port"),
 			"healthcheck_interval": intProp("Optional healthcheck interval in seconds"),
@@ -1285,6 +1293,7 @@ func (e *Engine) toolGetServiceDetail(ctx context.Context, u *store.User, args m
 		"current_deployment_id": sv.CurrentDeploymentID,
 		"replicas":              sv.Replicas,
 		"update_order":          sv.UpdateOrder,
+		"swarm_config":          sv.SwarmConfig,
 		"auto_deploy":           sv.AutoDeploy,
 		"zero_downtime":         sv.ZeroDowntime,
 		"swarm_service_name":    docker.ContainerNameForService(sv),
@@ -1424,6 +1433,17 @@ func (e *Engine) toolCreateService(ctx context.Context, u *store.User, args map[
 	if rawVols, ok := args["volumes"]; ok && rawVols != nil {
 		b, _ := json.Marshal(rawVols)
 		_ = json.Unmarshal(b, &sv.Volumes)
+	}
+	if rawSwarm, ok := args["swarm_config"]; ok && rawSwarm != nil {
+		b, merr := json.Marshal(rawSwarm)
+		if merr != nil || json.Unmarshal(b, &sv.SwarmConfig) != nil {
+			return nil, errors.New("invalid swarm_config object")
+		}
+	}
+	if sv.Type != "compose" {
+		if err := sv.SwarmConfig.NormalizeAndValidate(sv.Type == "database" || len(sv.Volumes) > 0, len(sv.Ports) > 0); err != nil {
+			return nil, err
+		}
 	}
 	if rawFiles, ok := args["file_mounts"]; ok && rawFiles != nil {
 		b, _ := json.Marshal(rawFiles)
@@ -1625,6 +1645,19 @@ func (e *Engine) toolUpdateService(ctx context.Context, u *store.User, args map[
 			sv.Volumes = vols
 		}
 	}
+	if rawSwarm, ok := args["swarm_config"]; ok && rawSwarm != nil {
+		var nextCfg store.SwarmConfig
+		b, merr := json.Marshal(rawSwarm)
+		if merr != nil || json.Unmarshal(b, &nextCfg) != nil {
+			return nil, errors.New("invalid swarm_config object")
+		}
+		sv.SwarmConfig = nextCfg
+	}
+	if sv.Type != "compose" {
+		if err := sv.SwarmConfig.NormalizeAndValidate(sv.Type == "database" || len(sv.Volumes) > 0, len(sv.Ports) > 0); err != nil {
+			return nil, err
+		}
+	}
 	if rawFiles, ok := args["file_mounts"]; ok && rawFiles != nil {
 		var mounts []store.FileMount
 		if b, merr := json.Marshal(rawFiles); merr == nil && json.Unmarshal(b, &mounts) == nil {
@@ -1745,6 +1778,9 @@ func (e *Engine) toolScaleService(ctx context.Context, u *store.User, args map[s
 	}
 	if sv.Type == "compose" {
 		return nil, errors.New("replica scaling applies to Docker Swarm services")
+	}
+	if sv.SwarmConfig.EffectiveMode() == "global" {
+		return nil, errors.New("global-mode Swarm services automatically run one task per matching node and cannot be scaled manually")
 	}
 	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
 		return nil, errors.New("service operation pending")

@@ -60,7 +60,7 @@ func (m *Manager) PreviewRollback(ctx context.Context, sv *store.Service, target
 	for _, pair := range []struct {
 		name string
 		a, b any
-	}{{"image", v.ImageRef, cur.Image}, {"environment variables", v.Service.EnvVars, cur.EnvVars}, {"volumes", v.Service.Volumes, cur.Volumes}, {"ports", v.Service.Ports, cur.Ports}, {"command", v.Service.Command, cur.Command}, {"replicas", v.Service.Replicas, cur.Replicas}, {"resources", []any{v.Service.CPULimit, v.Service.MemLimitMB}, []any{cur.CPULimit, cur.MemLimitMB}}, {"file mounts", v.Service.FileMounts, cur.FileMounts}} {
+	}{{"image", v.ImageRef, cur.Image}, {"environment variables", v.Service.EnvVars, cur.EnvVars}, {"volumes", v.Service.Volumes, cur.Volumes}, {"ports", v.Service.Ports, cur.Ports}, {"command", v.Service.Command, cur.Command}, {"replicas", v.Service.Replicas, cur.Replicas}, {"swarm scheduling", v.Service.SwarmConfig, cur.SwarmConfig}, {"resources", []any{v.Service.CPULimit, v.Service.MemLimitMB}, []any{cur.CPULimit, cur.MemLimitMB}}, {"file mounts", v.Service.FileMounts, cur.FileMounts}} {
 		if !reflect.DeepEqual(pair.a, pair.b) {
 			fields = append(fields, pair.name)
 		}

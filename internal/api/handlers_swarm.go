@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -520,4 +521,185 @@ func (s *Server) statefulNodeImpact(ctx context.Context, managerID, swarmNodeID 
 		}
 	}
 	return affected, nil
+}
+
+// ServiceSwarmNodeSummary is a sanitized view of a Swarm cluster member node for
+// service scheduling configuration (never exposes Swarm join tokens).
+type ServiceSwarmNodeSummary struct {
+	ID           string            `json:"id"`
+	Hostname     string            `json:"hostname"`
+	Role         string            `json:"role"`         // manager | worker
+	Availability string            `json:"availability"` // active | pause | drain
+	State        string            `json:"state"`        // ready | down | disconnected | unknown
+	Addr         string            `json:"addr"`
+	Labels       map[string]string `json:"labels"`
+	OS           string            `json:"os,omitempty"`
+	Arch         string            `json:"arch,omitempty"`
+	CPUCores     float64           `json:"cpu_cores"`
+	MemBytes     int64             `json:"mem_bytes"`
+	IsSelf       bool              `json:"is_self"`
+	Leader       bool              `json:"leader"`
+	RunningTasks int               `json:"running_tasks"`
+}
+
+// ServiceSwarmContext returns live Swarm cluster member nodes, discovered node labels,
+// task distribution, and stateful storage pinning state for a specific service.
+type ServiceSwarmContext struct {
+	SwarmActive      bool                      `json:"swarm_active"`
+	ControlAvailable bool                      `json:"control_available"`
+	ClusterID        string                    `json:"cluster_id,omitempty"`
+	ManagerNodeID    string                    `json:"manager_node_id,omitempty"`
+	NodeID           string                    `json:"node_id"`
+	NodeName         string                    `json:"node_name"`
+	IsStateful       bool                      `json:"is_stateful"`
+	Deployed         bool                      `json:"deployed"`
+	StorageNodeID    string                    `json:"storage_node_id,omitempty"`
+	Nodes            []ServiceSwarmNodeSummary `json:"nodes"`
+	LabelKeys        []string                  `json:"label_keys"`
+	LabelValues      map[string][]string       `json:"label_values"`
+	Error            string                    `json:"error,omitempty"`
+}
+
+func (s *Server) handleGetServiceSwarmNodes(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.auth.CanReadProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+
+	targetNodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	if targetNodeID == "" {
+		targetNodeID = sv.NodeID
+	}
+	node, _ := s.store.GetNodeByID(r.Context(), targetNodeID)
+	nodeName := sv.NodeName
+	if node != nil && node.Name != "" {
+		nodeName = node.Name
+	}
+
+	out := ServiceSwarmContext{
+		NodeID:      targetNodeID,
+		NodeName:    nodeName,
+		IsStateful:  sv.Type == "database" || len(sv.Volumes) > 0,
+		Deployed:    sv.ContainerID != "",
+		Nodes:       []ServiceSwarmNodeSummary{},
+		LabelKeys:   []string{},
+		LabelValues: map[string][]string{},
+	}
+
+	if targetNodeID == "" {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	var info *docker.SwarmClusterInfo
+	if s.hub != nil && s.hub.IsNodeOnline(targetNodeID) {
+		if live, ierr := s.hub.InspectNodeSwarm(ctx, targetNodeID); ierr == nil && live != nil {
+			enrichSwarmClusterInfo(live, node)
+			s.cacheSwarmClusterInfo(targetNodeID, live)
+			info = live
+		} else if ierr != nil {
+			out.Error = ierr.Error()
+		}
+	}
+	if info == nil {
+		info = s.getCachedSwarmInfo(targetNodeID)
+	}
+	if info == nil {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
+	out.SwarmActive = info.LocalNodeState == "active"
+	out.ControlAvailable = info.ControlAvailable
+	out.ClusterID = info.ClusterID
+	out.ManagerNodeID = info.NodeID
+	if info.Error != "" && out.Error == "" {
+		out.Error = info.Error
+	}
+
+	// Best-effort task distribution & stateful storage owner detection (only when querying the service's current cluster node)
+	runningByNode := map[string]int{}
+	if sv.Type != "compose" && targetNodeID == sv.NodeID && s.hub != nil && s.hub.IsNodeOnline(sv.NodeID) {
+		if tasks, terr := s.hub.ListServiceTasks(ctx, sv); terr == nil {
+			observedStateful := map[string]bool{}
+			for _, t := range tasks {
+				if t.NodeID == "" {
+					continue
+				}
+				if t.DesiredState == "running" && t.State == "running" {
+					runningByNode[t.NodeID]++
+				}
+				if t.ContainerID != "" {
+					observedStateful[t.NodeID] = true
+				}
+			}
+			if out.IsStateful && out.Deployed && len(observedStateful) == 1 {
+				for nid := range observedStateful {
+					out.StorageNodeID = nid
+				}
+			}
+		}
+	}
+
+	labelSet := map[string]map[string]bool{}
+	for _, sn := range info.SwarmNodes {
+		labels := sn.Labels
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		for k, v := range labels {
+			tk := strings.TrimSpace(k)
+			if tk == "" {
+				continue
+			}
+			if labelSet[tk] == nil {
+				labelSet[tk] = map[string]bool{}
+			}
+			if tv := strings.TrimSpace(v); tv != "" {
+				labelSet[tk][tv] = true
+			}
+		}
+		out.Nodes = append(out.Nodes, ServiceSwarmNodeSummary{
+			ID:           sn.ID,
+			Hostname:     sn.Hostname,
+			Role:         sn.Role,
+			Availability: sn.Availability,
+			State:        sn.State,
+			Addr:         docker.SwarmNodeEffectiveIP(sn),
+			Labels:       labels,
+			OS:           sn.OS,
+			Arch:         sn.Arch,
+			CPUCores:     sn.CPUCores,
+			MemBytes:     sn.MemBytes,
+			IsSelf:       sn.IsSelf,
+			Leader:       sn.Leader,
+			RunningTasks: runningByNode[sn.ID],
+		})
+	}
+
+	for k, vals := range labelSet {
+		out.LabelKeys = append(out.LabelKeys, k)
+		vList := make([]string, 0, len(vals))
+		for v := range vals {
+			vList = append(vList, v)
+		}
+		sort.Strings(vList)
+		out.LabelValues[k] = vList
+	}
+	sort.Strings(out.LabelKeys)
+
+	writeJSON(w, http.StatusOK, out)
 }

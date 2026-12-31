@@ -12,6 +12,7 @@ import {
   HardDrive,
   History,
   LayoutDashboard,
+  Loader2,
   Lock,
   Play,
   RefreshCw,
@@ -40,14 +41,15 @@ import { formatRelativeTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, StatusDot } from '@/components/ui/primitives'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/overlays'
-const ContainerTerminal = React.lazy(() => import('@/components/ContainerTerminal').then(m => ({ default: m.ContainerTerminal })))
+import { ContainerTerminalLazy, ServiceMonitoringTabLazy } from '@/lib/routePreload'
+const ContainerTerminal = ContainerTerminalLazy.Component
 import { DatabaseBackupsPanel } from '@/components/DatabaseBackupsPanel'
 import { DomainLink } from '@/components/ServiceLinks'
 import { ServiceOverviewTab } from '@/components/ServiceOverviewTab'
 import { ServiceLogsTab } from '@/components/ServiceLogsTab'
-const ServiceMonitoringTab = React.lazy(() => import('@/components/ServiceMonitoringTab').then(m => ({ default: m.ServiceMonitoringTab })))
+const ServiceMonitoringTab = ServiceMonitoringTabLazy.Component
 import { ServiceNetworkTab } from '@/components/ServiceNetworkTab'
-import { ServiceConfigTab } from '@/components/ServiceConfigTab'
+import { ServiceConfigTab, type SectionKey as ConfigSectionKey } from '@/components/ServiceConfigTab'
 import { ServiceCronJobsPanel } from '@/components/ServiceCronJobsPanel'
 import { ServiceFilesTab } from '@/components/ServiceFilesTab'
 import { AuditLogsPanel } from '@/components/AuditLogsPanel'
@@ -58,6 +60,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
   const { lang, t, statusLabel } = useI18n()
 
   const [tab, setTab] = useState('overview')
+  const [configNav, setConfigNav] = useState<{ section: ConfigSectionKey; nonce: number }>({ section: 'general', nonce: 0 })
   const [svc, setSvc] = useState<Service | null>(null)
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [registries, setRegistries] = useState<Registry[]>([])
@@ -261,8 +264,29 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
             </Badge>
             {svc.type !== 'compose' && (
               <Badge variant="info" className="font-mono text-[10px]">
-                {svc.replicas || 1} {lang === 'zh' ? '副本' : 'replicas'}
+                {svc.swarm_config?.mode === 'global'
+                  ? lang === 'zh'
+                    ? 'Global 全局'
+                    : 'Global'
+                  : `${svc.replicas || 1} ${lang === 'zh' ? '副本' : 'replicas'}`}
               </Badge>
+            )}
+            {svc.type !== 'compose' && (svc.swarm_config?.constraints?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setConfigNav((prev) => ({ section: 'swarm', nonce: prev.nonce + 1 }))
+                  setTab('config')
+                }}
+                className="cursor-pointer"
+                title={(svc.swarm_config?.constraints ?? []).join(' ; ')}
+              >
+                <Badge variant="outline" className="font-mono text-[10px] hover:border-sky-500/50 hover:text-sky-400">
+                  {lang === 'zh'
+                    ? `调度约束 ${svc.swarm_config?.constraints?.length}`
+                    : `${svc.swarm_config?.constraints?.length} constraint(s)`}
+                </Badge>
+              </button>
             )}
             <Badge
               variant={wsStatus === 'connected' ? 'success' : 'warning'}
@@ -337,7 +361,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <TabsTrigger value="overview">
             <LayoutDashboard className="h-3.5 w-3.5" /> {lang === 'zh' ? '概览' : 'Overview'}
           </TabsTrigger>
-          <TabsTrigger value="monitoring">
+          <TabsTrigger value="monitoring" onMouseEnter={() => { void ServiceMonitoringTabLazy.preload() }}>
             <Activity className="h-3.5 w-3.5" /> {t('svc.tabMonitoring')}
           </TabsTrigger>
           <TabsTrigger value="deployments">
@@ -346,7 +370,7 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
           <TabsTrigger value="logs">
             <TerminalIcon className="h-3.5 w-3.5" /> {t('svc.tabLogs')}
           </TabsTrigger>
-          <TabsTrigger value="terminal">
+          <TabsTrigger value="terminal" onMouseEnter={() => { void ContainerTerminalLazy.preload() }}>
             <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" /> {lang === 'zh' ? '交互终端' : 'Terminal'}
           </TabsTrigger>
           <TabsTrigger value="files">
@@ -393,7 +417,14 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
             onRequestRefresh={() => {
               if (!requestRefresh()) loadAll()
             }}
-            onSwitchTab={setTab}
+            onSwitchTab={(nextTab) => {
+              if (nextTab === 'config:swarm') {
+                setConfigNav((prev) => ({ section: 'swarm', nonce: prev.nonce + 1 }))
+                setTab('config')
+              } else {
+                setTab(nextTab)
+              }
+            }}
             onTaskLogs={(task) => {
               setLogTarget({ serviceID: svc.id, task })
               setTab('logs')
@@ -403,7 +434,14 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
         </TabsContent>
 
         <TabsContent value="monitoring">
-          <React.Suspense fallback={<div className="p-4 text-xs text-muted-foreground">Loading…</div>}><ServiceMonitoringTab
+          <React.Suspense
+            fallback={
+              <div className="flex h-48 items-center justify-center rounded-xl border border-border/60 bg-card/40 text-xs text-muted-foreground">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
+                {lang === 'zh' ? '加载监控面板...' : 'Loading monitoring panel...'}
+              </div>
+            }
+          ><ServiceMonitoringTab
             serviceId={svc.id}
             memLimitMB={svc.mem_limit_mb}
             liveContainer={latestContainer}
@@ -528,7 +566,14 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <React.Suspense fallback={<div className="p-4 text-xs text-muted-foreground">Loading…</div>}><ContainerTerminal serviceId={svc.id} isCompose={svc.type === 'compose'} /></React.Suspense>
+              <React.Suspense
+                fallback={
+                  <div className="flex h-64 items-center justify-center rounded-xl border border-border/60 bg-card/40 text-xs text-muted-foreground">
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-400" />
+                    {lang === 'zh' ? '正在初始化交互终端...' : 'Loading interactive terminal...'}
+                  </div>
+                }
+              ><ContainerTerminal serviceId={svc.id} isCompose={svc.type === 'compose'} /></React.Suspense>
             </CardContent>
           </Card>
         </TabsContent>
@@ -550,6 +595,8 @@ export function ServiceDetailPage({ canDiagnose }: { canDiagnose: boolean }) {
             svc={svc}
             registries={registries}
             nodes={nodes}
+            initialSection={configNav.section}
+            initialSectionNonce={configNav.nonce}
             onReload={loadAll}
             onDeploy={handleDeploy}
           />

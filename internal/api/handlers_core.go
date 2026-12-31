@@ -1300,6 +1300,13 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	}
 	req.ProjectID = projectID
 	req.EnvironmentID = env.ID
+	if req.Type != "compose" {
+		isStateful := req.Type == "database" || len(req.Volumes) > 0
+		if err := req.SwarmConfig.NormalizeAndValidate(isStateful, len(req.Ports) > 0); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if req.NodeID == "" {
 		nid, err := s.resolveDefaultNodeID(r.Context())
 		if err != nil {
@@ -1400,6 +1407,17 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		req.Replicas = existing.Replicas
 		if req.Replicas <= 0 {
 			req.Replicas = 1
+		}
+	}
+	if req.Type != "compose" {
+		isStateful := req.Type == "database" || len(req.Volumes) > 0
+		if err := req.SwarmConfig.NormalizeAndValidate(isStateful, len(req.Ports) > 0); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if isStateful && req.SwarmConfig.EffectiveMode() == "replicated" && req.Replicas > 1 {
+			writeErr(w, http.StatusConflict, "stateful services must use a single writer unless migrated to a supported shared storage design")
+			return
 		}
 	}
 	if err := s.store.UpdateService(r.Context(), &req); err != nil {

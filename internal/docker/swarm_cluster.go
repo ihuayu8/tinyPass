@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +46,7 @@ type WireGuardClusterSummary struct {
 	InterfaceName    string `json:"interface_name,omitempty"`
 	SubnetCIDR       string `json:"subnet_cidr,omitempty"`
 	ListenPort       int    `json:"listen_port,omitempty"`
+	MTU              int    `json:"mtu,omitempty"`
 	PeerCount        int    `json:"peer_count,omitempty"`
 	SwarmUsingWG     bool   `json:"swarm_using_wg,omitempty"`
 	NeedsRepair      bool   `json:"needs_repair,omitempty"`
@@ -69,6 +72,11 @@ type SwarmClusterInfo struct {
 	LoopbackAdvertiseWarning bool                     `json:"loopback_advertise_warning,omitempty"`
 	NATVXLANWarning          bool                     `json:"nat_vxlan_warning,omitempty"`
 	NATVXLANReason           string                   `json:"nat_vxlan_reason,omitempty"`
+	IngressSubnets           []string                 `json:"ingress_subnets,omitempty"`
+	IngressMTU               int                      `json:"ingress_mtu,omitempty"`
+	DefaultAddrPool          []string                 `json:"default_addr_pool,omitempty"`
+	DefaultSubnetSize        int                      `json:"default_subnet_size,omitempty"`
+	OverlaySubnets           []string                 `json:"overlay_subnets,omitempty"`
 	WireGuardMesh            *WireGuardClusterSummary `json:"wireguard_mesh,omitempty"`
 	WorkerToken              string                   `json:"worker_token,omitempty"`
 	ManagerToken             string                   `json:"manager_token,omitempty"`
@@ -96,8 +104,13 @@ type SwarmActionRequest struct {
 	UpdateLabels       bool              `json:"update_labels,omitempty"`
 }
 
-// InspectSwarmCluster queries Docker Engine for Swarm cluster status, join tokens, and member nodes.
+// InspectSwarmCluster queries Docker Engine for Swarm cluster status, join tokens, member nodes,
+// and ingress/overlay network subnets.
 func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, error) {
+	return c.inspectSwarmCluster(ctx, true)
+}
+
+func (c *Client) inspectSwarmCluster(ctx context.Context, includeNetworks bool) (*SwarmClusterInfo, error) {
 	var rawInfo struct {
 		Swarm struct {
 			NodeID           string `json:"NodeID"`
@@ -210,8 +223,10 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 		}
 
 		var swarmMeta struct {
-			ID         string `json:"ID"`
-			JoinTokens struct {
+			ID                string   `json:"ID"`
+			DefaultAddrPool   []string `json:"DefaultAddrPool"`
+			SubnetSize        int      `json:"SubnetSize"`
+			JoinTokens        struct {
 				Worker  string `json:"Worker"`
 				Manager string `json:"Manager"`
 			} `json:"JoinTokens"`
@@ -220,9 +235,68 @@ func (c *Client) InspectSwarmCluster(ctx context.Context) (*SwarmClusterInfo, er
 			if out.ClusterID == "" {
 				out.ClusterID = swarmMeta.ID
 			}
+			if len(swarmMeta.DefaultAddrPool) > 0 {
+				out.DefaultAddrPool = swarmMeta.DefaultAddrPool
+			}
+			if swarmMeta.SubnetSize > 0 {
+				out.DefaultSubnetSize = swarmMeta.SubnetSize
+			}
 			out.WorkerToken = swarmMeta.JoinTokens.Worker
 			out.ManagerToken = swarmMeta.JoinTokens.Manager
 			out.RebuildJoinCommands()
+		}
+
+		// Inspect Swarm ingress & overlay networks so Control Plane can proactively detect
+		// subnet overlaps (e.g. host LAN 10.0.2.0/24 colliding with Swarm ingress 10.0.0.0/24
+		// or default 10.0.0.0/8 sequential pool) and ingress MTU mismatches.
+		if includeNetworks {
+			var rawNets []struct {
+				Name    string            `json:"Name"`
+				Driver  string            `json:"Driver"`
+				Scope   string            `json:"Scope"`
+				Ingress bool              `json:"Ingress"`
+				Options map[string]string `json:"Options"`
+				IPAM    struct {
+					Config []struct {
+						Subnet string `json:"Subnet"`
+					} `json:"Config"`
+				} `json:"IPAM"`
+			}
+			if err := c.doJSON(ctx, http.MethodGet, "/networks", nil, &rawNets); err == nil {
+				seenIngress := map[string]bool{}
+				seenOverlay := map[string]bool{}
+				for _, rn := range rawNets {
+					isIngress := rn.Ingress || strings.EqualFold(strings.TrimSpace(rn.Name), "ingress")
+					isOverlay := strings.EqualFold(strings.TrimSpace(rn.Driver), "overlay")
+					if !isIngress && !isOverlay {
+						continue
+					}
+					if isIngress && rn.Options != nil {
+						if rawMTU := strings.TrimSpace(rn.Options["com.docker.network.driver.mtu"]); rawMTU != "" {
+							if v, perr := strconv.Atoi(rawMTU); perr == nil && v > 0 {
+								out.IngressMTU = v
+							}
+						}
+					}
+					for _, cfg := range rn.IPAM.Config {
+						sub := strings.TrimSpace(cfg.Subnet)
+						if sub == "" {
+							continue
+						}
+						if isIngress {
+							if !seenIngress[sub] {
+								seenIngress[sub] = true
+								out.IngressSubnets = append(out.IngressSubnets, sub)
+							}
+						} else if !seenOverlay[sub] {
+							seenOverlay[sub] = true
+							out.OverlaySubnets = append(out.OverlaySubnets, sub)
+						}
+					}
+				}
+				sort.Strings(out.IngressSubnets)
+				sort.Strings(out.OverlaySubnets)
+			}
 		}
 	}
 
@@ -522,7 +596,55 @@ func (c *Client) InitSwarmWithDataPath(ctx context.Context, advertiseAddr, liste
 	if dp := strings.TrimSpace(dataPathAddr); dp != "" {
 		payload["DataPathAddr"] = dp
 	}
+	// On fresh Swarm initialization, avoid Docker's default 10.0.0.0/8 address pool when the
+	// host's local LAN IP sits in 10.0.0.0/16 (e.g. 10.0.2.0/24 on VirtualBox/Oracle/cloud VPCs),
+	// which otherwise collides immediately with ingress (10.0.0.0/24) and early overlays (10.0.1-2.0/24).
+	if !forceNewCluster {
+		if pool := chooseNonOverlappingSwarmAddrPool(adv, dataPathAddr); len(pool) > 0 {
+			payload["DefaultAddrPool"] = pool
+			payload["SubnetSize"] = 24
+		}
+	}
 	return c.doJSON(ctx, http.MethodPost, "/swarm/init", payload, nil)
+}
+
+func chooseNonOverlappingSwarmAddrPool(addrs ...string) []string {
+	lowTen := netip.MustParsePrefix("10.0.0.0/16")
+	needsCustom := false
+	checkIP := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if h, _, err := net.SplitHostPort(raw); err == nil {
+			raw = h
+		}
+		if ip, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil && ip.Is4() && lowTen.Contains(ip) {
+			needsCustom = true
+		}
+	}
+	for _, a := range addrs {
+		checkIP(a)
+	}
+	checkIP(netutil.DetectLocalIP())
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if list, err := iface.Addrs(); err == nil {
+				for _, a := range list {
+					if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+						checkIP(ipNet.IP.String())
+					}
+				}
+			}
+		}
+	}
+	if !needsCustom {
+		return nil
+	}
+	return []string{"10.208.0.0/12"}
 }
 
 // JoinSwarm joins this host to an existing Docker Swarm cluster.

@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tinypass/tinypass/internal/netutil"
+	"github.com/tinypass/tinypass/internal/store"
 )
 
 // SwarmTask describes a single replica task scheduled by Docker Swarm.
@@ -59,28 +62,111 @@ type SwarmNetworkAttachment struct {
 
 // SwarmDeploySpec describes the desired Docker Swarm Service state.
 type SwarmDeploySpec struct {
-	Name                string
-	Image               string
-	Env                 []string
-	Command             []string
-	Workdir             string
-	Labels              map[string]string
-	Mounts              []SwarmServiceMount
-	PlacementNode       string
-	Configs             []SwarmConfigMount
-	Secrets             []SwarmSecretMount
-	Ports               []SwarmPortConfig
-	Network             string
-	NetworkAliases      []string
-	ExtraNetworks       []SwarmNetworkAttachment
-	Replicas            int
-	UpdateOrder         string // start-first | stop-first
-	CPULimit            float64
-	CPUReservation      float64
-	MemLimitBytes       int64
-	MemReservationBytes int64
-	RestartCondition    string // any | on-failure | none
-	ForceUpdate         uint64
+	Name                    string
+	Image                   string
+	Env                     []string
+	Command                 []string
+	Workdir                 string
+	Labels                  map[string]string
+	Mounts                  []SwarmServiceMount
+	Mode                    string // replicated (default) | global
+	PlacementNode           string
+	PlacementConstraints    []string
+	PlacementPreferences    []string
+	MaxReplicasPerNode      uint64
+	Configs                 []SwarmConfigMount
+	Secrets                 []SwarmSecretMount
+	Ports                   []SwarmPortConfig
+	Network                 string
+	NetworkAliases          []string
+	ExtraNetworks           []SwarmNetworkAttachment
+	Replicas                int
+	UpdateOrder             string // start-first | stop-first
+	UpdateParallelism       *uint64
+	UpdateDelay             time.Duration
+	UpdateDelaySet          bool
+	UpdateFailureAction     string // rollback | pause | continue
+	UpdateMonitor           time.Duration
+	UpdateMaxFailureRatio   float32
+	RollbackParallelism     *uint64
+	RollbackDelay           time.Duration
+	RollbackDelaySet        bool
+	RollbackFailureAction   string // pause | continue
+	RollbackMonitor         time.Duration
+	RollbackMaxFailureRatio float32
+	RollbackOrder           string // stop-first | start-first
+	CPULimit                float64
+	CPUReservation          float64
+	MemLimitBytes           int64
+	MemReservationBytes     int64
+	RestartCondition        string // any | on-failure | none
+	RestartDelay            time.Duration
+	RestartMaxAttempts      uint64
+	RestartWindow           time.Duration
+	StopGracePeriod         time.Duration
+	EndpointMode            string // vip | dnsrr
+	Hostname                string
+	ForceUpdate             uint64
+}
+
+// MatchSwarmNodeConstraints reports whether a Swarm cluster member satisfies all given
+// Docker Swarm placement constraints. Unknown engine.labels.* constraints cannot be
+// falsified from node metadata alone and are left to the Docker Swarm scheduler.
+func MatchSwarmNodeConstraints(node SwarmNodeInfo, constraints []string) bool {
+	for _, raw := range constraints {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		field, op, val, err := store.ParseSwarmConstraint(trimmed)
+		if err != nil {
+			return false
+		}
+		var matched bool
+		switch {
+		case field == "node.id":
+			matched = node.ID == val
+		case field == "node.hostname":
+			matched = node.Hostname == val
+		case field == "node.role":
+			matched = strings.EqualFold(node.Role, val)
+		case field == "node.platform.os":
+			matched = strings.EqualFold(node.OS, val)
+		case field == "node.platform.arch":
+			matched = strings.EqualFold(node.Arch, val)
+		case strings.HasPrefix(field, "node.labels."):
+			key := strings.TrimPrefix(field, "node.labels.")
+			actual, ok := node.Labels[key]
+			matched = ok && actual == val
+		case strings.HasPrefix(field, "engine.labels."):
+			// Engine labels are evaluated directly by the Swarm manager.
+			continue
+		default:
+			return false
+		}
+		if op == "==" && !matched {
+			return false
+		}
+		if op == "!=" && matched {
+			return false
+		}
+	}
+	return true
+}
+
+// CountEligibleSwarmNodes counts ready & active Swarm nodes matching placement constraints.
+func (c *Client) CountEligibleSwarmNodes(ctx context.Context, constraints []string) (int, error) {
+	nodes, err := c.ListSwarmNodes(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, n := range nodes {
+		if n.State == "ready" && n.Availability == "active" && MatchSwarmNodeConstraints(n, constraints) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // EnsureSwarm checks if Docker Swarm is active on the daemon and initializes a single-node Swarm if not.
@@ -312,6 +398,14 @@ func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string)
 			"tinypass.managed": "true",
 		},
 	}
+	// When a WireGuard mesh interface (tpwg0) is active on this host with reduced MTU (e.g. 1360),
+	// set the Swarm overlay MTU to wgMTU - 50 (e.g. 1310, floored at 1280) so VXLAN-encapsulated
+	// container frames never exceed the WireGuard tunnel MTU and fragment on every packet.
+	if overlayMTU := detectOverlayMTUForWireGuard(DefaultWireGuardInterface); overlayMTU > 0 {
+		payload["Options"] = map[string]string{
+			"com.docker.network.driver.mtu": strconv.Itoa(overlayMTU),
+		}
+	}
 	if err := c.doJSON(ctx, http.MethodPost, "/networks/create", payload, nil); err != nil {
 		if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
 			return "", fmt.Errorf("create overlay network %s: %w", preferredName, err)
@@ -319,6 +413,18 @@ func (c *Client) EnsureOverlayNetwork(ctx context.Context, preferredName string)
 	}
 	_ = c.EnsureSelfConnectedToNetwork(ctx, c.ResolveSwarmNetworkTarget(ctx, preferredName))
 	return preferredName, nil
+}
+
+func detectOverlayMTUForWireGuard(ifaceName string) int {
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil || iface == nil || iface.MTU <= 0 || iface.MTU >= 1500 {
+		return 0
+	}
+	overlayMTU := iface.MTU - 50 // VXLAN encapsulation overhead (50 bytes)
+	if overlayMTU < MinWireGuardMTU {
+		overlayMTU = MinWireGuardMTU
+	}
+	return overlayMTU
 }
 
 type SwarmServiceInspect struct {
@@ -355,6 +461,12 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 	}
 	if spec.Workdir != "" {
 		containerSpec["Dir"] = spec.Workdir
+	}
+	if hn := strings.TrimSpace(spec.Hostname); hn != "" {
+		containerSpec["Hostname"] = hn
+	}
+	if spec.StopGracePeriod > 0 {
+		containerSpec["StopGracePeriod"] = int64(spec.StopGracePeriod)
 	}
 	if len(spec.Mounts) > 0 {
 		containerSpec["Mounts"] = spec.Mounts
@@ -397,16 +509,77 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 		restartCond = "on-failure"
 	}
 
+	restartPolicy := map[string]any{
+		"Condition": restartCond,
+	}
+	if spec.RestartDelay > 0 {
+		restartPolicy["Delay"] = int64(spec.RestartDelay)
+	}
+	if spec.RestartMaxAttempts > 0 {
+		restartPolicy["MaxAttempts"] = spec.RestartMaxAttempts
+	}
+	if spec.RestartWindow > 0 {
+		restartPolicy["Window"] = int64(spec.RestartWindow)
+	}
+
+	isGlobal := strings.EqualFold(strings.TrimSpace(spec.Mode), "global")
+
 	taskTemplate := map[string]any{
 		"ContainerSpec": containerSpec,
-		"RestartPolicy": map[string]any{
-			"Condition": restartCond,
-		},
-		"ForceUpdate": spec.ForceUpdate,
+		"RestartPolicy": restartPolicy,
+		"ForceUpdate":   spec.ForceUpdate,
+	}
+
+	placement := map[string]any{}
+	var constraints []string
+	seenConstraint := map[string]bool{}
+	addConstraint := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		normKey := strings.ReplaceAll(raw, " ", "")
+		if seenConstraint[normKey] {
+			return
+		}
+		seenConstraint[normKey] = true
+		constraints = append(constraints, raw)
 	}
 	if spec.PlacementNode != "" {
-		taskTemplate["Placement"] = map[string]any{"Constraints": []string{"node.id==" + spec.PlacementNode}}
+		addConstraint("node.id==" + strings.TrimSpace(spec.PlacementNode))
 	}
+	for _, c := range spec.PlacementConstraints {
+		addConstraint(c)
+	}
+	if len(constraints) > 0 {
+		placement["Constraints"] = constraints
+	}
+	if len(spec.PlacementPreferences) > 0 {
+		prefs := make([]map[string]any, 0, len(spec.PlacementPreferences))
+		seenSpread := map[string]bool{}
+		for _, spread := range spec.PlacementPreferences {
+			spread = strings.TrimSpace(spread)
+			if spread == "" || seenSpread[spread] {
+				continue
+			}
+			seenSpread[spread] = true
+			prefs = append(prefs, map[string]any{
+				"Spread": map[string]any{
+					"SpreadDescriptor": spread,
+				},
+			})
+		}
+		if len(prefs) > 0 {
+			placement["Preferences"] = prefs
+		}
+	}
+	if spec.MaxReplicasPerNode > 0 && !isGlobal {
+		placement["MaxReplicas"] = spec.MaxReplicasPerNode
+	}
+	if len(placement) > 0 {
+		taskTemplate["Placement"] = placement
+	}
+
 	if len(resources) > 0 {
 		taskTemplate["Resources"] = resources
 	}
@@ -462,35 +635,90 @@ func buildSwarmServicePayload(spec SwarmDeploySpec) map[string]any {
 		replicas = 1
 	}
 
-	payload := map[string]any{
-		"Name":         spec.Name,
-		"Labels":       spec.Labels,
-		"TaskTemplate": taskTemplate,
-		"Mode": map[string]any{
-			"Replicated": map[string]any{
-				"Replicas": uint64(replicas),
-			},
-		},
-		"UpdateConfig": map[string]any{
-			"Parallelism":   1,
-			"Delay":         int64(2 * time.Second),
-			"FailureAction": "rollback",
-			"Order":         order,
-		},
-		"RollbackConfig": map[string]any{
-			"Parallelism": 1,
-			"Order":       "stop-first",
+	modeSpec := map[string]any{
+		"Replicated": map[string]any{
+			"Replicas": uint64(replicas),
 		},
 	}
+	if isGlobal {
+		modeSpec = map[string]any{
+			"Global": map[string]any{},
+		}
+	}
 
+	updateParallelism := uint64(1)
+	if spec.UpdateParallelism != nil {
+		updateParallelism = *spec.UpdateParallelism
+	}
+	updateDelay := int64(2 * time.Second)
+	if spec.UpdateDelaySet {
+		updateDelay = int64(spec.UpdateDelay)
+	}
+	updateFailureAction := spec.UpdateFailureAction
+	switch updateFailureAction {
+	case "rollback", "pause", "continue":
+	default:
+		updateFailureAction = "rollback"
+	}
+	updateCfg := map[string]any{
+		"Parallelism":   updateParallelism,
+		"Delay":         updateDelay,
+		"FailureAction": updateFailureAction,
+		"Order":         order,
+	}
+	if spec.UpdateMonitor > 0 {
+		updateCfg["Monitor"] = int64(spec.UpdateMonitor)
+	}
+	if spec.UpdateMaxFailureRatio > 0 {
+		updateCfg["MaxFailureRatio"] = spec.UpdateMaxFailureRatio
+	}
+
+	rollbackParallelism := uint64(1)
+	if spec.RollbackParallelism != nil {
+		rollbackParallelism = *spec.RollbackParallelism
+	}
+	rollbackOrder := spec.RollbackOrder
+	if rollbackOrder != "start-first" && rollbackOrder != "stop-first" {
+		rollbackOrder = "stop-first"
+	}
+	rollbackCfg := map[string]any{
+		"Parallelism": rollbackParallelism,
+		"Order":       rollbackOrder,
+	}
+	if spec.RollbackDelaySet {
+		rollbackCfg["Delay"] = int64(spec.RollbackDelay)
+	}
+	if spec.RollbackFailureAction == "pause" || spec.RollbackFailureAction == "continue" {
+		rollbackCfg["FailureAction"] = spec.RollbackFailureAction
+	}
+	if spec.RollbackMonitor > 0 {
+		rollbackCfg["Monitor"] = int64(spec.RollbackMonitor)
+	}
+	if spec.RollbackMaxFailureRatio > 0 {
+		rollbackCfg["MaxFailureRatio"] = spec.RollbackMaxFailureRatio
+	}
+
+	payload := map[string]any{
+		"Name":           spec.Name,
+		"Labels":         spec.Labels,
+		"TaskTemplate":   taskTemplate,
+		"Mode":           modeSpec,
+		"UpdateConfig":   updateCfg,
+		"RollbackConfig": rollbackCfg,
+	}
+
+	epMode := "vip"
+	if strings.EqualFold(strings.TrimSpace(spec.EndpointMode), "dnsrr") && len(spec.Ports) == 0 {
+		epMode = "dnsrr"
+	}
 	if len(spec.Ports) > 0 {
 		payload["EndpointSpec"] = map[string]any{
-			"Mode":  "vip",
+			"Mode":  epMode,
 			"Ports": spec.Ports,
 		}
 	} else {
 		payload["EndpointSpec"] = map[string]any{
-			"Mode": "vip",
+			"Mode": epMode,
 		}
 	}
 	return payload
@@ -544,28 +772,51 @@ func swarmSpecImage(spec map[string]any) string {
 }
 
 // CreateOrUpdateSwarmService idempotently deploys or performs a native Swarm rolling update.
+// When switching between Replicated and Global service modes (which Docker Swarm disallows
+// in place), the existing service is cleanly removed and recreated with the new mode.
 func (c *Client) CreateOrUpdateSwarmService(ctx context.Context, spec SwarmDeploySpec, auth *RegistryAuth) (string, bool, error) {
 	normAuth := auth.Normalized(spec.Image)
 	existing, err := c.InspectSwarmService(ctx, spec.Name)
 	if err == nil && existing != nil {
-		// Increment ForceUpdate to trigger a rolling update even on same tag (e.g. :latest)
-		var prevForce uint64
-		if tt, ok := existing.Spec["TaskTemplate"].(map[string]any); ok {
-			if f, ok := tt["ForceUpdate"].(float64); ok {
-				prevForce = uint64(f)
+		existingMode, _ := existing.Spec["Mode"].(map[string]any)
+		_, existingGlobal := existingMode["Global"]
+		wantGlobal := strings.EqualFold(strings.TrimSpace(spec.Mode), "global")
+
+		if existingGlobal != wantGlobal {
+			if rmErr := c.RemoveSwarmService(ctx, existing.ID); rmErr != nil && !dockerNotFound(rmErr) {
+				return existing.ID, false, fmt.Errorf("recreate swarm service for mode change: %w", rmErr)
 			}
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, ierr := c.InspectSwarmService(ctx, spec.Name); ierr != nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return "", false, ctx.Err()
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+		} else {
+			// Increment ForceUpdate to trigger a rolling update even on same tag (e.g. :latest)
+			var prevForce uint64
+			if tt, ok := existing.Spec["TaskTemplate"].(map[string]any); ok {
+				if f, ok := tt["ForceUpdate"].(float64); ok {
+					prevForce = uint64(f)
+				}
+			}
+			spec.ForceUpdate = prevForce + 1
+			payload := buildSwarmServicePayload(spec)
+			path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
+			if normAuth == nil {
+				// Preserve previously distributed registry credentials on worker nodes when no new auth is supplied.
+				path += "&registryAuthFrom=spec"
+			}
+			if err := c.doSwarmJSON(ctx, http.MethodPost, path, payload, normAuth, nil); err != nil {
+				return existing.ID, true, err
+			}
+			return existing.ID, true, nil
 		}
-		spec.ForceUpdate = prevForce + 1
-		payload := buildSwarmServicePayload(spec)
-		path := fmt.Sprintf("/services/%s/update?version=%d", url.PathEscape(existing.ID), existing.Version.Index)
-		if normAuth == nil {
-			// Preserve previously distributed registry credentials on worker nodes when no new auth is supplied.
-			path += "&registryAuthFrom=spec"
-		}
-		if err := c.doSwarmJSON(ctx, http.MethodPost, path, payload, normAuth, nil); err != nil {
-			return existing.ID, true, err
-		}
-		return existing.ID, true, nil
 	}
 
 	payload := buildSwarmServicePayload(spec)
@@ -868,9 +1119,15 @@ func storageNodeLabel(spec map[string]any) string {
 	return owner
 }
 func (c *Client) resolveStatefulNode(ctx context.Context, name string, previouslyDeployed bool) (string, error) {
+	return c.resolveStatefulNodeWithConstraints(ctx, name, previouslyDeployed, nil)
+}
+
+func (c *Client) resolveStatefulNodeWithConstraints(ctx context.Context, name string, previouslyDeployed bool, constraints []string) (string, error) {
 	existing, err := c.InspectSwarmService(ctx, name)
 	owner := ""
+	isExisting := false
 	if err == nil && existing != nil {
+		isExisting = true
 		owner = storageNodeLabel(existing.Spec)
 		if owner == "" {
 			tasks, err := c.ListSwarmServiceTasks(ctx, name)
@@ -901,27 +1158,60 @@ func (c *Client) resolveStatefulNode(ctx context.Context, name string, previousl
 		if err != nil {
 			return "", err
 		}
-		owner = info.Swarm.NodeID
+		if len(constraints) > 0 {
+			nodes, nerr := c.ListSwarmNodes(ctx, info.Swarm.NodeID)
+			if nerr != nil {
+				return "", nerr
+			}
+			var matching []SwarmNodeInfo
+			for _, n := range nodes {
+				if n.State == "ready" && n.Availability == "active" && MatchSwarmNodeConstraints(n, constraints) {
+					matching = append(matching, n)
+				}
+			}
+			if len(matching) == 0 {
+				return "", fmt.Errorf("no ready/active Swarm node matches placement constraints for stateful service")
+			}
+			// Prefer the local manager when it satisfies the constraints, otherwise pick the matched target node.
+			owner = matching[0].ID
+			for _, m := range matching {
+				if m.ID == info.Swarm.NodeID {
+					owner = m.ID
+					break
+				}
+			}
+		} else {
+			owner = info.Swarm.NodeID
+		}
 	}
-	if err := c.checkStorageNode(ctx, owner); err != nil {
+	ownerInfo, err := c.checkStorageNodeInfo(ctx, owner)
+	if err != nil {
 		return "", err
+	}
+	if isExisting && len(constraints) > 0 && ownerInfo != nil && !MatchSwarmNodeConstraints(*ownerInfo, constraints) {
+		return "", fmt.Errorf("stateful service local volume is pinned to Swarm node %s (%s), which conflicts with placement constraints; migrate or restore data before rescheduling", ownerInfo.Hostname, owner)
 	}
 	return owner, nil
 }
 func (c *Client) checkStorageNode(ctx context.Context, owner string) error {
+	_, err := c.checkStorageNodeInfo(ctx, owner)
+	return err
+}
+func (c *Client) checkStorageNodeInfo(ctx context.Context, owner string) (*SwarmNodeInfo, error) {
 	if owner == "" {
-		return fmt.Errorf("local volume ownership node unavailable")
+		return nil, fmt.Errorf("local volume ownership node unavailable")
 	}
 	nodes, err := c.ListSwarmNodes(ctx, owner)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, n := range nodes {
+	for i := range nodes {
+		n := nodes[i]
 		if n.ID == owner && n.State == "ready" && n.Availability == "active" {
-			return nil
+			return &n, nil
 		}
 	}
-	return fmt.Errorf("local volume owner node %s is not active/ready; migrate or restore data before starting", owner)
+	return nil, fmt.Errorf("local volume owner node %s is not active/ready; migrate or restore data before starting", owner)
 }
 func (c *Client) validateStatefulPlacement(ctx context.Context, name string, existing *SwarmServiceInspect) error {
 	owner := storageNodeLabel(existing.Spec)

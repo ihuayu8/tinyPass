@@ -985,6 +985,9 @@ func (h *Hub) DeployService(ctx context.Context, svc *store.Service, deploymentI
 	if svc.NodeID == h.localNodeID || svc.NodeID == "" {
 		return h.localExec.Deploy(ctx, svc, deploymentID, opts, logFn)
 	}
+	if svc.Type != "compose" && !svc.SwarmConfig.IsEmpty() && !h.hasNodeCapability(svc.NodeID, CapSwarmScheduling) {
+		return "", "", "", fmt.Errorf("remote Agent on node %s must be upgraded before deploying custom Swarm scheduling rules", svc.NodeID)
+	}
 	h.mu.Lock()
 	h.logSink[deploymentID] = logFn
 	if opts.OnPhase != nil {

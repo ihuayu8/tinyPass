@@ -170,6 +170,9 @@ export function ServiceOverviewTab({
   const visibleTasks = showAllTasks ? tasks : activeTasks
   const latestDep = deployments[0]
   const totalMounts = (svc.volumes?.length ?? 0) + (svc.file_mounts?.length ?? 0)
+  const isGlobalMode = svc.type !== 'compose' && svc.swarm_config?.mode === 'global'
+  const constraintCount = svc.swarm_config?.constraints?.length ?? 0
+  const spreadCount = svc.swarm_config?.preferences?.length ?? 0
 
   return (
     <div className="space-y-4">
@@ -186,30 +189,38 @@ export function ServiceOverviewTab({
             <div className="flex items-center justify-between">
               <div className="flex items-baseline gap-1.5 font-mono">
                 <span className="text-2xl font-semibold tabular-nums">{runningTasks}</span>
-                <span className="text-sm text-muted-foreground">/ {svc.type === 'compose' ? tasks.length : replicas}</span>
+                <span className="text-sm text-muted-foreground">
+                  / {svc.type === 'compose' || isGlobalMode ? Math.max(activeTasks.length, runningTasks) : replicas}
+                </span>
               </div>
               {svc.type !== 'compose' && (
-                <div className="inline-flex items-center rounded-md border border-border bg-secondary/50">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    disabled={scaling || replicas <= 0}
-                    onClick={() => handleScale(replicas - 1)}
-                  >
-                    <Minus className="h-3 w-3" />
-                  </Button>
-                  <span className="px-2 font-mono text-xs tabular-nums">{replicas}</span>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    disabled={scaling || replicas >= 50}
-                    onClick={() => handleScale(replicas + 1)}
-                  >
-                    <Plus className="h-3 w-3" />
-                  </Button>
-                </div>
+                isGlobalMode ? (
+                  <Badge variant="info" className="font-mono text-[10px]">
+                    {lang === 'zh' ? 'Global 全局' : 'Global'}
+                  </Badge>
+                ) : (
+                  <div className="inline-flex items-center rounded-md border border-border bg-secondary/50">
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7"
+                      disabled={scaling || replicas <= 0}
+                      onClick={() => handleScale(replicas - 1)}
+                    >
+                      <Minus className="h-3 w-3" />
+                    </Button>
+                    <span className="px-2 font-mono text-xs tabular-nums">{replicas}</span>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7"
+                      disabled={scaling || replicas >= 50}
+                      onClick={() => handleScale(replicas + 1)}
+                    >
+                      <Plus className="h-3 w-3" />
+                    </Button>
+                  </div>
+                )
               )}
             </div>
             <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
@@ -353,7 +364,13 @@ export function ServiceOverviewTab({
                   : 'No Swarm tasks scheduled yet. Click Deploy to start.'}
             </div>
           ) : (
-            <><div className="text-xs text-muted-foreground mb-2">{svc.type!=='compose' && `${lang==='zh'?'本次发布运行副本':'Current release running slots'}: ${new Set(visibleTasks.filter(t=>t.deployment_id===svc.current_deployment_id&&t.state==='running'&&t.desired_state==='running').map(t=>t.slot)).size}/${svc.replicas} · ${lang==='zh'?'运行不代表 HTTP 就绪':'Running does not imply HTTP readiness'}`}</div><Table>
+            <><div className="text-xs text-muted-foreground mb-2">
+              {svc.type !== 'compose' && (
+                isGlobalMode
+                  ? `${lang === 'zh' ? '本次发布运行节点数 (Global)' : 'Current release running nodes (Global)'}: ${new Set(visibleTasks.filter((t) => t.deployment_id === svc.current_deployment_id && t.state === 'running' && t.desired_state === 'running').map((t) => t.node_id || t.id)).size} · ${lang === 'zh' ? '运行不代表 HTTP 就绪' : 'Running does not imply HTTP readiness'}`
+                  : `${lang === 'zh' ? '本次发布运行副本' : 'Current release running slots'}: ${new Set(visibleTasks.filter((t) => t.deployment_id === svc.current_deployment_id && t.state === 'running' && t.desired_state === 'running').map((t) => t.slot)).size}/${svc.replicas} · ${lang === 'zh' ? '运行不代表 HTTP 就绪' : 'Running does not imply HTTP readiness'}`
+              )}
+            </div><Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>{lang === 'zh' ? '槽位' : 'Slot'}</TableHead>
@@ -504,6 +521,38 @@ export function ServiceOverviewTab({
                 {totalMounts} {lang === 'zh' ? '项持久化挂载' : 'mounts'} ({svc.volumes?.length ?? 0} vol / {svc.file_mounts?.length ?? 0} file)
               </div>
             </div>
+            {svc.type !== 'compose' && (
+              <div
+                className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-md bg-secondary/40 p-2.5 cursor-pointer hover:bg-secondary/60 transition-colors"
+                onClick={() => onSwitchTab('config:swarm')}
+              >
+                <div className="min-w-0">
+                  <div className="text-[10px] text-muted-foreground uppercase">
+                    {lang === 'zh' ? 'Swarm 调度策略' : 'Swarm Scheduling'}
+                  </div>
+                  <div className="mt-1 truncate text-[11px]">
+                    {isGlobalMode ? 'Global' : 'Replicated'}
+                    {' · '}
+                    {constraintCount > 0
+                      ? lang === 'zh'
+                        ? `${constraintCount} 条节点约束`
+                        : `${constraintCount} constraint(s)`
+                      : lang === 'zh'
+                        ? '集群自动调度'
+                        : 'Auto placement'}
+                    {spreadCount > 0 ? ` · ${spreadCount} spread` : ''}
+                    {(svc.swarm_config?.max_replicas_per_node ?? 0) > 0
+                      ? lang === 'zh'
+                        ? ` · 每节点 ≤ ${svc.swarm_config?.max_replicas_per_node}`
+                        : ` · max ${svc.swarm_config?.max_replicas_per_node}/node`
+                      : ''}
+                  </div>
+                </div>
+                <span className="text-[11px] text-sky-400 shrink-0">
+                  {lang === 'zh' ? '调整调度 →' : 'Configure →'}
+                </span>
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>

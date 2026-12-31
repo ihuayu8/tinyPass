@@ -507,6 +507,21 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 		}
 	}
 
+	swarmCfg := svc.SwarmConfig
+	isStateful := len(mounts) > 0 || svc.Type == "database"
+	previousStateful := false
+	if prev, err := e.client.InspectSwarmService(ctx, swarmSvcName); err == nil && prev != nil {
+		previousStateful = statefulSwarmSpec(prev.Spec)
+	} else if err != nil && !dockerNotFound(err) {
+		return "", imageTag, commitSHA, err
+	}
+	isStateful = isStateful || previousStateful
+
+	if err := swarmCfg.NormalizeAndValidate(isStateful, len(ports) > 0); err != nil {
+		return "", imageTag, commitSHA, err
+	}
+	schedMode := swarmCfg.EffectiveMode()
+
 	replicas := svc.Replicas
 	if replicas <= 0 {
 		replicas = 1
@@ -520,18 +535,12 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	}
 
 	var ownerNode string
-	previousStateful := false
-	if prev, err := e.client.InspectSwarmService(ctx, swarmSvcName); err == nil && prev != nil {
-		previousStateful = statefulSwarmSpec(prev.Spec)
-	} else if err != nil && !dockerNotFound(err) {
-		return "", imageTag, commitSHA, err
-	}
-	if len(mounts) > 0 || svc.Type == "database" || previousStateful {
+	if isStateful {
 		if replicas > 1 {
 			return "", imageTag, commitSHA, fmt.Errorf("stateful service requires at most one writer; migrate storage before increasing replicas")
 		}
 		order = "stop-first"
-		ownerNode, err = e.client.resolveStatefulNode(ctx, swarmSvcName, svc.ContainerID != "")
+		ownerNode, err = e.client.resolveStatefulNodeWithConstraints(ctx, swarmSvcName, svc.ContainerID != "", swarmCfg.Constraints)
 		if err != nil {
 			return "", imageTag, commitSHA, err
 		}
@@ -544,28 +553,71 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	}
 	cmdSlice := parseSwarmCommand(svc.Command)
 
+	var prefs []string
+	for _, p := range swarmCfg.Preferences {
+		if strings.TrimSpace(p.Spread) != "" {
+			prefs = append(prefs, strings.TrimSpace(p.Spread))
+		}
+	}
+	var updParallel, rbParallel *uint64
+	if swarmCfg.UpdateParallelism != nil {
+		v := uint64(*swarmCfg.UpdateParallelism)
+		updParallel = &v
+	}
+	if swarmCfg.RollbackParallelism != nil {
+		v := uint64(*swarmCfg.RollbackParallelism)
+		rbParallel = &v
+	}
+
 	spec := SwarmDeploySpec{
-		Name:                swarmSvcName,
-		Image:               imageTag,
-		Env:                 ParseEnvLines(svc.EnvVars),
-		Command:             cmdSlice,
-		Workdir:             strings.TrimSpace(svc.Workdir),
-		Labels:              labels,
-		Mounts:              mounts,
-		PlacementNode:       ownerNode,
-		Configs:             swarmConfigs,
-		Secrets:             swarmSecrets,
-		Ports:               ports,
-		Network:             primaryNetTarget,
-		NetworkAliases:      primaryAliases,
-		ExtraNetworks:       extraNetworks,
-		Replicas:            replicas,
-		UpdateOrder:         order,
-		CPULimit:            svc.CPULimit,
-		CPUReservation:      svc.CPUReservation,
-		MemLimitBytes:       svc.MemLimitMB * 1024 * 1024,
-		MemReservationBytes: svc.MemReservationMB * 1024 * 1024,
-		RestartCondition:    svc.RestartPolicy,
+		Name:                    swarmSvcName,
+		Image:                   imageTag,
+		Env:                     ParseEnvLines(svc.EnvVars),
+		Command:                 cmdSlice,
+		Workdir:                 strings.TrimSpace(svc.Workdir),
+		Labels:                  labels,
+		Mounts:                  mounts,
+		Mode:                    schedMode,
+		PlacementNode:           ownerNode,
+		PlacementConstraints:    swarmCfg.Constraints,
+		PlacementPreferences:    prefs,
+		MaxReplicasPerNode:      uint64(swarmCfg.MaxReplicasPerNode),
+		Configs:                 swarmConfigs,
+		Secrets:                 swarmSecrets,
+		Ports:                   ports,
+		Network:                 primaryNetTarget,
+		NetworkAliases:          primaryAliases,
+		ExtraNetworks:           extraNetworks,
+		Replicas:                replicas,
+		UpdateOrder:             order,
+		UpdateParallelism:       updParallel,
+		UpdateDelaySet:          swarmCfg.UpdateDelaySec != nil,
+		UpdateFailureAction:     swarmCfg.UpdateFailureAction,
+		UpdateMonitor:           time.Duration(swarmCfg.UpdateMonitorSec) * time.Second,
+		UpdateMaxFailureRatio:   float32(swarmCfg.UpdateMaxFailureRatio),
+		RollbackParallelism:     rbParallel,
+		RollbackDelaySet:        swarmCfg.RollbackDelaySec != nil,
+		RollbackFailureAction:   swarmCfg.RollbackFailureAction,
+		RollbackMonitor:         time.Duration(swarmCfg.RollbackMonitorSec) * time.Second,
+		RollbackMaxFailureRatio: float32(swarmCfg.RollbackMaxFailureRatio),
+		RollbackOrder:           swarmCfg.RollbackOrder,
+		CPULimit:                svc.CPULimit,
+		CPUReservation:          svc.CPUReservation,
+		MemLimitBytes:           svc.MemLimitMB * 1024 * 1024,
+		MemReservationBytes:     svc.MemReservationMB * 1024 * 1024,
+		RestartCondition:        svc.RestartPolicy,
+		RestartDelay:            time.Duration(swarmCfg.RestartDelaySec) * time.Second,
+		RestartMaxAttempts:      uint64(swarmCfg.RestartMaxAttempts),
+		RestartWindow:           time.Duration(swarmCfg.RestartWindowSec) * time.Second,
+		StopGracePeriod:         time.Duration(swarmCfg.StopGracePeriodSec) * time.Second,
+		EndpointMode:            swarmCfg.EndpointMode,
+		Hostname:                swarmCfg.Hostname,
+	}
+	if swarmCfg.UpdateDelaySec != nil {
+		spec.UpdateDelay = time.Duration(*swarmCfg.UpdateDelaySec) * time.Second
+	}
+	if swarmCfg.RollbackDelaySec != nil {
+		spec.RollbackDelay = time.Duration(*swarmCfg.RollbackDelaySec) * time.Second
 	}
 
 	opts.emitPhase("deploy")
@@ -582,8 +634,26 @@ func (e *Executor) deploySwarmService(ctx context.Context, svc *store.Service, d
 	if regAuth != nil {
 		authNote = fmt.Sprintf(", registry_auth: %s", regAuth.ServerAddress)
 	}
-	logFn(fmt.Sprintf("==> Deploying Docker Swarm Service %s (replicas: %d, order: %s, network: %s, dns: %s%s) ...",
-		swarmSvcName, replicas, order, strings.Join(attachedNetNames, "+"), strings.Join(primaryAliases, ","), authNote))
+	schedNote := fmt.Sprintf("mode: %s", schedMode)
+	if schedMode == "replicated" {
+		schedNote += fmt.Sprintf(", replicas: %d", replicas)
+	}
+	if len(swarmCfg.Constraints) > 0 {
+		schedNote += fmt.Sprintf(", constraints: [%s]", strings.Join(swarmCfg.Constraints, "; "))
+	}
+	if len(prefs) > 0 {
+		schedNote += fmt.Sprintf(", spread: [%s]", strings.Join(prefs, ", "))
+	}
+	if swarmCfg.MaxReplicasPerNode > 0 && schedMode == "replicated" {
+		schedNote += fmt.Sprintf(", max_per_node: %d", swarmCfg.MaxReplicasPerNode)
+	}
+	logFn(fmt.Sprintf("==> Deploying Docker Swarm Service %s (%s, order: %s, network: %s, dns: %s%s) ...",
+		swarmSvcName, schedNote, order, strings.Join(attachedNetNames, "+"), strings.Join(primaryAliases, ","), authNote))
+	if len(swarmCfg.Constraints) > 0 {
+		if eligible, eErr := e.client.CountEligibleSwarmNodes(ctx, swarmCfg.Constraints); eErr == nil && eligible == 0 {
+			logFn("[warn] No currently ready/active Swarm node matches placement constraints; tasks may remain pending until a matching node is available")
+		}
+	}
 	swarmID, updated, err := e.client.CreateOrUpdateSwarmService(ctx, spec, regAuth)
 	if err != nil {
 		return "", imageTag, commitSHA, err
@@ -714,8 +784,18 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	httpClient := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	isGlobal := svc.SwarmConfig.EffectiveMode() == "global"
 	target := svc.Replicas
-	if target <= 0 {
+	if isGlobal {
+		if eligible, err := e.client.CountEligibleSwarmNodes(ctx, svc.SwarmConfig.Constraints); err == nil {
+			if eligible <= 0 {
+				return "", fmt.Errorf("no active/ready Swarm nodes match placement constraints for global service")
+			}
+			target = eligible
+		} else {
+			target = 1
+		}
+	} else if target <= 0 {
 		target = 1
 	}
 	probePort := svc.HealthcheckPort
@@ -740,7 +820,11 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 	lastRunning, lastReady := -1, -1
 	firstReady := false
 	lastUpdateState := ""
-	logFn(fmt.Sprintf("==> Waiting for all %d new Swarm replica(s) to become ready", target))
+	if isGlobal {
+		logFn(fmt.Sprintf("==> Waiting for global Swarm service tasks on %d eligible node(s) to become ready", target))
+	} else {
+		logFn(fmt.Sprintf("==> Waiting for all %d new Swarm replica(s) to become ready", target))
+	}
 	for ctx.Err() == nil {
 		// Inspect update state: a rollback or paused update must not be reported as successful.
 		// Docker older engines may omit UpdateStatus, so also require the exact new task label.
@@ -758,13 +842,16 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 		}
 		tasks, err := e.client.ListSwarmServiceTasks(ctx, swarmSvcName)
 		if err == nil {
-			running, ready := map[int]string{}, map[int]string{}
+			running, ready := map[string]string{}, map[string]string{}
+			desiredGlobal := map[string]bool{}
 			for _, t := range tasks {
 				if deploymentID != "" && t.DeploymentID != deploymentID {
 					continue
 				}
 				if t.Err != "" {
 					lastObserved = t.State + ": " + t.Err
+				} else if t.State == "pending" && t.Message != "" {
+					lastObserved = "pending: " + t.Message
 				}
 				if (t.State == "rejected" || t.State == "failed") && isFatalImagePullError(t.Err) {
 					rejection[t.ID] = true
@@ -773,10 +860,29 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 						firstPullErrAt = time.Now()
 					}
 				}
-				if t.DesiredState != "running" || t.State != "running" || t.ContainerID == "" || t.Slot < 1 || t.Slot > target {
-					continue
+				var key string
+				if isGlobal {
+					if t.DesiredState == "running" {
+						k := t.NodeID
+						if k == "" {
+							k = t.ID
+						}
+						desiredGlobal[k] = true
+					}
+					if t.DesiredState != "running" || t.State != "running" || t.ContainerID == "" {
+						continue
+					}
+					key = t.NodeID
+					if key == "" {
+						key = t.ID
+					}
+				} else {
+					if t.DesiredState != "running" || t.State != "running" || t.ContainerID == "" || t.Slot < 1 || t.Slot > target {
+						continue
+					}
+					key = fmt.Sprintf("slot:%d", t.Slot)
 				}
-				running[t.Slot] = t.ContainerID
+				running[key] = t.ContainerID
 				if runningSince[t.ID].IsZero() {
 					runningSince[t.ID] = time.Now()
 				}
@@ -794,7 +900,7 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 									resp.Body.Close()
 									passed = statusOK(resp.StatusCode)
 									if !passed {
-										lastObserved = fmt.Sprintf("slot %d HTTP healthcheck returned %d", t.Slot, resp.StatusCode)
+										lastObserved = fmt.Sprintf("task %s HTTP healthcheck returned %d", key, resp.StatusCode)
 									}
 								}
 							}
@@ -809,24 +915,28 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 					}
 					if !requireImplicitProbe && probePath == "" && swarmTaskRunningProbeGrace > 0 && time.Since(runningSince[t.ID]) >= swarmTaskRunningProbeGrace {
 						if !passed {
-							logFn(fmt.Sprintf("[warn] slot %d running; implicit TCP probe inconclusive", t.Slot))
+							logFn(fmt.Sprintf("[warn] task %s running; implicit TCP probe inconclusive", key))
 						}
 						passed = true
 					}
 				}
 				if passed {
-					ready[t.Slot] = t.ContainerID
+					ready[key] = t.ContainerID
 				}
+			}
+			effectiveTarget := target
+			if isGlobal && len(desiredGlobal) > effectiveTarget {
+				effectiveTarget = len(desiredGlobal)
 			}
 			if len(running) != lastRunning || len(ready) != lastReady {
 				lastRunning, lastReady = len(running), len(ready)
-				logFn(fmt.Sprintf("==> New replicas running=%d/%d ready=%d/%d", len(running), target, len(ready), target))
+				logFn(fmt.Sprintf("==> New replicas running=%d/%d ready=%d/%d", len(running), effectiveTarget, len(ready), effectiveTarget))
 			}
 			if len(ready) > 0 && !firstReady {
 				firstReady = true
 				logFn("==> First new replica available")
 			}
-			if len(ready) == target {
+			if len(ready) >= effectiveTarget && effectiveTarget > 0 {
 				// Recheck update state to avoid reporting a known rollback.
 				if service, err := e.client.InspectSwarmService(ctx, swarmSvcName); err == nil && service != nil {
 					state := strings.ToLower(service.UpdateStatus.State)
@@ -837,10 +947,18 @@ func (e *Executor) waitForSwarmTaskReadyWithPolicy(ctx context.Context, svc *sto
 						goto waitNext
 					}
 				}
-				logFn(fmt.Sprintf("==> All new replicas ready (%d/%d)", len(ready), target))
-				return ready[1], nil
+				logFn(fmt.Sprintf("==> All new replicas ready (%d/%d)", len(ready), effectiveTarget))
+				if cid := ready["slot:1"]; cid != "" {
+					return cid, nil
+				}
+				keys := make([]string, 0, len(ready))
+				for k := range ready {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				return ready[keys[0]], nil
 			}
-			if len(running) < target && len(rejection) > 0 && (len(rejection) >= 2 || time.Since(firstPullErrAt) >= swarmTaskAuthFailMinWait) {
+			if len(running) < effectiveTarget && len(rejection) > 0 && (len(rejection) >= 2 || time.Since(firstPullErrAt) >= swarmTaskAuthFailMinWait) {
 				return "", fmt.Errorf("swarm task image pull failed: %s", lastPullErr)
 			}
 		} else {
@@ -1616,18 +1734,28 @@ func (e *Executor) ServiceActionWithAuth(ctx context.Context, svc *store.Service
 	}
 
 	swarmName := ContainerNameForService(svc)
+	isGlobal := svc.SwarmConfig.EffectiveMode() == "global"
 	switch action {
 	case "start":
+		if isGlobal {
+			return e.client.ForceRestartSwarmServiceWithAuth(ctx, swarmName, auth)
+		}
 		reps := svc.Replicas
 		if reps <= 0 {
 			reps = 1
 		}
 		return e.client.ScaleSwarmServiceWithAuth(ctx, swarmName, reps, auth)
 	case "stop":
+		if isGlobal {
+			return fmt.Errorf("global-mode Swarm services cannot be stopped via scale-to-0; switch to replicated mode or remove the service")
+		}
 		return e.client.ScaleSwarmService(ctx, swarmName, 0)
 	case "restart":
 		return e.client.ForceRestartSwarmServiceWithAuth(ctx, swarmName, auth)
 	case "scale":
+		if isGlobal {
+			return fmt.Errorf("cannot manually scale a global-mode Swarm service")
+		}
 		return e.client.ScaleSwarmServiceWithAuth(ctx, swarmName, svc.Replicas, auth)
 	case "remove":
 		if err := e.client.RemoveSwarmService(ctx, swarmName); err != nil && !dockerNotFound(err) {

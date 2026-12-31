@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useTransition } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { Command } from 'cmdk'
 import {
@@ -33,7 +33,41 @@ import { cn } from '@/lib/utils'
 import { api, type NodeItem, type Project, type User } from '@/lib/api'
 import { useI18n, type TranslationKey } from '@/lib/i18n'
 import { Badge, Button, StatusDot } from '@/components/ui/primitives'
-const AIAssistant = React.lazy(() => import('@/components/AIAssistant').then(m => ({ default: m.AIAssistant })))
+import { AIAssistantLazy, preloadAIAssistant, preloadRoute } from '@/lib/routePreload'
+
+const AIAssistant = AIAssistantLazy.Component
+
+// Delayed fallback inside <Layout>'s <Outlet />: stays invisible for the first 120ms so fast
+// cached/preloaded route chunks never flash a skeleton, while slow links show a clean themed shell.
+function RouteContentFallback() {
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    const id = window.setTimeout(() => setVisible(true), 120)
+    return () => window.clearTimeout(id)
+  }, [])
+  if (!visible) return null
+  return (
+    <div className="animate-tp-fade space-y-5">
+      <div className="flex items-center justify-between gap-4">
+        <div className="space-y-2">
+          <div className="h-6 w-44 rounded-md bg-secondary/70 animate-pulse" />
+          <div className="h-3.5 w-72 max-w-full rounded-md bg-secondary/50 animate-pulse" />
+        </div>
+        <div className="h-8 w-24 rounded-md bg-secondary/60 animate-pulse" />
+      </div>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="h-28 rounded-xl border border-border/60 bg-card/50 p-4 space-y-3">
+            <div className="h-3 w-24 rounded bg-secondary/60 animate-pulse" />
+            <div className="h-7 w-20 rounded bg-secondary/70 animate-pulse" />
+            <div className="h-2 w-full rounded bg-secondary/50 animate-pulse" />
+          </div>
+        ))}
+      </div>
+      <div className="h-64 rounded-xl border border-border/60 bg-card/50 animate-pulse" />
+    </div>
+  )
+}
 
 interface LayoutProps {
   user: User
@@ -109,7 +143,23 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
   const [aiOpen, setAiOpen] = useState(false)
   const [aiMounted, setAiMounted] = useState(false)
   useEffect(() => { if (aiOpen) setAiMounted(true) }, [aiOpen])
+  const [navPending, startNavTransition] = useTransition()
+  const [pendingPath, setPendingPath] = useState<string | null>(null)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
+
+  useEffect(() => {
+    if (!navPending) setPendingPath(null)
+  }, [navPending])
+
+  const smoothNavigate = (to: string, onNavigate?: () => void) => {
+    onNavigate?.()
+    if (to === location.pathname) return
+    void preloadRoute(to)
+    setPendingPath(to)
+    startNavTransition(() => {
+      navigate(to)
+    })
+  }
   const [nodes, setNodes] = useState<NodeItem[]>([])
   const [projects, setProjects] = useState<Project[]>([])
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
@@ -250,6 +300,8 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
         </button>
 
         <button
+          onMouseEnter={() => { void preloadAIAssistant() }}
+          onFocus={() => { void preloadAIAssistant() }}
           onClick={() => {
             onNavigate?.()
             setAiOpen(true)
@@ -291,16 +343,27 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
                 <div className="space-y-0.5">
                   {visibleItems.map((item) => {
                     const Icon = item.icon
+                    const isTransitionTarget = navPending && pendingPath === item.to
                     return (
                       <NavLink
                         key={item.to}
                         to={item.to}
                         end={item.end}
-                        onClick={onNavigate}
+                        onMouseEnter={() => { void preloadRoute(item.to) }}
+                        onFocus={() => { void preloadRoute(item.to) }}
+                        onPointerDown={() => { void preloadRoute(item.to) }}
+                        onClick={(e) => {
+                          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                            onNavigate?.()
+                            return
+                          }
+                          e.preventDefault()
+                          smoothNavigate(item.to, onNavigate)
+                        }}
                         className={({ isActive }) =>
                           cn(
                             'flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150 lg:py-1.5',
-                            isItemActive(item, isActive)
+                            isTransitionTarget || isItemActive(item, isActive)
                               ? 'bg-accent text-foreground shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]'
                               : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
                           )
@@ -404,8 +467,15 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-24 pt-5 sm:px-6 sm:pb-10 sm:pt-6 lg:px-8 lg:pb-6 lg:pt-6">
-          <Outlet />
+        <main className="relative mx-auto w-full max-w-[1440px] flex-1 px-4 pb-24 pt-5 sm:px-6 sm:pb-10 sm:pt-6 lg:px-8 lg:pb-6 lg:pt-6">
+          {navPending && (
+            <div className="pointer-events-none fixed inset-x-0 top-0 z-50 h-0.5 overflow-hidden bg-transparent lg:left-60">
+              <div className="animate-tp-progress h-full w-full bg-gradient-to-r from-transparent via-sky-400 to-transparent" />
+            </div>
+          )}
+          <React.Suspense fallback={<RouteContentFallback />}>
+            <Outlet />
+          </React.Suspense>
         </main>
       </div>
 
@@ -436,8 +506,9 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
                     .map((item) => (
                     <Command.Item
                       key={item.to}
+                      onMouseEnter={() => { void preloadRoute(item.to) }}
                       onSelect={() => {
-                        navigate(item.to)
+                        smoothNavigate(item.to)
                         setCmdOpen(false)
                       }}
                       className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2.5 text-xs text-foreground aria-selected:bg-accent sm:py-2"
@@ -518,6 +589,8 @@ export function Layout({ user, dbDialect, version, onLogout }: LayoutProps) {
       {!aiOpen && (
         <button
           type="button"
+          onMouseEnter={() => { void preloadAIAssistant() }}
+          onFocus={() => { void preloadAIAssistant() }}
           onClick={() => setAiOpen(true)}
           title={lang === 'zh' ? '打开 tinyPass AI 助手 (⌘J)' : 'Open tinyPass AI Assistant (⌘J)'}
           aria-label={lang === 'zh' ? '打开 AI 助手' : 'Open AI Assistant'}

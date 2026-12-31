@@ -33,7 +33,7 @@ func (c *Client) repairManagerAddress(ctx context.Context, req SwarmActionReques
 	if err != nil || iface != req.WireGuardInterface {
 		return errors.New("必须指定 WireGuard 网卡")
 	}
-	sw, err := c.InspectSwarmCluster(ctx)
+	sw, err := c.inspectSwarmCluster(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -62,7 +62,7 @@ func (c *Client) repairManagerAddress(ctx context.Context, req SwarmActionReques
 	} else if err := repairResult(repairLocalManager(ctx, dir, iface, req.AdvertiseAddr, sw.ClusterID, sw.NodeID)); err != nil {
 		return err
 	}
-	after, err := c.InspectSwarmCluster(ctx)
+	after, err := c.inspectSwarmCluster(ctx, false)
 	if err != nil {
 		return err
 	}

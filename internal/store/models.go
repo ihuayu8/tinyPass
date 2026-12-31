@@ -217,6 +217,82 @@ type FileMount struct {
 	Content   string `json:"content"`
 }
 
+// SwarmPlacementPreference defines a Docker Swarm placement spread preference
+// (e.g. Spread: "node.labels.zone").
+type SwarmPlacementPreference struct {
+	Spread string `json:"spread"`
+}
+
+// SwarmConfig stores comprehensive Docker Swarm scheduling, placement, rollout,
+// rollback, restart, and service discovery settings for a Swarm-backed service.
+type SwarmConfig struct {
+	// Mode selects "replicated" (default) or "global".
+	Mode string `json:"mode,omitempty"`
+
+	// Placement controls which Swarm nodes may run tasks and how replicas spread.
+	Constraints        []string                   `json:"constraints,omitempty"`
+	Preferences        []SwarmPlacementPreference `json:"preferences,omitempty"`
+	MaxReplicasPerNode int                        `json:"max_replicas_per_node,omitempty"`
+
+	// UpdateConfig overrides (nil/zero keeps tinyPass defaults).
+	UpdateParallelism     *int    `json:"update_parallelism,omitempty"`
+	UpdateDelaySec        *int    `json:"update_delay_sec,omitempty"`
+	UpdateFailureAction   string  `json:"update_failure_action,omitempty"`    // rollback | pause | continue
+	UpdateMonitorSec      int     `json:"update_monitor_sec,omitempty"`       // seconds
+	UpdateMaxFailureRatio float64 `json:"update_max_failure_ratio,omitempty"` // 0..1
+
+	// RollbackConfig overrides.
+	RollbackParallelism     *int    `json:"rollback_parallelism,omitempty"`
+	RollbackDelaySec        *int    `json:"rollback_delay_sec,omitempty"`
+	RollbackFailureAction   string  `json:"rollback_failure_action,omitempty"`    // pause | continue
+	RollbackMonitorSec      int     `json:"rollback_monitor_sec,omitempty"`       // seconds
+	RollbackMaxFailureRatio float64 `json:"rollback_max_failure_ratio,omitempty"` // 0..1
+	RollbackOrder           string  `json:"rollback_order,omitempty"`             // stop-first | start-first
+
+	// RestartPolicy detail fields (Condition remains on Service.RestartPolicy).
+	RestartDelaySec    int `json:"restart_delay_sec,omitempty"`
+	RestartMaxAttempts int `json:"restart_max_attempts,omitempty"`
+	RestartWindowSec   int `json:"restart_window_sec,omitempty"`
+
+	// Task runtime & cluster discovery.
+	StopGracePeriodSec int    `json:"stop_grace_period_sec,omitempty"`
+	EndpointMode       string `json:"endpoint_mode,omitempty"` // vip | dnsrr
+	Hostname           string `json:"hostname,omitempty"`
+}
+
+// EffectiveMode returns "global" when configured as global, otherwise "replicated".
+func (c SwarmConfig) EffectiveMode() string {
+	if c.Mode == "global" {
+		return "global"
+	}
+	return "replicated"
+}
+
+// IsEmpty reports whether no non-default Swarm scheduling options are configured.
+func (c SwarmConfig) IsEmpty() bool {
+	return (c.Mode == "" || c.Mode == "replicated") &&
+		len(c.Constraints) == 0 &&
+		len(c.Preferences) == 0 &&
+		c.MaxReplicasPerNode == 0 &&
+		c.UpdateParallelism == nil &&
+		c.UpdateDelaySec == nil &&
+		c.UpdateFailureAction == "" &&
+		c.UpdateMonitorSec == 0 &&
+		c.UpdateMaxFailureRatio == 0 &&
+		c.RollbackParallelism == nil &&
+		c.RollbackDelaySec == nil &&
+		c.RollbackFailureAction == "" &&
+		c.RollbackMonitorSec == 0 &&
+		c.RollbackMaxFailureRatio == 0 &&
+		c.RollbackOrder == "" &&
+		c.RestartDelaySec == 0 &&
+		c.RestartMaxAttempts == 0 &&
+		c.RestartWindowSec == 0 &&
+		c.StopGracePeriodSec == 0 &&
+		(c.EndpointMode == "" || c.EndpointMode == "vip") &&
+		c.Hostname == ""
+}
+
 type Registry struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -258,6 +334,7 @@ type Service struct {
 	Workdir             string            `json:"workdir"`
 	Replicas            int               `json:"replicas"`
 	UpdateOrder         string            `json:"update_order"` // start-first | stop-first
+	SwarmConfig         SwarmConfig       `json:"swarm_config"`
 	CPULimit            float64           `json:"cpu_limit"`
 	CPUReservation      float64           `json:"cpu_reservation"`
 	MemLimitMB          int64             `json:"mem_limit_mb"`

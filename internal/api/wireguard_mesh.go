@@ -68,6 +68,16 @@ type WireGuardMeshMemberPlan struct {
 	LiveStatus       *docker.WireGuardNodeStatus  `json:"live_status,omitempty"`
 }
 
+// WireGuardSubnetWarning flags potential IP range overlaps between host LANs, Swarm ingress/overlay
+// networks, Docker's DefaultAddrPool, and the WireGuard mesh CIDR.
+type WireGuardSubnetWarning struct {
+	Kind       string `json:"kind"`     // ingress_overlap | overlay_overlap | pool_overlap | wg_overlap
+	Severity   string `json:"severity"` // error | warning
+	Summary    string `json:"summary"`
+	Detail     string `json:"detail"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
 // WireGuardMeshPlan is returned by GET /api/v1/nodes/{id}/swarm/wireguard/plan.
 type WireGuardMeshPlan struct {
 	ClusterNodeID    string                    `json:"cluster_node_id"`
@@ -82,6 +92,13 @@ type WireGuardMeshPlan struct {
 	SubnetCIDR       string                    `json:"subnet_cidr"`
 	ListenPort       int                       `json:"listen_port"`
 	MTU              int                       `json:"mtu"`
+	RecommendedMTU   int                       `json:"recommended_mtu,omitempty"`
+	MTUWarning       string                    `json:"mtu_warning,omitempty"`
+	IngressSubnets   []string                  `json:"ingress_subnets,omitempty"`
+	IngressMTU       int                       `json:"ingress_mtu,omitempty"`
+	DefaultAddrPool  []string                  `json:"default_addr_pool,omitempty"`
+	OverlaySubnets   []string                  `json:"overlay_subnets,omitempty"`
+	SubnetWarnings   []WireGuardSubnetWarning  `json:"subnet_warnings,omitempty"`
 	NATVXLANWarning  bool                      `json:"nat_vxlan_warning"`
 	NATVXLANReason   string                    `json:"nat_vxlan_reason,omitempty"`
 	StatefulServices []string                  `json:"stateful_services,omitempty"`
@@ -90,13 +107,17 @@ type WireGuardMeshPlan struct {
 
 // WireGuardPeerCheckResult captures a single peer tunnel verification outcome on a node.
 type WireGuardPeerCheckResult struct {
-	PeerHostname    string  `json:"peer_hostname"`
-	PeerMeshIP      string  `json:"peer_mesh_ip"`
-	HandshakeRecent bool    `json:"handshake_recent"`
-	PingOK          bool    `json:"ping_ok"`
-	PingLatencyMS   float64 `json:"ping_latency_ms,omitempty"`
-	RxBytes         uint64  `json:"rx_bytes,omitempty"`
-	TxBytes         uint64  `json:"tx_bytes,omitempty"`
+	PeerHostname      string  `json:"peer_hostname"`
+	PeerMeshIP        string  `json:"peer_mesh_ip"`
+	HandshakeRecent   bool    `json:"handshake_recent"`
+	PingOK            bool    `json:"ping_ok"`
+	PingLatencyMS     float64 `json:"ping_latency_ms,omitempty"`
+	MTUProbeSupported bool    `json:"mtu_probe_supported,omitempty"`
+	MTUProbeSize      int     `json:"mtu_probe_size,omitempty"`
+	MTUProbeOK        bool    `json:"mtu_probe_ok,omitempty"`
+	EffectiveMTU      int     `json:"effective_mtu,omitempty"`
+	RxBytes           uint64  `json:"rx_bytes,omitempty"`
+	TxBytes           uint64  `json:"tx_bytes,omitempty"`
 }
 
 // WireGuardMeshMemberStatus tracks per-node progress during WireGuard deployment & verification.
@@ -428,6 +449,7 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 			InterfaceName:    saved.InterfaceName,
 			SubnetCIDR:       saved.SubnetCIDR,
 			ListenPort:       saved.ListenPort,
+			MTU:              saved.MTU,
 			PeerCount:        len(saved.Peers),
 			SwarmUsingWG:     swarmUsingWG,
 			NeedsRepair:      needsRepair,
@@ -457,7 +479,7 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 	}
 }
 
-func chooseDefaultWireGuardSubnet(avoidIPs []string) string {
+func chooseDefaultWireGuardSubnet(avoidIPs []string, avoidCIDRs ...string) string {
 	candidates := []string{
 		"10.200.0.0/24",
 		"10.201.0.0/24",
@@ -469,6 +491,12 @@ func chooseDefaultWireGuardSubnet(avoidIPs []string) string {
 	for _, raw := range avoidIPs {
 		if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.Is4() {
 			parsedAvoid = append(parsedAvoid, ip)
+		}
+	}
+	parsedAvoidPfx := make([]netip.Prefix, 0, len(avoidCIDRs))
+	for _, raw := range avoidCIDRs {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && pfx.Addr().Is4() {
+			parsedAvoidPfx = append(parsedAvoidPfx, pfx.Masked())
 		}
 	}
 	for _, cand := range candidates {
@@ -484,10 +512,153 @@ func chooseDefaultWireGuardSubnet(avoidIPs []string) string {
 			}
 		}
 		if !conflict {
+			for _, ap := range parsedAvoidPfx {
+				if pfx.Overlaps(ap) {
+					conflict = true
+					break
+				}
+			}
+		}
+		if !conflict {
 			return cand
 		}
 	}
 	return docker.DefaultWireGuardSubnet
+}
+
+// detectSwarmSubnetWarnings checks for IP range overlaps between host LANs, Swarm ingress/overlay
+// subnets, Docker's DefaultAddrPool (default 10.0.0.0/8), and the planned WireGuard mesh CIDR.
+func detectSwarmSubnetWarnings(sw *docker.SwarmClusterInfo, members []WireGuardMeshMemberPlan, wgSubnet string) []WireGuardSubnetWarning {
+	if sw == nil {
+		return nil
+	}
+	var out []WireGuardSubnetWarning
+	seen := map[string]bool{}
+	addWarn := func(key string, w WireGuardSubnetWarning) {
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, w)
+	}
+
+	var ingressPfxs []netip.Prefix
+	for _, raw := range sw.IngressSubnets {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
+			ingressPfxs = append(ingressPfxs, p.Masked())
+		}
+	}
+	var overlayPfxs []netip.Prefix
+	for _, raw := range sw.OverlaySubnets {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
+			overlayPfxs = append(overlayPfxs, p.Masked())
+		}
+	}
+	poolRaw := sw.DefaultAddrPool
+	if len(poolRaw) == 0 {
+		poolRaw = []string{"10.0.0.0/8"}
+	}
+	var poolPfxs []netip.Prefix
+	for _, raw := range poolRaw {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
+			poolPfxs = append(poolPfxs, p.Masked())
+		}
+	}
+
+	// 1. Check planned WireGuard subnet against Swarm ingress & existing overlay networks.
+	if wgPfx, err := netip.ParsePrefix(strings.TrimSpace(wgSubnet)); err == nil && wgPfx.Addr().Is4() {
+		wgPfx = wgPfx.Masked()
+		for _, ipfx := range ingressPfxs {
+			if wgPfx.Overlaps(ipfx) {
+				addWarn("wg-ingress:"+ipfx.String(), WireGuardSubnetWarning{
+					Kind:       "wg_overlap",
+					Severity:   "error",
+					Summary:    fmt.Sprintf("WireGuard 网段 %s 与 Swarm ingress 子网 %s 重叠", wgPfx.String(), ipfx.String()),
+					Detail:     "WireGuard 虚拟内网不能与 Swarm ingress 路由网格子网重叠，否则会导致发布端口转发与内网路由异常。",
+					Suggestion: "请将上方 WireGuard 虚拟内网网段更换为不冲突的私网段（如 172.30.200.0/24 或 100.120.0.0/24）。",
+				})
+			}
+		}
+		for _, opfx := range overlayPfxs {
+			if wgPfx.Overlaps(opfx) {
+				addWarn("wg-overlay:"+opfx.String(), WireGuardSubnetWarning{
+					Kind:       "wg_overlap",
+					Severity:   "error",
+					Summary:    fmt.Sprintf("WireGuard 网段 %s 与现有 Overlay 子网 %s 重叠", wgPfx.String(), opfx.String()),
+					Detail:     "WireGuard 虚拟网段与集群已有 Overlay 容器网络重叠，可能导致跨节点容器路由失效。",
+					Suggestion: "请修改 WireGuard 虚拟内网网段以避开现有 Overlay 子网。",
+				})
+			}
+		}
+	}
+
+	// 2. Check each member's host private LAN subnet (/24) against Swarm ingress, overlays, and low 10.0.x.0/24 default pool.
+	lowTenPool := netip.MustParsePrefix("10.0.0.0/16")
+	for _, m := range members {
+		priv := netutil.PrivateIP(m.PrivateIP)
+		if priv == "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(priv)
+		if err != nil || !ip.Is4() {
+			continue
+		}
+		hostLAN24 := netip.PrefixFrom(ip, 24).Masked()
+
+		directConflict := false
+		for _, ipfx := range ingressPfxs {
+			if ipfx.Overlaps(hostLAN24) {
+				directConflict = true
+				addWarn("host-ingress:"+hostLAN24.String()+":"+ipfx.String(), WireGuardSubnetWarning{
+					Kind:       "ingress_overlap",
+					Severity:   "error",
+					Summary:    fmt.Sprintf("节点 %s 宿主机内网 %s 与 Swarm ingress 子网 %s 直接重叠", m.Hostname, hostLAN24.String(), ipfx.String()),
+					Detail:     "宿主机物理网卡网段与 Swarm ingress 路由网格子网直接冲突，可能导致跨节点端口转发或宿主机外联路由黑洞。",
+					Suggestion: "建议在管理节点执行 docker network inspect ingress 确认子网；如冲突需按需重建 ingress（使用 --subnet 10.208.0.0/24，重建期间发布端口会短暂中断）。",
+				})
+			}
+		}
+		for _, opfx := range overlayPfxs {
+			if opfx.Overlaps(hostLAN24) {
+				directConflict = true
+				addWarn("host-overlay:"+hostLAN24.String()+":"+opfx.String(), WireGuardSubnetWarning{
+					Kind:       "overlay_overlap",
+					Severity:   "error",
+					Summary:    fmt.Sprintf("节点 %s 宿主机内网 %s 与 Swarm Overlay 子网 %s 重叠", m.Hostname, hostLAN24.String(), opfx.String()),
+					Detail:     fmt.Sprintf("宿主机内网 %s（%s）已被现有 Docker Overlay 网络占用，易导致容器与宿主机或跨节点通信异常。", hostLAN24.String(), priv),
+					Suggestion: "建议通过 docker network inspect 检查冲突的 Overlay 网络，并在新建集群或重创网络时避开 10.0.x.0/24。",
+				})
+			}
+		}
+		if directConflict {
+			continue
+		}
+		// Flag 10.0.x.0/24 host LANs (such as 10.0.2.0/24) sitting in Swarm's default 10.0.0.0/8 pool
+		// right next to default ingress (10.0.0.0/24): Docker allocates sequential /24s (10.0.0, 10.0.1, 10.0.2...).
+		if lowTenPool.Contains(ip) {
+			inDefaultPool := false
+			for _, pp := range poolPfxs {
+				if pp.Contains(ip) {
+					inDefaultPool = true
+					break
+				}
+			}
+			if inDefaultPool {
+				ingressNote := "10.0.0.0/24"
+				if len(sw.IngressSubnets) > 0 {
+					ingressNote = strings.Join(sw.IngressSubnets, ", ")
+				}
+				addWarn("host-pool:"+hostLAN24.String(), WireGuardSubnetWarning{
+					Kind:       "pool_overlap",
+					Severity:   "warning",
+					Summary:    fmt.Sprintf("节点 %s 本机内网 %s 位于 Swarm 默认地址池 (%s) 高冲突区间", m.Hostname, hostLAN24.String(), strings.Join(poolRaw, ", ")),
+					Detail:     fmt.Sprintf("当前 Swarm ingress 子网为 %s，默认地址池从 10.0.0.0/24、10.0.1.0/24、10.0.2.0/24 顺序分配，极易与宿主机 %s（或 10.0.0.0/16 VPC 路由）产生重叠冲突。", ingressNote, hostLAN24.String()),
+					Suggestion: "建议在管理节点执行 docker network inspect ingress 确认当前子网；新建 Swarm 时 tinyPass 已自动避开 10.0.0.0/16，存量集群如出现路由冲突可按需更换 ingress/overlay 子网。",
+				})
+			}
+		}
+	}
+	return out
 }
 
 func parseWireGuardSubnet(raw string) (netip.Prefix, error) {
@@ -548,8 +719,12 @@ func (s *Server) buildWireGuardMeshPlan(ctx context.Context, node *store.Node, s
 	}
 	avoidIPs = append(avoidIPs, node.SystemInfo.PrivateIP)
 
+	var avoidCIDRs []string
+	avoidCIDRs = append(avoidCIDRs, sw.IngressSubnets...)
+	avoidCIDRs = append(avoidCIDRs, sw.OverlaySubnets...)
+
 	ifaceName := docker.DefaultWireGuardInterface
-	subnetCIDR := chooseDefaultWireGuardSubnet(avoidIPs)
+	subnetCIDR := chooseDefaultWireGuardSubnet(avoidIPs, avoidCIDRs...)
 	listenPort := docker.DefaultWireGuardPort
 	mtu := docker.DefaultWireGuardMTU
 	if saved != nil {
@@ -579,6 +754,10 @@ func (s *Server) buildWireGuardMeshPlan(ctx context.Context, node *store.Node, s
 		SubnetCIDR:       subnetCIDR,
 		ListenPort:       listenPort,
 		MTU:              mtu,
+		IngressSubnets:   append([]string(nil), sw.IngressSubnets...),
+		IngressMTU:       sw.IngressMTU,
+		DefaultAddrPool:  append([]string(nil), sw.DefaultAddrPool...),
+		OverlaySubnets:   append([]string(nil), sw.OverlaySubnets...),
 		NATVXLANWarning:  sw.NATVXLANWarning,
 		NATVXLANReason:   sw.NATVXLANReason,
 		Members:          make([]WireGuardMeshMemberPlan, 0, len(selected)),
@@ -763,6 +942,46 @@ func (s *Server) buildWireGuardMeshPlan(ctx context.Context, node *store.Node, s
 		wg.Wait()
 	}
 
+	plan.SubnetWarnings = detectSwarmSubnetWarnings(sw, plan.Members, plan.SubnetCIDR)
+
+	// Evaluate persisted vs live MTU to proactively surface PMTUD / Swarm gossip (1400B) risks.
+	liveMTUMismatch := false
+	liveMTUHigh := false
+	minLiveMTU := 0
+	for _, m := range plan.Members {
+		if m.LiveStatus != nil && m.LiveStatus.Active && m.LiveStatus.MTU > 0 {
+			if m.LiveStatus.MTU != plan.MTU {
+				liveMTUMismatch = true
+			}
+			if m.LiveStatus.MTU > docker.DefaultWireGuardMTU {
+				liveMTUHigh = true
+			}
+			if minLiveMTU == 0 || m.LiveStatus.MTU < minLiveMTU {
+				minLiveMTU = m.LiveStatus.MTU
+			}
+		}
+	}
+	if plan.MTU > docker.DefaultWireGuardMTU || liveMTUHigh {
+		plan.RecommendedMTU = docker.DefaultWireGuardMTU
+		if liveMTUMismatch && minLiveMTU > 0 && minLiveMTU <= docker.DefaultWireGuardMTU {
+			plan.MTUWarning = fmt.Sprintf(
+				"当前已持久化 MTU 为 %d，而部分节点运行中网卡 MTU 为 %d（手动 ip link 改动会在容器/宿主机重启后丢失）。建议将 MTU 调整为 %d 并点击同步以持久化到集群配置、容器守护与开机启动脚本（无需重建 Swarm）。",
+				plan.MTU, minLiveMTU, docker.DefaultWireGuardMTU,
+			)
+		} else {
+			plan.MTUWarning = fmt.Sprintf(
+				"当前隧道 MTU 为 %d（高于推荐值 %d）。部分云主机/公网链路的真实路径有效 MTU 约为 1392，会导致 Docker Swarm Gossip（单包缓冲 1400B）及 VXLAN 报文被静默丢弃（典型报错：no acks received / Bulk sync timed out）。建议下调至 %d 并点击同步持久化（原地生效，不重建 Swarm）。",
+				plan.MTU, docker.DefaultWireGuardMTU, docker.DefaultWireGuardMTU,
+			)
+		}
+	} else if liveMTUMismatch && plan.Configured {
+		plan.RecommendedMTU = plan.MTU
+		plan.MTUWarning = fmt.Sprintf(
+			"检测到部分节点实际网卡 MTU（%d）与已保存配置（%d）不一致，建议点击同步使所有节点统一并持久化。",
+			minLiveMTU, plan.MTU,
+		)
+	}
+
 	return plan, nil
 }
 
@@ -824,6 +1043,7 @@ func (s *Server) handleGetWireGuardMeshStatus(w http.ResponseWriter, r *http.Req
 			InterfaceName: saved.InterfaceName,
 			SubnetCIDR:    saved.SubnetCIDR,
 			ListenPort:    saved.ListenPort,
+			MTU:           saved.MTU,
 			PeerCount:     len(saved.Peers),
 		}
 	}
@@ -1329,73 +1549,148 @@ func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.N
 	}
 
 	allVerified := false
-	for attempt := 1; attempt <= 4; attempt++ {
-		if attempt > 1 {
-			time.Sleep(2500 * time.Millisecond)
-		} else {
-			time.Sleep(1200 * time.Millisecond)
-		}
+	minFailedEffectiveMTU := 0
+	mtuProbeFailed := false
+	runVerifyPass := func(attempts int) (bool, bool, int) {
+		verified := false
+		failedMTU := false
+		minEff := 0
+		for attempt := 1; attempt <= attempts; attempt++ {
+			if attempt > 1 {
+				time.Sleep(2500 * time.Millisecond)
+			} else {
+				time.Sleep(1200 * time.Millisecond)
+			}
 
-		passCount := 0
-		var verMu sync.Mutex
-		var vwg sync.WaitGroup
-		for _, idx := range deployedIndices {
-			vwg.Add(1)
-			go func(i int) {
-				defer vwg.Done()
-				m := plan.Members[i]
-				vCtx, vCancel := context.WithTimeout(bgCtx, 10*time.Second)
-				st, err := s.hub.ManageNodeWireGuard(vCtx, m.AgentRPCID, agentImage, docker.WireGuardSetupRequest{
-					Action:        "status",
-					InterfaceName: plan.InterfaceName,
-					VerifyPeers:   nodeRequests[i].VerifyPeers,
-				})
-				vCancel()
-				if err != nil || st == nil {
-					return
-				}
-				checks := make([]WireGuardPeerCheckResult, 0, len(st.Peers))
-				okPeers := 0
-				for _, p := range st.Peers {
-					checks = append(checks, WireGuardPeerCheckResult{
-						PeerHostname:    meshIPToHost[p.PeerIP],
-						PeerMeshIP:      p.PeerIP,
-						HandshakeRecent: p.HandshakeRecent,
-						PingOK:          p.PingOK,
-						PingLatencyMS:   p.PingLatencyMS,
-						RxBytes:         p.RxBytes,
-						TxBytes:         p.TxBytes,
+			passCount := 0
+			passFailedMTU := false
+			passMinEff := 0
+			var verMu sync.Mutex
+			var vwg sync.WaitGroup
+			for _, idx := range deployedIndices {
+				vwg.Add(1)
+				go func(i int) {
+					defer vwg.Done()
+					m := plan.Members[i]
+					vCtx, vCancel := context.WithTimeout(bgCtx, 12*time.Second)
+					st, err := s.hub.ManageNodeWireGuard(vCtx, m.AgentRPCID, agentImage, docker.WireGuardSetupRequest{
+						Action:        "status",
+						InterfaceName: plan.InterfaceName,
+						VerifyPeers:   nodeRequests[i].VerifyPeers,
 					})
-					if p.PingOK || p.HandshakeRecent {
-						okPeers++
+					vCancel()
+					if err != nil || st == nil {
+						return
 					}
-				}
-				expectedPeers := len(deployedIndices) - 1
-				nodeOK := expectedPeers > 0 && okPeers >= expectedPeers
-				update(func(j *WireGuardMeshJob) {
-					j.Members[i].PeerChecks = checks
+					checks := make([]WireGuardPeerCheckResult, 0, len(st.Peers))
+					okPeers := 0
+					localMTUFail := false
+					localMinEff := 0
+					for _, p := range st.Peers {
+						checks = append(checks, WireGuardPeerCheckResult{
+							PeerHostname:      meshIPToHost[p.PeerIP],
+							PeerMeshIP:        p.PeerIP,
+							HandshakeRecent:   p.HandshakeRecent,
+							PingOK:            p.PingOK,
+							PingLatencyMS:     p.PingLatencyMS,
+							MTUProbeSupported: p.MTUProbeSupported,
+							MTUProbeSize:      p.MTUProbeSize,
+							MTUProbeOK:        p.MTUProbeOK,
+							EffectiveMTU:      p.EffectiveMTU,
+							RxBytes:           p.RxBytes,
+							TxBytes:           p.TxBytes,
+						})
+						if p.PingOK || p.HandshakeRecent {
+							okPeers++
+						}
+						if p.MTUProbeSupported && !p.MTUProbeOK {
+							localMTUFail = true
+							if p.EffectiveMTU > 0 && (localMinEff == 0 || p.EffectiveMTU < localMinEff) {
+								localMinEff = p.EffectiveMTU
+							}
+						}
+					}
+					expectedPeers := len(deployedIndices) - 1
+					nodeOK := expectedPeers > 0 && okPeers >= expectedPeers
+					update(func(j *WireGuardMeshJob) {
+						j.Members[i].PeerChecks = checks
+						if nodeOK {
+							j.Members[i].Status = "ready"
+							if localMTUFail {
+								j.Members[i].Message = fmt.Sprintf("隧道已连通，但 DF 大包 MTU=%d 不通（实测有效 %d）", plan.MTU, localMinEff)
+							} else {
+								j.Members[i].Message = fmt.Sprintf("隧道已打通 (%d/%d 对端可达)", okPeers, expectedPeers)
+							}
+						} else {
+							j.Members[i].Message = fmt.Sprintf("握手校验中 (%d/%d 对端可达)...", okPeers, expectedPeers)
+						}
+					})
 					if nodeOK {
-						j.Members[i].Status = "ready"
-						j.Members[i].Message = fmt.Sprintf("隧道已打通 (%d/%d 对端可达)", okPeers, expectedPeers)
-					} else {
-						j.Members[i].Message = fmt.Sprintf("握手校验中 (%d/%d 对端可达)...", okPeers, expectedPeers)
+						verMu.Lock()
+						passCount++
+						if localMTUFail {
+							passFailedMTU = true
+							if localMinEff > 0 && (passMinEff == 0 || localMinEff < passMinEff) {
+								passMinEff = localMinEff
+							}
+						}
+						verMu.Unlock()
 					}
-				})
-				if nodeOK {
-					verMu.Lock()
-					passCount++
-					verMu.Unlock()
-				}
-			}(idx)
-		}
-		vwg.Wait()
+				}(idx)
+			}
+			vwg.Wait()
 
-		update(func(j *WireGuardMeshJob) {
-			j.ProgressPct = 50 + (attempt * 5)
-		})
-		if allDeployed && passCount == len(plan.Members) {
-			allVerified = true
-			break
+			update(func(j *WireGuardMeshJob) {
+				j.ProgressPct = 50 + (attempt * 5)
+			})
+			if allDeployed && passCount == len(plan.Members) {
+				verified = true
+				failedMTU = passFailedMTU
+				minEff = passMinEff
+				break
+			}
+		}
+		return verified, failedMTU, minEff
+	}
+
+	allVerified, mtuProbeFailed, minFailedEffectiveMTU = runVerifyPass(4)
+
+	// Automatic PMTU down-tuning: if small ping/handshake passed but DF large-packet probe failed
+	// (e.g. MTU=1420 over a 1392 real path MTU), automatically lower & persist MTU across DB,
+	// tinypass-wg-mesh containers, and pre-Docker systemd boot scripts before touching Swarm.
+	if allVerified && mtuProbeFailed {
+		safeMTU := docker.RecommendSafeWireGuardMTU(plan.MTU, minFailedEffectiveMTU)
+		if safeMTU < plan.MTU {
+			appendLog(fmt.Sprintf(
+				"[3/4] 检测到 DF 大包 MTU 探测失败（当前 MTU=%d，路径实测有效 MTU=%d），正在自动下调并持久化隧道 MTU 至 %d 以避免 Swarm Gossip/VXLAN 静默丢包...",
+				plan.MTU, minFailedEffectiveMTU, safeMTU,
+			))
+			plan.MTU = safeMTU
+			meshState.MTU = safeMTU
+			_ = s.saveWireGuardMeshState(bgCtx, clusterNode.ID, meshState)
+			update(func(j *WireGuardMeshJob) {
+				j.MTU = safeMTU
+				j.Message = fmt.Sprintf("步骤 3/4：检测到路径 MTU 受限，正在自动将隧道 MTU 下调并持久化为 %d...", safeMTU)
+			})
+			var rwg sync.WaitGroup
+			for _, idx := range deployedIndices {
+				nodeRequests[idx].MTU = safeMTU
+				rwg.Add(1)
+				go func(i int) {
+					defer rwg.Done()
+					m := plan.Members[i]
+					dCtx, dCancel := context.WithTimeout(bgCtx, 25*time.Second)
+					_, _ = s.hub.ManageNodeWireGuard(dCtx, m.AgentRPCID, agentImage, nodeRequests[i])
+					dCancel()
+				}(idx)
+			}
+			rwg.Wait()
+			allVerified, mtuProbeFailed, minFailedEffectiveMTU = runVerifyPass(2)
+			if allVerified && !mtuProbeFailed {
+				appendLog(fmt.Sprintf("[3/4] 隧道 MTU 已成功下调并持久化为 %d，DF 大包校验全部通过！", safeMTU))
+			} else {
+				appendLog(fmt.Sprintf("WARN: 已将 MTU 下调并持久化为 %d，但部分链路 DF 大包仍未通过（实测有效 MTU=%d），可在面板中进一步调低至 1280", safeMTU, minFailedEffectiveMTU))
+			}
 		}
 	}
 
@@ -1477,10 +1772,10 @@ func (s *Server) runWireGuardMeshJob(job *WireGuardMeshJob, clusterNode *store.N
 	}
 
 	// If Manager is already healthy on its WireGuard IP and only workers were down while the tunnel
-	// was broken, give Docker Swarm a brief window (~6s) to reconnect naturally before rebuilding.
+	// was broken (e.g. due to prior MTU blackhole / gossip timeout), give Docker Swarm ~10s to reconnect naturally before rebuilding.
 	if !alreadyOnWG && mgrOnWG && !allReady {
-		appendLog("[4/4] WireGuard 隧道已恢复，等待离线 Worker 自动重连 Swarm（最多 6 秒）...")
-		for waitAttempt := 0; waitAttempt < 3; waitAttempt++ {
+		appendLog("[4/4] WireGuard 隧道已恢复，等待离线 Worker 自动重连 Swarm（最多 10 秒）...")
+		for waitAttempt := 0; waitAttempt < 5; waitAttempt++ {
 			time.Sleep(2 * time.Second)
 			rCtx, rCancel := context.WithTimeout(bgCtx, 10*time.Second)
 			liveSw, rerr := s.hub.InspectNodeSwarm(rCtx, clusterNode.ID)
@@ -1704,13 +1999,41 @@ func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Reques
 	}
 
 	results, allOK := s.probeWireGuardMesh(ctx, plan)
+	minEffMTU := 0
+	mtuFail := false
+	for _, m := range results {
+		for _, pc := range m.PeerChecks {
+			if pc.MTUProbeSupported && !pc.MTUProbeOK {
+				mtuFail = true
+				if pc.EffectiveMTU > 0 && (minEffMTU == 0 || pc.EffectiveMTU < minEffMTU) {
+					minEffMTU = pc.EffectiveMTU
+				}
+			}
+		}
+	}
+	recMTU := 0
+	mtuWarn := ""
+	if mtuFail {
+		recMTU = docker.RecommendSafeWireGuardMTU(saved.MTU, minEffMTU)
+		mtuWarn = fmt.Sprintf(
+			"DF 大包探测失败：当前配置 MTU=%d 超过路径实测有效 MTU=%d，会导致 Swarm Gossip/VXLAN 静默丢包。建议将 MTU 下调至 %d 并点击同步持久化。",
+			saved.MTU, minEffMTU, recMTU,
+		)
+	} else if saved.MTU > docker.DefaultWireGuardMTU {
+		recMTU = docker.DefaultWireGuardMTU
+		mtuWarn = fmt.Sprintf("当前 MTU=%d 高于推荐安全值 %d，建议在公网/跨云场景下调整为 %d 并同步持久化。", saved.MTU, docker.DefaultWireGuardMTU, docker.DefaultWireGuardMTU)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             allOK,
-		"interface_name": saved.InterfaceName,
-		"subnet_cidr":    saved.SubnetCIDR,
-		"listen_port":    saved.ListenPort,
-		"swarm_using_wg": sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
-		"members":        results,
+		"ok":              allOK && !mtuFail,
+		"interface_name":  saved.InterfaceName,
+		"subnet_cidr":     saved.SubnetCIDR,
+		"listen_port":     saved.ListenPort,
+		"mtu":             saved.MTU,
+		"effective_mtu":   minEffMTU,
+		"recommended_mtu": recMTU,
+		"mtu_warning":     mtuWarn,
+		"swarm_using_wg":  sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
+		"members":         results,
 	})
 }
 
@@ -1772,13 +2095,17 @@ func (s *Server) probeWireGuardMesh(ctx context.Context, plan *WireGuardMeshPlan
 			reached := make(map[string]bool, len(verifyIPs))
 			for _, p := range st.Peers {
 				results[idx].PeerChecks = append(results[idx].PeerChecks, WireGuardPeerCheckResult{
-					PeerHostname:    meshIPToHost[p.PeerIP],
-					PeerMeshIP:      p.PeerIP,
-					HandshakeRecent: p.HandshakeRecent,
-					PingOK:          p.PingOK,
-					PingLatencyMS:   p.PingLatencyMS,
-					RxBytes:         p.RxBytes,
-					TxBytes:         p.TxBytes,
+					PeerHostname:      meshIPToHost[p.PeerIP],
+					PeerMeshIP:        p.PeerIP,
+					HandshakeRecent:   p.HandshakeRecent,
+					PingOK:            p.PingOK,
+					PingLatencyMS:     p.PingLatencyMS,
+					MTUProbeSupported: p.MTUProbeSupported,
+					MTUProbeSize:      p.MTUProbeSize,
+					MTUProbeOK:        p.MTUProbeOK,
+					EffectiveMTU:      p.EffectiveMTU,
+					RxBytes:           p.RxBytes,
+					TxBytes:           p.TxBytes,
 				})
 				if _, planned := meshIPToHost[p.PeerIP]; planned && p.PeerIP != mem.MeshIP && (p.PingOK || p.HandshakeRecent) {
 					reached[p.PeerIP] = true

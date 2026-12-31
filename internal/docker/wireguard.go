@@ -21,7 +21,12 @@ const (
 	DefaultWireGuardContainerName = "tinypass-wg-mesh"
 	DefaultWireGuardInterface     = "tpwg0"
 	DefaultWireGuardPort          = 51820
-	DefaultWireGuardMTU           = 1420
+	// DefaultWireGuardMTU uses 1360 instead of 1420 so outer WireGuard UDP frames (<=1420B IPv4 / 1440B IPv6)
+	// safely clear PPPoE (1492), cloud VPC/NAT underlay tunnels (1452-1472), and force the host kernel to
+	// fragment Docker Swarm's 1400B gossip packets locally rather than suffering silent PMTUD blackholes.
+	DefaultWireGuardMTU           = 1360
+	MinWireGuardMTU               = 1280
+	MaxWireGuardMTU               = 1500
 	DefaultWireGuardSubnet        = "10.200.0.0/24"
 	wgReadyMarker                 = "TINYPASS_WG_READY"
 	wgBootOKMarker                = "TINYPASS_WG_BOOT_OK"
@@ -58,18 +63,58 @@ type WireGuardSetupRequest struct {
 	VerifyPeers   []string            `json:"verify_peers,omitempty"` // optional peer WireGuard IPs to ICMP ping
 }
 
-// WireGuardPeerStatus captures live WireGuard peer handshake, transfer, and optional ping verification state.
+// WireGuardPeerStatus captures live WireGuard peer handshake, transfer, and optional ping/MTU verification state.
 type WireGuardPeerStatus struct {
-	PublicKey       string  `json:"public_key"`
-	Endpoint        string  `json:"endpoint,omitempty"`
-	AllowedIPs      string  `json:"allowed_ips,omitempty"`
-	PeerIP          string  `json:"peer_ip,omitempty"`
-	LatestHandshake int64   `json:"latest_handshake"`
-	RxBytes         uint64  `json:"rx_bytes"`
-	TxBytes         uint64  `json:"tx_bytes"`
-	HandshakeRecent bool    `json:"handshake_recent"`
-	PingOK          bool    `json:"ping_ok"`
-	PingLatencyMS   float64 `json:"ping_latency_ms,omitempty"`
+	PublicKey         string  `json:"public_key"`
+	Endpoint          string  `json:"endpoint,omitempty"`
+	AllowedIPs        string  `json:"allowed_ips,omitempty"`
+	PeerIP            string  `json:"peer_ip,omitempty"`
+	LatestHandshake   int64   `json:"latest_handshake"`
+	RxBytes           uint64  `json:"rx_bytes"`
+	TxBytes           uint64  `json:"tx_bytes"`
+	HandshakeRecent   bool    `json:"handshake_recent"`
+	PingOK            bool    `json:"ping_ok"`
+	PingLatencyMS     float64 `json:"ping_latency_ms,omitempty"`
+	MTUProbeSupported bool    `json:"mtu_probe_supported,omitempty"`
+	MTUProbeSize      int     `json:"mtu_probe_size,omitempty"`
+	MTUProbeOK        bool    `json:"mtu_probe_ok,omitempty"`
+	EffectiveMTU      int     `json:"effective_mtu,omitempty"`
+}
+
+// RecommendSafeWireGuardMTU computes a safe persistent WireGuard interface MTU from an observed
+// effective path MTU (total IPv4 packet size that passes DF ping -M do). Leaves headroom for
+// cloud/carrier path variance and Swarm gossip/VXLAN while staying within [1280, DefaultWireGuardMTU].
+func RecommendSafeWireGuardMTU(configuredMTU, minEffectiveMTU int) int {
+	if minEffectiveMTU <= 0 {
+		if configuredMTU > DefaultWireGuardMTU {
+			return DefaultWireGuardMTU
+		}
+		if configuredMTU >= MinWireGuardMTU {
+			return configuredMTU
+		}
+		return DefaultWireGuardMTU
+	}
+	// Reserve 24-32 bytes of headroom below observed PMTU (e.g. 1392 -> 1360) and align down to 8 bytes.
+	target := minEffectiveMTU - 24
+	if minEffectiveMTU >= 1392 {
+		target = DefaultWireGuardMTU
+	} else {
+		target = (target / 8) * 8
+	}
+	if target > DefaultWireGuardMTU {
+		target = DefaultWireGuardMTU
+	}
+	if target < MinWireGuardMTU {
+		target = MinWireGuardMTU
+	}
+	if configuredMTU > 0 && target >= configuredMTU && configuredMTU > MinWireGuardMTU {
+		target = configuredMTU - 20
+		target = (target / 8) * 8
+		if target < MinWireGuardMTU {
+			target = MinWireGuardMTU
+		}
+	}
+	return target
 }
 
 // WireGuardNodeStatus reports the live WireGuard container and interface state on a single host.
@@ -319,11 +364,12 @@ echo "` + wgReadyMarker + `"
   CUR_LINK=$(ip -o link show dev "$IFACE" 2>/dev/null || true)
   CUR_IP=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
   CUR_PORT=$(wg show "$IFACE" listen-port 2>/dev/null || true)
+  CUR_MTU=$(printf '%s' "$CUR_LINK" | sed -n 's/.* mtu \([0-9][0-9]*\).*/\1/p')
   case "$CUR_LINK" in
     *UP*) LINK_UP=1 ;;
     *) LINK_UP=0 ;;
   esac
-  if [ "$LINK_UP" != "1" ] || [ "$CUR_IP" != "$ADDR" ] || [ -z "$CUR_PORT" ] || [ "$CUR_PORT" = "0" ]; then
+  if [ "$LINK_UP" != "1" ] || [ "$CUR_IP" != "$ADDR" ] || [ "$CUR_MTU" != "$MTU" ] || [ -z "$CUR_PORT" ] || [ "$CUR_PORT" = "0" ]; then
     apply_wg || true
   fi
 done
@@ -551,10 +597,15 @@ func (c *Client) ApplyWireGuardMesh(ctx context.Context, fallbackImage string, r
 	_ = c.StopContainer(ctx, DefaultWireGuardContainerName, 2)
 	_ = c.RemoveContainer(ctx, DefaultWireGuardContainerName, true)
 
+	mtuVal := req.MTU
+	if mtuVal == 0 {
+		mtuVal = DefaultWireGuardMTU
+	}
 	labels := map[string]string{
 		"tinypass.managed":      "true",
 		"tinypass.internal":     "wg-mesh",
 		"tinypass.wg.interface": iface,
+		"tinypass.wg.mtu":       strconv.Itoa(mtuVal),
 	}
 	if bootPersistent {
 		labels[wgBootLabelKey] = "true"
@@ -713,9 +764,41 @@ func (c *Client) InspectWireGuardStatus(ctx context.Context, ifaceName string, v
 		// Run peer pings in parallel inside one exec so verifying all nodes finishes within ~2s.
 		script.WriteString("TMPD=$(mktemp -d)\n")
 		for idx, pip := range cleanPeers {
-			script.WriteString(fmt.Sprintf("(OUT=$(ping -c 1 -W 2 '%s' 2>&1) && echo 'PING %s OK '\"$(echo \"$OUT\" | tr '\\n' ' ')\" || echo 'PING %s FAIL') > \"$TMPD/%d\" &\n", pip, pip, pip, idx))
+			script.WriteString(fmt.Sprintf("(OUT=$(ping -c 1 -W 2 '%s' 2>&1) && echo 'PING %s OK '\"$(echo \"$OUT\" | tr '\\n' ' ')\" || echo 'PING %s FAIL') > \"$TMPD/p%d\" &\n", pip, pip, pip, idx))
 		}
-		script.WriteString("wait\ncat \"$TMPD\"/* 2>/dev/null || true\nrm -rf \"$TMPD\"\n")
+		script.WriteString("wait\ncat \"$TMPD\"/p* 2>/dev/null || true\n")
+		// Run DF large-packet PMTU probe (ping -M do) against reachable peers to catch PMTUD blackholes
+		// (e.g. tpwg0 configured at 1420 over a 1392 effective path MTU).
+		script.WriteString("echo '===MTUPROBE==='\n")
+		script.WriteString(fmt.Sprintf("CUR_MTU=$(ip -o link show dev '%s' 2>/dev/null | sed -n 's/.* mtu \\([0-9][0-9]*\\).*/\\1/p')\n", iface))
+		script.WriteString("[ -n \"$CUR_MTU\" ] || CUR_MTU=1360\n")
+		script.WriteString("if ping -M do -c 1 -W 1 -s 8 127.0.0.1 >/dev/null 2>&1; then\n")
+		for idx, pip := range cleanPeers {
+			script.WriteString(fmt.Sprintf(`(
+  if grep -q 'PING %s OK' "$TMPD/p%d" 2>/dev/null; then
+    PAY=$((CUR_MTU - 28))
+    if [ "$PAY" -ge 1200 ] && ping -M do -c 1 -W 1 -s "$PAY" '%s' >/dev/null 2>&1; then
+      echo "MTUPROBE %s OK $CUR_MTU $CUR_MTU"
+    else
+      EFF=0
+      for CAND in 1392 1380 1360 1340 1320 1280; do
+        if [ "$CAND" -lt "$CUR_MTU" ]; then
+          CPAY=$((CAND - 28))
+          if ping -M do -c 1 -W 1 -s "$CPAY" '%s' >/dev/null 2>&1; then
+            EFF=$CAND
+            break
+          fi
+        fi
+      done
+      echo "MTUPROBE %s FAIL $CUR_MTU $EFF"
+    fi
+  fi
+) > "$TMPD/m%d" &
+`, pip, idx, pip, pip, pip, pip, idx))
+		}
+		script.WriteString("wait\ncat \"$TMPD\"/m* 2>/dev/null || true\n")
+		script.WriteString("else\necho 'MTUPROBE_UNSUPPORTED'\nfi\n")
+		script.WriteString("rm -rf \"$TMPD\"\n")
 	}
 
 	out, _, err := c.ExecCommandOutput(ctx, info.ID, []string{"/bin/sh", "-c", script.String()})
@@ -733,6 +816,12 @@ func parseWireGuardInspectOutput(out string, status *WireGuardNodeStatus, nowUni
 		ok bool
 		ms float64
 	}{}
+	mtuResults := map[string]struct {
+		supported bool
+		ok        bool
+		size      int
+		effective int
+	}{}
 	dumpLines := 0
 
 	for _, rawLine := range strings.Split(out, "\n") {
@@ -741,7 +830,7 @@ func parseWireGuardInspectOutput(out string, status *WireGuardNodeStatus, nowUni
 			continue
 		}
 		switch line {
-		case "===ADDR===", "===LINK===", "===DUMP===", "===PING===":
+		case "===ADDR===", "===LINK===", "===DUMP===", "===PING===", "===MTUPROBE===":
 			section = line
 			continue
 		}
@@ -827,6 +916,25 @@ func parseWireGuardInspectOutput(out string, status *WireGuardNodeStatus, nowUni
 					}{ok: false}
 				}
 			}
+		case "===MTUPROBE===":
+			// Format: "MTUPROBE 10.200.0.2 OK 1360 1360" or "MTUPROBE 10.200.0.2 FAIL 1420 1392"
+			parts := strings.Fields(line)
+			if len(parts) >= 5 && parts[0] == "MTUPROBE" {
+				pip := parts[1]
+				sz, _ := strconv.Atoi(parts[3])
+				eff, _ := strconv.Atoi(parts[4])
+				mtuResults[pip] = struct {
+					supported bool
+					ok        bool
+					size      int
+					effective int
+				}{
+					supported: true,
+					ok:        parts[2] == "OK",
+					size:      sz,
+					effective: eff,
+				}
+			}
 		}
 	}
 
@@ -834,6 +942,12 @@ func parseWireGuardInspectOutput(out string, status *WireGuardNodeStatus, nowUni
 		if pr, ok := pingResults[status.Peers[i].PeerIP]; ok {
 			status.Peers[i].PingOK = pr.ok
 			status.Peers[i].PingLatencyMS = pr.ms
+		}
+		if mr, ok := mtuResults[status.Peers[i].PeerIP]; ok {
+			status.Peers[i].MTUProbeSupported = mr.supported
+			status.Peers[i].MTUProbeOK = mr.ok
+			status.Peers[i].MTUProbeSize = mr.size
+			status.Peers[i].EffectiveMTU = mr.effective
 		}
 	}
 }

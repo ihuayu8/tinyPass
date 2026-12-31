@@ -710,6 +710,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"services", "cpu_reservation", "DOUBLE PRECISION NOT NULL DEFAULT 0"},
 		{"services", "mem_reservation_mb", "BIGINT NOT NULL DEFAULT 0"},
 		{"services", "update_order", "TEXT NOT NULL DEFAULT 'start-first'"},
+		{"services", "swarm_config_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"services", "healthcheck_interval", "INTEGER NOT NULL DEFAULT 30"},
 		{"services", "custom_labels_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"services", "file_mounts_enc", "TEXT NOT NULL DEFAULT ''"},

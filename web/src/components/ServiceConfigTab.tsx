@@ -32,12 +32,15 @@ import {
   type Registry,
   type Service,
   type ServiceConfigRef,
+  type ServiceSwarmContext,
+  type SwarmConfig,
   type VolumeMount,
 } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch, Textarea } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/overlays'
 import { NodeSelect } from '@/components/NodeSelect'
+import { SwarmSchedulingPanel } from '@/components/SwarmSchedulingPanel'
 
 interface EnvRow {
   key: string
@@ -68,16 +71,24 @@ interface ServiceConfigTabProps {
   svc: Service
   registries: Registry[]
   nodes: NodeItem[]
+  initialSection?: SectionKey
+  initialSectionNonce?: number
   onReload: () => Promise<void>
   onDeploy: () => Promise<void>
 }
 
-type SectionKey = 'general' | 'env' | 'configmaps' | 'mounts' | 'swarm' | 'health' | 'advanced'
+export type SectionKey = 'general' | 'env' | 'configmaps' | 'mounts' | 'swarm' | 'health' | 'advanced'
 
-export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }: ServiceConfigTabProps) {
+export function ServiceConfigTab({ svc, registries, nodes, initialSection, initialSectionNonce, onReload, onDeploy }: ServiceConfigTabProps) {
   const { lang, t } = useI18n()
-  const [section, setSection] = useState<SectionKey>('general')
+  const [section, setSection] = useState<SectionKey>(initialSection || 'general')
   const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (initialSection && (initialSectionNonce ?? 0) > 0) {
+      setSection(initialSection)
+    }
+  }, [initialSection, initialSectionNonce])
 
   // General & Source
   const [name, setName] = useState(svc.name)
@@ -130,7 +141,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
   const [newRefPinnedVer, setNewRefPinnedVer] = useState('0')
   const [newRefAutoReload, setNewRefAutoReload] = useState(false)
 
-  // Swarm, Replicas, Resources & Restart
+  // Swarm, Scheduling, Replicas, Resources & Restart
   const [replicas, setReplicas] = useState(String(svc.replicas || 1))
   const [updateOrder, setUpdateOrder] = useState<'start-first' | 'stop-first'>(svc.update_order || 'start-first')
   const [restartPolicy, setRestartPolicy] = useState(svc.restart_policy || 'any')
@@ -138,6 +149,9 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
   const [cpuRes, setCpuRes] = useState(String(svc.cpu_reservation || 0))
   const [memLimit, setMemLimit] = useState(String(svc.mem_limit_mb || 0))
   const [memRes, setMemRes] = useState(String(svc.mem_reservation_mb || 0))
+  const [swarmConfig, setSwarmConfig] = useState<SwarmConfig>(() => ({ ...(svc.swarm_config ?? {}) }))
+  const [swarmCtx, setSwarmCtx] = useState<ServiceSwarmContext | null>(null)
+  const [swarmLoading, setSwarmLoading] = useState(false)
 
   // Healthcheck & Zero-Downtime
   const [zeroDowntime, setZeroDowntime] = useState(svc.zero_downtime)
@@ -179,6 +193,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
     setCpuRes(String(svc.cpu_reservation || 0))
     setMemLimit(String(svc.mem_limit_mb || 0))
     setMemRes(String(svc.mem_reservation_mb || 0))
+    setSwarmConfig({ ...(svc.swarm_config ?? {}) })
     setZeroDowntime(svc.zero_downtime)
     setHealthPath(svc.healthcheck_path || '')
     setHealthPort(String(svc.healthcheck_port || 0))
@@ -208,9 +223,40 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
     }
   }
 
+  const loadSwarmContext = async (targetNodeId?: string) => {
+    if (svc.type === 'compose') {
+      setSwarmCtx(null)
+      return
+    }
+    setSwarmLoading(true)
+    try {
+      const ctx = await api.getServiceSwarmNodes(svc.id, targetNodeId || nodeId)
+      setSwarmCtx(ctx)
+    } catch (err: any) {
+      setSwarmCtx({
+        swarm_active: false,
+        control_available: false,
+        node_id: targetNodeId || nodeId,
+        node_name: svc.node_name || '',
+        is_stateful: svc.type === 'database' || volumes.length > 0,
+        deployed: !!svc.container_id,
+        nodes: [],
+        label_keys: [],
+        label_values: {},
+        error: err?.message || 'Failed to inspect Swarm nodes',
+      })
+    } finally {
+      setSwarmLoading(false)
+    }
+  }
+
   useEffect(() => {
     loadConfigMaps()
   }, [svc.id, svc.updated_at])
+
+  useEffect(() => {
+    loadSwarmContext(nodeId)
+  }, [svc.id, nodeId, svc.updated_at])
 
   const selectedCM = useMemo(
     () => availableCMs.find((c) => c.id === newRefCMId) ?? null,
@@ -346,6 +392,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
         file_mounts: fileMounts,
         replicas: Math.max(0, Number(replicas) || 1),
         update_order: updateOrder,
+        swarm_config: swarmConfig,
         restart_policy: restartPolicy,
         cpu_limit: Number(cpuLimit) || 0,
         cpu_reservation: Number(cpuRes) || 0,
@@ -391,7 +438,12 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
     { id: 'env', label: lang === 'zh' ? '环境变量' : 'Environment', icon: KeyRound, badge: envMode === 'kv' ? envRows.length : parseEnvToRows(envRaw).length },
     { id: 'configmaps', label: lang === 'zh' ? '配置中心 (ConfigMap)' : 'ConfigMaps & Secrets', icon: FileKey2, badge: configRefs.length },
     { id: 'mounts', label: lang === 'zh' ? '数据卷与文件挂载' : 'Volumes & Mounts', icon: HardDrive, badge: volumes.length + fileMounts.length },
-    { id: 'swarm', label: lang === 'zh' ? 'Swarm 与资源配额' : 'Swarm & Resources', icon: Cpu },
+    {
+      id: 'swarm',
+      label: lang === 'zh' ? 'Swarm 调度与资源' : 'Swarm Scheduling & Resources',
+      icon: Cpu,
+      badge: (swarmConfig.constraints?.length ?? 0) + (swarmConfig.preferences?.length ?? 0),
+    },
     { id: 'health', label: lang === 'zh' ? '健康检查与滚动更新' : 'Health & Rollout', icon: HeartPulse },
     { id: 'advanced', label: lang === 'zh' ? 'Webhook 与标签' : 'Webhooks & Labels', icon: Sliders, badge: labelRows.length },
   ]
@@ -466,7 +518,7 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                     <Input value={name} onChange={(e) => setName(e.target.value)} />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? '目标服务器节点' : 'Target Node'}</Label>
+                    <Label>{lang === 'zh' ? '目标服务器节点（集群控制点）' : 'Target Server / Swarm Manager'}</Label>
                     <NodeSelect
                       nodes={nodes}
                       value={nodeId}
@@ -474,6 +526,22 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                       placeholder={lang === 'zh' ? '选择目标服务器' : 'Select target node'}
                       fallbackName={svc.node_name}
                     />
+                    {svc.type !== 'compose' && swarmCtx && swarmCtx.nodes.length > 1 && (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/8 px-2.5 py-1.5 text-[11px] text-sky-300">
+                        <span>
+                          {lang === 'zh'
+                            ? `当前集群共有 ${swarmCtx.nodes.length} 个 Swarm 节点，可指定调度到集群内任意节点。`
+                            : `This Swarm cluster has ${swarmCtx.nodes.length} nodes; schedule onto any member node.`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSection('swarm')}
+                          className="font-medium underline underline-offset-2 hover:text-sky-200 cursor-pointer shrink-0"
+                        >
+                          {lang === 'zh' ? '配置 Swarm 节点调度 →' : 'Configure Placement →'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1261,75 +1329,37 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
             </div>
           )}
 
-          {/* SECTION 4: SWARM ORCHESTRATION & RESOURCES */}
+          {/* SECTION 4: SWARM SCHEDULING, ORCHESTRATION & RESOURCES */}
           {section === 'swarm' && (
-            <Card>
-              <CardHeader>
-                <CardTitle>{lang === 'zh' ? 'Docker Swarm 编排与资源配额' : 'Docker Swarm Orchestration & Resource Quotas'}</CardTitle>
-                <CardDescription>
-                  {lang === 'zh' ? '精细控制 Swarm 副本数量、重启策略以及 CPU / 内存的 Limit 上限与 Reservation 预留。' : 'Configure Swarm replicas, restart conditions, and CPU/Memory limits & reservations.'}
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? '副本数量 (Replicas)' : 'Replicas'}</Label>
-                    <Input type="number" min={0} max={50} className="font-mono" value={replicas} onChange={(e) => setReplicas(e.target.value)} />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? 'Swarm 重启策略' : 'Restart Condition'}</Label>
-                    <Select value={restartPolicy} onValueChange={setRestartPolicy}>
-                      <SelectTrigger><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="any">any（始终自动拉起，推荐）</SelectItem>
-                        <SelectItem value="on-failure">on-failure（仅异常退出重启）</SelectItem>
-                        <SelectItem value="none">none（不自动重启）</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{lang === 'zh' ? '滚动更新顺序' : 'Update Order'}</Label>
-                    <Select value={updateOrder} onValueChange={(v) => setUpdateOrder(v as 'start-first' | 'stop-first')}>
-                      <SelectTrigger><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="start-first">start-first（先启新副本，零停机）</SelectItem>
-                        <SelectItem value="stop-first">stop-first（先停旧副本，省内存）</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-border/60">
-                  <div className="space-y-3 rounded-lg border border-border/60 bg-secondary/20 p-3.5">
-                    <div className="text-xs font-medium text-sky-400">CPU 配额 (Cores)</div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label>{lang === 'zh' ? '上限 Limit (0=不限)' : 'CPU Limit'}</Label>
-                        <Input type="number" step="0.1" className="font-mono" value={cpuLimit} onChange={(e) => setCpuLimit(e.target.value)} />
-                      </div>
-                      <div className="space-y-1">
-                        <Label>{lang === 'zh' ? '预留 Reservation' : 'CPU Reservation'}</Label>
-                        <Input type="number" step="0.1" className="font-mono" value={cpuRes} onChange={(e) => setCpuRes(e.target.value)} />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-3 rounded-lg border border-border/60 bg-secondary/20 p-3.5">
-                    <div className="text-xs font-medium text-violet-400">{lang === 'zh' ? '内存配额 (MB)' : 'Memory Quota (MB)'}</div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label>{lang === 'zh' ? '上限 Limit (0=不限)' : 'Memory Limit'}</Label>
-                        <Input type="number" className="font-mono" value={memLimit} onChange={(e) => setMemLimit(e.target.value)} />
-                      </div>
-                      <div className="space-y-1">
-                        <Label>{lang === 'zh' ? '预留 Reservation' : 'Memory Reservation'}</Label>
-                        <Input type="number" className="font-mono" value={memRes} onChange={(e) => setMemRes(e.target.value)} />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
+            <SwarmSchedulingPanel
+              svc={svc}
+              sourceType={sourceType}
+              hasVolumes={volumes.length > 0}
+              hasPorts={(svc.ports?.length ?? 0) > 0}
+              swarmCtx={swarmCtx}
+              swarmLoading={swarmLoading}
+              onRefreshSwarm={() => loadSwarmContext(nodeId)}
+              onJumpGeneral={() => setSection('general')}
+              replicas={replicas}
+              setReplicas={setReplicas}
+              updateOrder={updateOrder}
+              setUpdateOrder={(v) => {
+                setUpdateOrder(v)
+                setZeroDowntime(v === 'start-first')
+              }}
+              restartPolicy={restartPolicy}
+              setRestartPolicy={setRestartPolicy}
+              cpuLimit={cpuLimit}
+              setCpuLimit={setCpuLimit}
+              cpuRes={cpuRes}
+              setCpuRes={setCpuRes}
+              memLimit={memLimit}
+              setMemLimit={setMemLimit}
+              memRes={memRes}
+              setMemRes={setMemRes}
+              swarmConfig={swarmConfig}
+              setSwarmConfig={setSwarmConfig}
+            />
           )}
 
           {/* SECTION 5: HEALTHCHECK & ROLLOUT */}
@@ -1351,7 +1381,13 @@ export function ServiceConfigTab({ svc, registries, nodes, onReload, onDeploy }:
                       {lang === 'zh' ? '关闭后将使用 stop-first（适合有独占数据卷或极小内存 VPS）' : 'Disable for stop-first mode on tight RAM VPS or stateful volumes'}
                     </div>
                   </div>
-                  <Switch checked={zeroDowntime} onCheckedChange={setZeroDowntime} />
+                  <Switch
+                    checked={zeroDowntime}
+                    onCheckedChange={(checked) => {
+                      setZeroDowntime(checked)
+                      setUpdateOrder(checked ? 'start-first' : 'stop-first')
+                    }}
+                  />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">

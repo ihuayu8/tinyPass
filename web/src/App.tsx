@@ -4,22 +4,41 @@ import { Toaster } from 'sonner'
 import { api, type User } from '@/lib/api'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import { Layout } from '@/components/Layout'
-const AuthPage = React.lazy(() => import('@/pages/AuthPage').then(m => ({ default: m.AuthPage })))
-const OverviewPage = React.lazy(() => import('@/pages/OverviewPage').then(m => ({ default: m.OverviewPage })))
-const NodesPage = React.lazy(() => import('@/pages/NodesPage').then(m => ({ default: m.NodesPage })))
-const ProjectsPage = React.lazy(() => import('@/pages/ProjectsPage').then(m => ({ default: m.ProjectsPage })))
-const ProjectDetailPage = React.lazy(() => import('@/pages/ProjectDetailPage').then(m => ({ default: m.ProjectDetailPage })))
-const ServiceDetailPage = React.lazy(() => import('@/pages/ServiceDetailPage').then(m => ({ default: m.ServiceDetailPage })))
-const MonitoringPage = React.lazy(() => import('@/pages/MonitoringPage').then(m => ({ default: m.MonitoringPage })))
-const ServerMonitoringDetailPage = React.lazy(() => import('@/pages/ServerMonitoringDetailPage').then(m => ({ default: m.ServerMonitoringDetailPage })))
-const AlertsPage = React.lazy(() => import('@/pages/AlertsPage').then(m => ({ default: m.AlertsPage })))
-const UsersPage = React.lazy(() => import('@/pages/UsersPage').then(m => ({ default: m.UsersPage })))
-const AuditLogsPage = React.lazy(() => import('@/pages/AuditLogsPage').then(m => ({ default: m.AuditLogsPage })))
-const RegistriesPage = React.lazy(() => import('@/pages/RegistriesPage').then(m => ({ default: m.RegistriesPage })))
-const TemplatesPage = React.lazy(() => import('@/pages/TemplatesPage').then(m => ({ default: m.TemplatesPage })))
-const ConfigMapsPage = React.lazy(() => import('@/pages/ConfigMapsPage').then(m => ({ default: m.ConfigMapsPage })))
-const MigratePage = React.lazy(() => import('@/pages/MigratePage').then(m => ({ default: m.MigratePage })))
-const SettingsPage = React.lazy(() => import('@/pages/SettingsPage').then(m => ({ default: m.SettingsPage })))
+import { AuthPage } from '@/pages/AuthPage'
+import {
+  AlertsRoute,
+  AuditLogsRoute,
+  ConfigMapsRoute,
+  MigrateRoute,
+  MonitoringRoute,
+  NodesRoute,
+  OverviewRoute,
+  ProjectDetailRoute,
+  ProjectsRoute,
+  RegistriesRoute,
+  ServerMonitoringDetailRoute,
+  ServiceDetailRoute,
+  SettingsRoute,
+  TemplatesRoute,
+  UsersRoute,
+  startIdleRoutePrefetch,
+} from '@/lib/routePreload'
+
+const OverviewPage = OverviewRoute.Component
+const NodesPage = NodesRoute.Component
+const ProjectsPage = ProjectsRoute.Component
+const ProjectDetailPage = ProjectDetailRoute.Component
+const ServiceDetailPage = ServiceDetailRoute.Component
+const MonitoringPage = MonitoringRoute.Component
+const ServerMonitoringDetailPage = ServerMonitoringDetailRoute.Component
+const AlertsPage = AlertsRoute.Component
+const UsersPage = UsersRoute.Component
+const AuditLogsPage = AuditLogsRoute.Component
+const RegistriesPage = RegistriesRoute.Component
+const TemplatesPage = TemplatesRoute.Component
+const ConfigMapsPage = ConfigMapsRoute.Component
+const MigratePage = MigrateRoute.Component
+const SettingsPage = SettingsRoute.Component
 
 function AppRoutes() {
   const { t } = useI18n()
@@ -51,6 +70,14 @@ function AppRoutes() {
     boot()
   }, [])
 
+  const canDiagnose = user?.global_role === 'owner' || user?.global_role === 'admin'
+
+  // Warm lightweight primary route chunks during browser idle time once authenticated
+  useEffect(() => {
+    if (!user) return
+    return startIdleRoutePrefetch(canDiagnose)
+  }, [user?.id, canDiagnose])
+
   const refreshUser = () => {
     api.me().then((me) => setUser(me.user)).catch(() => {})
   }
@@ -68,11 +95,9 @@ function AppRoutes() {
     )
   }
 
-  const canDiagnose = user?.global_role === 'owner' || user?.global_role === 'admin'
   return (
     <BrowserRouter>
       <Toaster theme="dark" position="bottom-right" richColors />
-      <React.Suspense fallback={<div className="p-6 text-xs text-muted-foreground">{t('common.initControlPlane')}</div>}>
       {!user ? (
         <AuthPage
           needsSetup={needsSetup}
@@ -105,7 +130,6 @@ function AppRoutes() {
           </Route>
         </Routes>
       )}
-      </React.Suspense>
     </BrowserRouter>
   )
 }

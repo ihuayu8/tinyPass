@@ -1,13 +1,16 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -347,6 +350,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/services/{id}/rollback", s.handleRollbackService)
 			r.Post("/services/{id}/scale", s.handleScaleService)
 			r.Get("/services/{id}/tasks", s.handleListServiceTasks)
+			r.Get("/services/{id}/swarm-nodes", s.handleGetServiceSwarmNodes)
 			r.Get("/services/{id}/ws", s.handleServiceLiveWS)
 			r.Post("/services/{id}/backups/run", s.handleRunBackupNow)
 			r.Post("/services/{id}/webhook/regenerate", s.handleRegenerateWebhook)
@@ -434,14 +438,21 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "endpoint not found")
 		return
 	}
-	clean := strings.TrimPrefix(r.URL.Path, "/")
-	if clean == "" {
+	clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if clean == "" || clean == "." {
 		clean = "index.html"
 	}
 	if f, err := s.webFS.Open(clean); err == nil {
 		defer f.Close()
 		if stat, err := f.Stat(); err == nil && !stat.IsDir() {
-			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+			if strings.HasPrefix(clean, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if clean == "index.html" {
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			} else {
+				w.Header().Set("Cache-Control", "public, max-age=3600")
+			}
+			serveStaticAsset(w, r, clean, f)
 			return
 		}
 	}
@@ -452,8 +463,38 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer indexFile.Close()
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.Copy(w, indexFile)
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	serveStaticAsset(w, r, "index.html", indexFile)
+}
+
+func isCompressibleAsset(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".js", ".mjs", ".css", ".html", ".svg", ".json", ".txt", ".xml", ".map":
+		return true
+	default:
+		return false
+	}
+}
+
+func serveStaticAsset(w http.ResponseWriter, r *http.Request, name string, f fs.File) {
+	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if isCompressibleAsset(name) && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && r.Method != http.MethodHead {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		gz, err := gzip.NewWriterLevel(w, gzip.DefaultCompression)
+		if err == nil {
+			defer gz.Close()
+			_, _ = io.Copy(gz, f)
+			return
+		}
+	}
+	if rs, ok := f.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, path.Base(name), time.Time{}, rs)
+		return
+	}
+	_, _ = io.Copy(w, f)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

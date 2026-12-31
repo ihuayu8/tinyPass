@@ -82,7 +82,7 @@ export function WireGuardMeshDialog({
   const [interfaceName, setInterfaceName] = useState('tpwg0')
   const [subnetCIDR, setSubnetCIDR] = useState('10.200.0.0/24')
   const [listenPort, setListenPort] = useState('51820')
-  const [mtu, setMtu] = useState('1420')
+  const [mtu, setMtu] = useState('1360')
   const [autoSwitchSwarm, setAutoSwitchSwarm] = useState(true)
   const repair = autoSwitchSwarm ? plan?.manager_repair : undefined
   const [endpointOverrides, setEndpointOverrides] = useState<Record<string, string>>({})
@@ -99,7 +99,7 @@ export function WireGuardMeshDialog({
       setInterfaceName(res.interface_name || 'tpwg0')
       setSubnetCIDR(res.subnet_cidr || '10.200.0.0/24')
       setListenPort(String(res.listen_port || 51820))
-      setMtu(String(res.mtu || 1420))
+      setMtu(String(res.mtu || 1360))
       const eps: Record<string, string> = {}
       const mips: Record<string, string> = {}
       for (const m of res.members) {
@@ -171,7 +171,7 @@ export function WireGuardMeshDialog({
     e.preventDefault()
     if (!plan || starting || loadingPlan || repair?.blocked_reason) return
     const portNum = Number(listenPort) || 51820
-    const mtuNum = Number(mtu) || 1420
+    const mtuNum = Number(mtu) || 1360
     setStarting(true)
     try {
       const started = await api.applyWireGuardMesh(nodeId, repair ? { manager_repair: repair } : {
@@ -332,20 +332,34 @@ export function WireGuardMeshDialog({
                     {m.error && <div className="text-[11px] text-rose-500">{m.error}</div>}
                     {m.peer_checks && m.peer_checks.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {m.peer_checks.map((pc) => (
-                          <span
-                            key={pc.peer_mesh_ip}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
-                              pc.ping_ok || pc.handshake_recent
-                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                                : 'border-rose-500/30 bg-rose-500/10 text-rose-500'
-                            }`}
-                          >
-                            <Wifi className="h-2.5 w-2.5" />
-                            {pc.peer_hostname || pc.peer_mesh_ip}
-                            {pc.ping_ok && pc.ping_latency_ms ? ` · ${pc.ping_latency_ms.toFixed(1)}ms` : pc.handshake_recent ? ' · OK' : ' · FAIL'}
-                          </span>
-                        ))}
+                        {m.peer_checks.map((pc) => {
+                          const mtuBad = pc.mtu_probe_supported && !pc.mtu_probe_ok
+                          const ok = (pc.ping_ok || pc.handshake_recent) && !mtuBad
+                          return (
+                            <span
+                              key={pc.peer_mesh_ip}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
+                                ok
+                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                  : mtuBad
+                                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                                    : 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+                              }`}
+                            >
+                              <Wifi className="h-2.5 w-2.5" />
+                              {pc.peer_hostname || pc.peer_mesh_ip}
+                              {pc.ping_ok && pc.ping_latency_ms
+                                ? ` · ${pc.ping_latency_ms.toFixed(1)}ms`
+                                : pc.handshake_recent
+                                  ? ' · OK'
+                                  : ' · FAIL'}
+                              {pc.mtu_probe_supported &&
+                                (pc.mtu_probe_ok
+                                  ? ` · DF ${pc.mtu_probe_size}✓`
+                                  : ` · DF ${pc.mtu_probe_size}✗${pc.effective_mtu ? ` (有效 ${pc.effective_mtu})` : ''}`)}
+                            </span>
+                          )
+                        })}
                       </div>
                     )}
                     {m.manual_command && (
@@ -492,14 +506,35 @@ export function WireGuardMeshDialog({
 
                 {verifyRes && (
                   <div className="space-y-2 rounded-lg border border-border bg-secondary/20 p-3 text-xs">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-medium">
-                        {zh ? 'WireGuard 隧道实时探测结果' : 'Live WireGuard Tunnel Probe'}
+                        {zh ? 'WireGuard 隧道与 DF 大包实时探测结果' : 'Live WireGuard Tunnel & DF MTU Probe'}
                       </span>
-                      <Badge variant={verifyRes.ok ? 'success' : 'warning'} className="text-[10px]">
-                        {verifyRes.ok ? (zh ? '全部互通' : 'All peers OK') : zh ? '存在未连通对端' : 'Issues found'}
-                      </Badge>
+                      <div className="flex items-center gap-2">
+                        {verifyRes.mtu && (
+                          <span className="font-mono text-[10px] text-muted-foreground">MTU {verifyRes.mtu}</span>
+                        )}
+                        <Badge variant={verifyRes.ok ? 'success' : 'warning'} className="text-[10px]">
+                          {verifyRes.ok ? (zh ? '连通与 MTU 均正常' : 'Tunnels & MTU OK') : zh ? '存在连通或 MTU 风险' : 'Issues found'}
+                        </Badge>
+                      </div>
                     </div>
+                    {verifyRes.mtu_warning && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                        <span>{verifyRes.mtu_warning}</span>
+                        {verifyRes.recommended_mtu && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[10px]"
+                            onClick={() => setMtu(String(verifyRes.recommended_mtu))}
+                          >
+                            {zh ? `填入推荐 MTU (${verifyRes.recommended_mtu})` : `Use MTU ${verifyRes.recommended_mtu}`}
+                          </Button>
+                        )}
+                      </div>
+                    )}
                     <div className="space-y-1.5">
                       {verifyRes.members.map((m) => (
                         <div key={m.swarm_node_id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background/60 px-2.5 py-1.5">
@@ -508,23 +543,92 @@ export function WireGuardMeshDialog({
                             <span className="font-mono text-[11px] text-emerald-500">{m.mesh_ip}</span>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            {m.peer_checks?.map((pc) => (
-                              <span
-                                key={pc.peer_mesh_ip}
-                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                                  pc.ping_ok || pc.handshake_recent
-                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                                    : 'border-rose-500/30 bg-rose-500/10 text-rose-500'
-                                }`}
-                              >
-                                → {pc.peer_hostname || pc.peer_mesh_ip}{' '}
-                                {pc.ping_ok && pc.ping_latency_ms ? `${pc.ping_latency_ms.toFixed(1)}ms` : pc.handshake_recent ? 'OK' : 'FAIL'}
-                              </span>
-                            ))}
+                            {m.peer_checks?.map((pc) => {
+                              const mtuBad = pc.mtu_probe_supported && !pc.mtu_probe_ok
+                              const ok = (pc.ping_ok || pc.handshake_recent) && !mtuBad
+                              return (
+                                <span
+                                  key={pc.peer_mesh_ip}
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                    ok
+                                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                      : mtuBad
+                                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                                        : 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+                                  }`}
+                                >
+                                  → {pc.peer_hostname || pc.peer_mesh_ip}{' '}
+                                  {pc.ping_ok && pc.ping_latency_ms ? `${pc.ping_latency_ms.toFixed(1)}ms` : pc.handshake_recent ? 'OK' : 'FAIL'}
+                                  {pc.mtu_probe_supported &&
+                                    (pc.mtu_probe_ok
+                                      ? ` · DF ${pc.mtu_probe_size}✓`
+                                      : ` · DF ${pc.mtu_probe_size}✗${pc.effective_mtu ? ` (有效${pc.effective_mtu})` : ''}`)}
+                                </span>
+                              )
+                            })}
                             {(!m.peer_checks || m.peer_checks.length === 0) && (
                               <span className="text-[11px] text-muted-foreground">{m.message}</span>
                             )}
                           </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {!repair && plan.mtu_warning && (
+                  <div className="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="flex items-start gap-2">
+                      <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                      <div className="space-y-1">
+                        <div className="font-medium">
+                          {zh ? '建议优化隧道 MTU 并持久化（防止 Swarm Gossip / VXLAN 静默丢包）' : 'WireGuard MTU Optimization Recommended'}
+                        </div>
+                        <div className="leading-relaxed opacity-90">{plan.mtu_warning}</div>
+                      </div>
+                    </div>
+                    {plan.recommended_mtu && String(plan.recommended_mtu) !== mtu && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="shrink-0 h-7 text-[11px]"
+                        onClick={() => setMtu(String(plan.recommended_mtu))}
+                      >
+                        {zh ? `一键填入 MTU ${plan.recommended_mtu}` : `Set MTU ${plan.recommended_mtu}`}
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                {!repair && plan.subnet_warnings && plan.subnet_warnings.length > 0 && (
+                  <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
+                        <TriangleAlert className="h-4 w-4 shrink-0 text-amber-500" />
+                        <span>
+                          {zh ? '检测到 Swarm ingress / 地址池与宿主机网段重叠风险' : 'Swarm Ingress / Address Pool Subnet Overlap Warning'}
+                        </span>
+                      </div>
+                      {plan.ingress_subnets && plan.ingress_subnets.length > 0 && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          ingress: {plan.ingress_subnets.join(', ')}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      {plan.subnet_warnings.map((w, idx) => (
+                        <div
+                          key={idx}
+                          className={`rounded-md border px-2.5 py-2 text-[11px] leading-relaxed ${
+                            w.severity === 'error'
+                              ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                              : 'border-amber-500/30 bg-background/60 text-muted-foreground'
+                          }`}
+                        >
+                          <div className="font-medium text-foreground">{w.summary}</div>
+                          <div className="mt-0.5">{w.detail}</div>
+                          {w.suggestion && <div className="mt-1 font-mono text-[10px] text-sky-600 dark:text-sky-400">{w.suggestion}</div>}
                         </div>
                       ))}
                     </div>
@@ -578,7 +682,9 @@ export function WireGuardMeshDialog({
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-[11px]">MTU</Label>
+                    <Label className="text-[11px]">
+                      MTU <span className="font-normal text-muted-foreground">({zh ? '推荐 1360' : 'rec. 1360'})</span>
+                    </Label>
                     <Input
                       type="number"
                       min={1280}
@@ -587,7 +693,29 @@ export function WireGuardMeshDialog({
                       onChange={(e) => setMtu(e.target.value)}
                       className="h-8 font-mono text-xs"
                     />
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {[1360, 1320, 1280, 1420].map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setMtu(String(v))}
+                          className={`cursor-pointer rounded border px-1.5 py-0 font-mono text-[10px] transition-colors ${
+                            mtu === String(v)
+                              ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-500'
+                              : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {v}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+                </div>
+
+                <div className="text-[11px] leading-relaxed text-muted-foreground">
+                  {zh
+                    ? 'MTU 会同步持久化至集群配置、tinypass-wg-mesh 守护容器（自动纠正 MTU 漂移）及宿主机开机先于 Docker 启动的 systemd 脚本；校验阶段会自动执行 DF 大包（ping -M do）测试，如路径有效 MTU 低于设定值将自动下调并持久化，避免 Swarm Gossip（1400B）静默丢包。'
+                    : 'MTU is persisted across cluster settings, the tinypass-wg-mesh watchdog (with drift protection), and the pre-Docker systemd boot unit. Verification runs DF large-packet (ping -M do) probing and auto-tunes MTU downward if path PMTU is tighter.'}
                 </div>
 
                 {/* Member Endpoint & Mesh IP Table */}
@@ -635,6 +763,17 @@ export function WireGuardMeshDialog({
                               {m.live_status?.active && (
                                 <div className="font-mono text-[10px] text-emerald-500">
                                   {m.live_status.interface_name}: {m.live_status.ip}
+                                  {m.live_status.mtu ? (
+                                    <span
+                                      className={`ml-1 ${
+                                        m.live_status.mtu > 1360 || m.live_status.mtu !== plan.mtu
+                                          ? 'text-amber-500'
+                                          : 'text-muted-foreground'
+                                      }`}
+                                    >
+                                      · MTU {m.live_status.mtu}
+                                    </span>
+                                  ) : null}
                                   {m.live_status.boot_persistent && (
                                     <span className="ml-1 text-muted-foreground">
                                       · {zh ? '开机先于Docker' : 'pre-Docker boot'}

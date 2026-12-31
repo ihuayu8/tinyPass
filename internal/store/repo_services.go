@@ -94,6 +94,7 @@ func (s *Store) CreateService(ctx context.Context, sv *Service) error {
 	volJSON, _ := json.Marshal(sv.Volumes)
 	portJSON, _ := json.Marshal(sv.Ports)
 	labelsJSON, _ := json.Marshal(sv.CustomLabels)
+	swarmCfgJSON, _ := json.Marshal(sv.SwarmConfig)
 	fileMountsRaw, _ := json.Marshal(sv.FileMounts)
 	fileMountsEnc, err := s.encrypt(string(fileMountsRaw))
 	if err != nil {
@@ -105,17 +106,17 @@ func (s *Store) CreateService(ctx context.Context, sv *Service) error {
 			id, environment_id, project_id, node_id, registry_id, name, type, source_type, image,
 			git_url, git_branch, git_token_enc, git_ssh_key_enc, build_pack, build_args_enc,
 			dockerfile_path, build_context, compose_path, compose_yaml,
-			env_enc, volumes_json, file_mounts_enc, ports_json, command, workdir, replicas, update_order,
+			env_enc, volumes_json, file_mounts_enc, ports_json, command, workdir, replicas, update_order, swarm_config_json,
 			cpu_limit, cpu_reservation, mem_limit_mb, mem_reservation_mb, restart_policy,
 			healthcheck_path, healthcheck_port, healthcheck_interval, custom_labels_json,
 			webhook_token, webhook_secret_enc, auto_deploy, zero_downtime,
 			db_engine, db_name, db_user, db_password_enc,
 			status, container_id, current_deployment_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sv.ID, sv.EnvironmentID, sv.ProjectID, sv.NodeID, sv.RegistryID, sv.Name, sv.Type, sv.SourceType, sv.Image,
 		sv.GitURL, sv.GitBranch, gitTokenEnc, gitSSHKeyEnc, sv.BuildPack, buildArgsEnc,
 		sv.DockerfilePath, sv.BuildContext, sv.ComposePath, sv.ComposeYAML,
-		envEnc, string(volJSON), fileMountsEnc, string(portJSON), sv.Command, sv.Workdir, sv.Replicas, sv.UpdateOrder,
+		envEnc, string(volJSON), fileMountsEnc, string(portJSON), sv.Command, sv.Workdir, sv.Replicas, sv.UpdateOrder, string(swarmCfgJSON),
 		sv.CPULimit, sv.CPUReservation, sv.MemLimitMB, sv.MemReservationMB, sv.RestartPolicy,
 		sv.HealthcheckPath, sv.HealthcheckPort, sv.HealthcheckInterval, string(labelsJSON),
 		sv.WebhookToken, webhookSecretEnc, sv.AutoDeploy, sv.ZeroDowntime,
@@ -127,13 +128,13 @@ func (s *Store) CreateService(ctx context.Context, sv *Service) error {
 
 func (s *Store) scanService(scanner interface{ Scan(...any) error }) (*Service, error) {
 	var sv Service
-	var gitTokenEnc, gitSSHKeyEnc, buildArgsEnc, webhookSecretEnc, envEnc, dbPassEnc, volJSON, fileMountsEnc, portJSON, labelsJSON string
+	var gitTokenEnc, gitSSHKeyEnc, buildArgsEnc, webhookSecretEnc, envEnc, dbPassEnc, volJSON, fileMountsEnc, portJSON, swarmCfgJSON, labelsJSON string
 	err := scanner.Scan(
 		&sv.ID, &sv.EnvironmentID, &sv.ProjectID, &sv.NodeID, &sv.NodeName, &sv.RegistryID,
 		&sv.Name, &sv.Type, &sv.SourceType, &sv.Image,
 		&sv.GitURL, &sv.GitBranch, &gitTokenEnc, &gitSSHKeyEnc, &sv.BuildPack, &buildArgsEnc,
 		&sv.DockerfilePath, &sv.BuildContext, &sv.ComposePath, &sv.ComposeYAML,
-		&envEnc, &volJSON, &fileMountsEnc, &portJSON, &sv.Command, &sv.Workdir, &sv.Replicas, &sv.UpdateOrder,
+		&envEnc, &volJSON, &fileMountsEnc, &portJSON, &sv.Command, &sv.Workdir, &sv.Replicas, &sv.UpdateOrder, &swarmCfgJSON,
 		&sv.CPULimit, &sv.CPUReservation, &sv.MemLimitMB, &sv.MemReservationMB, &sv.RestartPolicy,
 		&sv.HealthcheckPath, &sv.HealthcheckPort, &sv.HealthcheckInterval, &labelsJSON,
 		&sv.WebhookToken, &webhookSecretEnc, &sv.AutoDeploy, &sv.ZeroDowntime,
@@ -157,6 +158,9 @@ func (s *Store) scanService(scanner interface{ Scan(...any) error }) (*Service, 
 	}
 	_ = json.Unmarshal([]byte(portJSON), &sv.Ports)
 	_ = json.Unmarshal([]byte(labelsJSON), &sv.CustomLabels)
+	if swarmCfgJSON != "" {
+		_ = json.Unmarshal([]byte(swarmCfgJSON), &sv.SwarmConfig)
+	}
 	if sv.Volumes == nil {
 		sv.Volumes = []VolumeMount{}
 	}
@@ -183,7 +187,7 @@ const serviceSelectSQL = `
 	       sv.name, sv.type, sv.source_type, sv.image,
 	       sv.git_url, sv.git_branch, sv.git_token_enc, sv.git_ssh_key_enc, sv.build_pack, sv.build_args_enc,
 	       sv.dockerfile_path, sv.build_context, sv.compose_path, sv.compose_yaml,
-	       sv.env_enc, sv.volumes_json, sv.file_mounts_enc, sv.ports_json, sv.command, sv.workdir, sv.replicas, sv.update_order,
+	       sv.env_enc, sv.volumes_json, sv.file_mounts_enc, sv.ports_json, sv.command, sv.workdir, sv.replicas, sv.update_order, sv.swarm_config_json,
 	       sv.cpu_limit, sv.cpu_reservation, sv.mem_limit_mb, sv.mem_reservation_mb, sv.restart_policy,
 	       sv.healthcheck_path, sv.healthcheck_port, sv.healthcheck_interval, sv.custom_labels_json,
 	       sv.webhook_token, sv.webhook_secret_enc, sv.auto_deploy, sv.zero_downtime,
@@ -318,6 +322,7 @@ func (s *Store) UpdateService(ctx context.Context, sv *Service) error {
 	volJSON, _ := json.Marshal(sv.Volumes)
 	portJSON, _ := json.Marshal(sv.Ports)
 	labelsJSON, _ := json.Marshal(sv.CustomLabels)
+	swarmCfgJSON, _ := json.Marshal(sv.SwarmConfig)
 	fileMountsRaw, _ := json.Marshal(sv.FileMounts)
 	fileMountsEnc, err := s.encrypt(string(fileMountsRaw))
 	if err != nil {
@@ -329,7 +334,7 @@ func (s *Store) UpdateService(ctx context.Context, sv *Service) error {
 			git_token_enc = ?, git_ssh_key_enc = ?, build_pack = ?, build_args_enc = ?,
 			dockerfile_path = ?, build_context = ?, compose_path = ?, compose_yaml = ?,
 			env_enc = ?, volumes_json = ?, file_mounts_enc = ?, ports_json = ?, command = ?, workdir = ?,
-			replicas = ?, update_order = ?, cpu_limit = ?, cpu_reservation = ?, mem_limit_mb = ?, mem_reservation_mb = ?,
+			replicas = ?, update_order = ?, swarm_config_json = ?, cpu_limit = ?, cpu_reservation = ?, mem_limit_mb = ?, mem_reservation_mb = ?,
 			restart_policy = ?, healthcheck_path = ?, healthcheck_port = ?, healthcheck_interval = ?, custom_labels_json = ?,
 			webhook_secret_enc = ?, auto_deploy = ?, zero_downtime = ?, updated_at = ?
 		 WHERE id = ?`,
@@ -337,7 +342,7 @@ func (s *Store) UpdateService(ctx context.Context, sv *Service) error {
 		gitTokenEnc, gitSSHKeyEnc, sv.BuildPack, buildArgsEnc,
 		sv.DockerfilePath, sv.BuildContext, sv.ComposePath, sv.ComposeYAML,
 		envEnc, string(volJSON), fileMountsEnc, string(portJSON), sv.Command, sv.Workdir,
-		sv.Replicas, sv.UpdateOrder, sv.CPULimit, sv.CPUReservation, sv.MemLimitMB, sv.MemReservationMB,
+		sv.Replicas, sv.UpdateOrder, string(swarmCfgJSON), sv.CPULimit, sv.CPUReservation, sv.MemLimitMB, sv.MemReservationMB,
 		sv.RestartPolicy, sv.HealthcheckPath, sv.HealthcheckPort, sv.HealthcheckInterval, string(labelsJSON),
 		webhookSecretEnc, sv.AutoDeploy, sv.ZeroDowntime, sv.UpdatedAt, sv.ID,
 	)

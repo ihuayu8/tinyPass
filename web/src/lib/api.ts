@@ -615,6 +615,7 @@ export interface WireGuardClusterSummary {
   interface_name?: string
   subnet_cidr?: string
   listen_port?: number
+  mtu?: number
   peer_count?: number
   swarm_using_wg?: boolean
   needs_repair?: boolean
@@ -639,6 +640,11 @@ export interface SwarmClusterInfo {
   loopback_advertise_warning?: boolean
   nat_vxlan_warning?: boolean
   nat_vxlan_reason?: string
+  ingress_subnets?: string[]
+  ingress_mtu?: number
+  default_addr_pool?: string[]
+  default_subnet_size?: number
+  overlay_subnets?: string[]
   wireguard_mesh?: WireGuardClusterSummary
   worker_token?: string
   manager_token?: string
@@ -658,6 +664,10 @@ export interface WireGuardPeerStatus {
   handshake_recent: boolean
   ping_ok: boolean
   ping_latency_ms?: number
+  mtu_probe_supported?: boolean
+  mtu_probe_size?: number
+  mtu_probe_ok?: boolean
+  effective_mtu?: number
 }
 
 export interface WireGuardNodeStatus {
@@ -695,6 +705,14 @@ export interface WireGuardMeshMemberPlan {
   live_status?: WireGuardNodeStatus
 }
 
+export interface WireGuardSubnetWarning {
+  kind: 'ingress_overlap' | 'overlay_overlap' | 'pool_overlap' | 'wg_overlap' | string
+  severity: 'error' | 'warning' | string
+  summary: string
+  detail: string
+  suggestion?: string
+}
+
 export interface WireGuardMeshPlan {
   cluster_node_id: string
   cluster_name: string
@@ -714,6 +732,13 @@ export interface WireGuardMeshPlan {
   subnet_cidr: string
   listen_port: number
   mtu: number
+  recommended_mtu?: number
+  mtu_warning?: string
+  ingress_subnets?: string[]
+  ingress_mtu?: number
+  default_addr_pool?: string[]
+  overlay_subnets?: string[]
+  subnet_warnings?: WireGuardSubnetWarning[]
   nat_vxlan_warning: boolean
   nat_vxlan_reason?: string
   stateful_services?: string[]
@@ -726,6 +751,10 @@ export interface WireGuardPeerCheckResult {
   handshake_recent: boolean
   ping_ok: boolean
   ping_latency_ms?: number
+  mtu_probe_supported?: boolean
+  mtu_probe_size?: number
+  mtu_probe_ok?: boolean
+  effective_mtu?: number
   rx_bytes?: number
   tx_bytes?: number
 }
@@ -774,6 +803,10 @@ export interface WireGuardVerifyResult {
   interface_name: string
   subnet_cidr: string
   listen_port: number
+  mtu?: number
+  effective_mtu?: number
+  recommended_mtu?: number
+  mtu_warning?: string
   swarm_using_wg: boolean
   members: WireGuardMeshMemberStatus[]
 }
@@ -1015,6 +1048,67 @@ export interface FileMount {
   content: string
 }
 
+export interface SwarmPlacementPreference {
+  spread: string
+}
+
+export interface SwarmConfig {
+  mode?: 'replicated' | 'global' | ''
+  constraints?: string[]
+  preferences?: SwarmPlacementPreference[]
+  max_replicas_per_node?: number
+  update_parallelism?: number
+  update_delay_sec?: number
+  update_failure_action?: 'rollback' | 'pause' | 'continue' | ''
+  update_monitor_sec?: number
+  update_max_failure_ratio?: number
+  rollback_parallelism?: number
+  rollback_delay_sec?: number
+  rollback_failure_action?: 'pause' | 'continue' | ''
+  rollback_monitor_sec?: number
+  rollback_max_failure_ratio?: number
+  rollback_order?: 'stop-first' | 'start-first' | ''
+  restart_delay_sec?: number
+  restart_max_attempts?: number
+  restart_window_sec?: number
+  stop_grace_period_sec?: number
+  endpoint_mode?: 'vip' | 'dnsrr' | ''
+  hostname?: string
+}
+
+export interface ServiceSwarmNodeSummary {
+  id: string
+  hostname: string
+  role: 'manager' | 'worker' | string
+  availability: 'active' | 'pause' | 'drain' | string
+  state: 'ready' | 'down' | 'disconnected' | 'unknown' | string
+  addr: string
+  labels: Record<string, string>
+  os?: string
+  arch?: string
+  cpu_cores: number
+  mem_bytes: number
+  is_self: boolean
+  leader: boolean
+  running_tasks: number
+}
+
+export interface ServiceSwarmContext {
+  swarm_active: boolean
+  control_available: boolean
+  cluster_id?: string
+  manager_node_id?: string
+  node_id: string
+  node_name: string
+  is_stateful: boolean
+  deployed: boolean
+  storage_node_id?: string
+  nodes: ServiceSwarmNodeSummary[]
+  label_keys: string[]
+  label_values: Record<string, string[]>
+  error?: string
+}
+
 export interface SwarmTask {
   deployment_id?: string
   sub_service?: string
@@ -1082,6 +1176,7 @@ export interface Service {
   workdir: string
   replicas: number
   update_order: 'start-first' | 'stop-first'
+  swarm_config?: SwarmConfig
   cpu_limit: number
   cpu_reservation: number
   mem_limit_mb: number
@@ -2057,6 +2152,10 @@ export const api = {
     }),
   listServiceTasks: (id: string) =>
     request<{ swarm_service_name: string; internal_dns_aliases?: string[]; replicas: number; tasks: SwarmTask[]; task_logs_supported?: boolean }>(`/api/v1/services/${id}/tasks`),
+  getServiceSwarmNodes: (id: string, nodeId?: string) => {
+    const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+    return request<ServiceSwarmContext>(`/api/v1/services/${id}/swarm-nodes${qs}`)
+  },
   scaleService: (id: string, replicas: number) =>
     request<{ replicas: number; status: string }>(`/api/v1/services/${id}/scale`, {
       method: 'POST',

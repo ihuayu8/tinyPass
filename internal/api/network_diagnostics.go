@@ -221,6 +221,23 @@ func (s *Server) runClusterNetworkDiagnostics(ctx context.Context, nodeID string
 	}
 	s.runNetworkChecks(ctx, node.ID, &report)
 	report.NATVXLAN = assessNATVXLAN(&report)
+	if report.NATVXLAN != nil && report.NATVXLAN.WireGuardActive {
+		if saved := s.loadWireGuardMeshState(ctx, node.ID); saved != nil && saved.MTU > docker.DefaultWireGuardMTU {
+			report.NATVXLAN.Status = "warning"
+			report.NATVXLAN.Evidence = append(report.NATVXLAN.Evidence, fmt.Sprintf(
+				"当前 WireGuard 网卡 %s 持久化 MTU 为 %d（高于推荐安全值 %d），在有效路径 MTU≈1392 的公网/云环境中可能导致 Swarm Gossip (1400B) 与 VXLAN 静默丢包",
+				saved.InterfaceName, saved.MTU, docker.DefaultWireGuardMTU,
+			))
+			report.NATVXLAN.SummaryZH = fmt.Sprintf(
+				"集群已通过 WireGuard 通信，但当前隧道 MTU=%d 偏高；如出现 Gossip 超时或跨节点大包丢包，请在「WireGuard 组网」中将 MTU 下调为 %d 并同步持久化。",
+				saved.MTU, docker.DefaultWireGuardMTU,
+			)
+			report.NATVXLAN.SummaryEN = fmt.Sprintf(
+				"Cluster uses WireGuard mesh, but MTU=%d exceeds the recommended %d. Lower and persist MTU to %d in WireGuard Mesh if Swarm gossip or large packets drop.",
+				saved.MTU, docker.DefaultWireGuardMTU, docker.DefaultWireGuardMTU,
+			)
+		}
+	}
 	return report, node, nil
 }
 

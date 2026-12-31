@@ -1054,3 +1054,243 @@ func TestAttachSwarmWireGuardAndNAT_HealthyClusterAvoidsFalseRepair(t *testing.T
 		t.Fatalf("expected broken loopback manager with down worker to require repair, got %+v", brokenMgr.WireGuardMesh)
 	}
 }
+
+func TestDetectSwarmSubnetWarningsAndAutoPMTUAdjustment(t *testing.T) {
+	// 1. Verify subnet overlap detection flags host 10.0.2.0/24 vs default Swarm ingress 10.0.0.0/24 & 10.0.0.0/8 pool
+	sw := &docker.SwarmClusterInfo{
+		LocalNodeState:  "active",
+		IngressSubnets:  []string{"10.0.0.0/24"},
+		OverlaySubnets:  []string{"10.0.1.0/24"},
+		DefaultAddrPool: []string{"10.0.0.0/8"},
+	}
+	members := []WireGuardMeshMemberPlan{
+		{Hostname: "node-a", PrivateIP: "10.0.2.15"},
+		{Hostname: "node-b", PrivateIP: "10.0.0.8"},
+	}
+	warnings := detectSwarmSubnetWarnings(sw, members, "10.200.0.0/24")
+	var hasDirectIngress, hasPoolOverlap bool
+	for _, w := range warnings {
+		if w.Kind == "ingress_overlap" && w.Severity == "error" {
+			hasDirectIngress = true
+		}
+		if w.Kind == "pool_overlap" && w.Severity == "warning" {
+			hasPoolOverlap = true
+		}
+	}
+	if !hasDirectIngress || !hasPoolOverlap {
+		t.Fatalf("expected both direct ingress_overlap (10.0.0.8) and pool_overlap (10.0.2.15), got %+v", warnings)
+	}
+
+	// Verify chooseDefaultWireGuardSubnet skips subnets overlapping ingress/overlay
+	if sub := chooseDefaultWireGuardSubnet(nil, "10.200.0.0/24"); sub == "10.200.0.0/24" {
+		t.Fatalf("expected chooseDefaultWireGuardSubnet to avoid overlapping 10.200.0.0/24, got %q", sub)
+	}
+
+	// 2. Verify Step 3 auto-PMTU down-tuning when DF large-packet probe fails at 1420 (effective 1392)
+	s, st, _, _, owner := setupNodeVisibilityServer(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	mgrNode := &store.Node{
+		Name:            "pmtu-cluster",
+		Mode:            "remote",
+		HostIP:          "3.106.114.51",
+		TokenHash:       crypto.HashToken("wg-pmtu-mgr"),
+		Status:          "online",
+		DockerAvailable: true,
+		SystemInfo: store.NodeSystemInfo{
+			PublicIP:  "3.106.114.51",
+			PrivateIP: "10.0.2.15",
+			Hostname:  "pmtu-mgr",
+		},
+	}
+	if err := st.CreateNode(ctx, mgrNode); err != nil {
+		t.Fatal(err)
+	}
+	workerToken, err := s.getOrCreateSwarmAgentToken(ctx, mgrNode.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	router := s.Router()
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	var mu sync.Mutex
+	swInfo := docker.SwarmClusterInfo{
+		LocalNodeState:   "active",
+		ControlAvailable: true,
+		NodeID:           "mgr-1",
+		NodeAddr:         "10.200.0.1",
+		ClusterID:        "cluster-pmtu",
+		Managers:         1,
+		NodesCount:       2,
+		IngressSubnets:   []string{"10.0.0.0/24"},
+		DefaultAddrPool:  []string{"10.0.0.0/8"},
+		SwarmNodes: []docker.SwarmNodeInfo{
+			{ID: "mgr-1", Hostname: "pmtu-mgr", Role: "manager", State: "ready", Availability: "active", Addr: "10.200.0.1", ManagerAddr: "10.200.0.1:2377", IsSelf: true, Leader: true},
+			{ID: "wrk-1", Hostname: "pmtu-wrk", Role: "worker", State: "ready", Availability: "active", Addr: "10.200.0.2"},
+		},
+	}
+	appliedMTUs := map[string][]int{}
+	currentReq := map[string]docker.WireGuardSetupRequest{}
+
+	var wg sync.WaitGroup
+	agentCtx, stopAgents := context.WithCancel(ctx)
+	defer wg.Wait()
+	defer stopAgents()
+
+	connect := func(worker bool) {
+		headers := http.Header{}
+		headers.Set(hub.HeaderAgentCapabilities, strings.Join(hub.AgentCapabilities(), ","))
+		headers.Set(hub.HeaderAgentVersion, "0.5.0")
+		id := mgrNode.ID
+		key := "mgr"
+		if worker {
+			headers.Set("Authorization", "Bearer "+workerToken)
+			headers.Set(hub.HeaderAgentRole, "swarm-member")
+			headers.Set(hub.HeaderClusterNodeID, mgrNode.ID)
+			headers.Set(hub.HeaderSwarmNodeID, "wrk-1")
+			headers.Set(hub.HeaderSwarmHostname, "pmtu-wrk")
+			id = hub.SwarmMemberKey(mgrNode.ID, "wrk-1")
+			key = "wrk"
+		} else {
+			headers.Set("Authorization", "Bearer wg-pmtu-mgr")
+		}
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/agent/ws", &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() {
+			defer ws.CloseNow()
+			for {
+				var env hub.Envelope
+				if wsjson.Read(agentCtx, ws, &env) != nil {
+					return
+				}
+				var data any
+				switch env.Type {
+				case hub.MsgSwarmInspect:
+					data = swInfo
+				case hub.MsgWireGuardMesh:
+					var req docker.WireGuardSetupRequest
+					_ = json.Unmarshal(env.Payload, &req)
+					mu.Lock()
+					if req.Action == "up" {
+						currentReq[key] = req
+						appliedMTUs[key] = append(appliedMTUs[key], req.MTU)
+					}
+					saved := currentReq[key]
+					mu.Unlock()
+					var peers []docker.WireGuardPeerStatus
+					for _, p := range saved.Peers {
+						pip := strings.TrimSuffix(p.AllowedIPs, "/32")
+						// Simulate path PMTU=1392: DF probe fails when MTU > 1392 and passes when MTU <= 1392.
+						mtuOK := saved.MTU <= 1392
+						eff := saved.MTU
+						if !mtuOK {
+							eff = 1392
+						}
+						peers = append(peers, docker.WireGuardPeerStatus{
+							PublicKey:         p.PublicKey,
+							Endpoint:          p.Endpoint,
+							AllowedIPs:        p.AllowedIPs,
+							PeerIP:            pip,
+							LatestHandshake:   time.Now().Unix(),
+							HandshakeRecent:   true,
+							PingOK:            true,
+							PingLatencyMS:     0.6,
+							MTUProbeSupported: true,
+							MTUProbeSize:      saved.MTU,
+							MTUProbeOK:        mtuOK,
+							EffectiveMTU:      eff,
+						})
+					}
+					ipOnly := strings.Split(saved.AddressCIDR, "/")[0]
+					data = docker.WireGuardNodeStatus{
+						Active:           true,
+						ContainerRunning: true,
+						BootPersistent:   true,
+						InterfaceName:    "tpwg0",
+						AddressCIDR:      saved.AddressCIDR,
+						IP:               ipOnly,
+						ListenPort:       saved.ListenPort,
+						MTU:              saved.MTU,
+						Peers:            peers,
+					}
+				default:
+					continue
+				}
+				raw, _ := json.Marshal(data)
+				resp, _ := json.Marshal(hub.CommandResultPayload{OK: true, Data: raw})
+				if wsjson.Write(ctx, ws, hub.Envelope{Type: hub.MsgCommandResult, RequestID: env.RequestID, Payload: resp}) != nil {
+					return
+				}
+			}
+		})
+		for !s.hub.IsNodeOnline(id) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if worker {
+			hbRaw, _ := json.Marshal(hub.HeartbeatPayload{
+				AgentVersion:    "0.5.0",
+				HostIP:          "13.239.97.149",
+				DockerAvailable: true,
+				SystemInfo:      store.NodeSystemInfo{PublicIP: "13.239.97.149", PrivateIP: "10.0.2.16", Hostname: "pmtu-wrk"},
+				Capabilities:    hub.AgentCapabilities(),
+			})
+			_ = wsjson.Write(ctx, ws, hub.Envelope{Type: hub.MsgHeartbeat, Payload: hbRaw})
+		}
+	}
+
+	connect(false)
+	connect(true)
+	time.Sleep(80 * time.Millisecond)
+
+	// Apply explicitly with MTU=1420 -> Step 3 DF probe detects 1392 effective PMTU -> auto-lowers & persists MTU=1360!
+	body := `{"interface_name":"tpwg0","subnet_cidr":"10.200.0.0/24","listen_port":51820,"mtu":1420,"auto_switch_swarm":false}`
+	applyReq := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/apply", strings.NewReader(body))
+	applyReq.Header.Set("Authorization", "Bearer "+owner)
+	applyRec := httptest.NewRecorder()
+	router.ServeHTTP(applyRec, applyReq)
+	if applyRec.Code != http.StatusAccepted {
+		t.Fatalf("apply failed (%d): %s", applyRec.Code, applyRec.Body.String())
+	}
+	var job WireGuardMeshJob
+	_ = json.Unmarshal(applyRec.Body.Bytes(), &job)
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		stReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/status?job_id="+job.ID, nil)
+		stReq.Header.Set("Authorization", "Bearer "+owner)
+		stRec := httptest.NewRecorder()
+		router.ServeHTTP(stRec, stReq)
+		var resp struct {
+			Job *WireGuardMeshJob `json:"job"`
+		}
+		_ = json.Unmarshal(stRec.Body.Bytes(), &resp)
+		if resp.Job != nil && resp.Job.Status != "running" {
+			job = *resp.Job
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if job.Status != "completed" || job.MTU != 1360 {
+		t.Fatalf("expected auto-tuned completed job with MTU=1360, got status=%s mtu=%d err=%q logs=%v", job.Status, job.MTU, job.Error, job.Logs)
+	}
+	persisted := s.loadWireGuardMeshState(ctx, mgrNode.ID)
+	if persisted == nil || persisted.MTU != 1360 {
+		t.Fatalf("expected persisted mesh state MTU=1360, got %+v", persisted)
+	}
+	mu.Lock()
+	mgrMTUs := append([]int(nil), appliedMTUs["mgr"]...)
+	wrkMTUs := append([]int(nil), appliedMTUs["wrk"]...)
+	mu.Unlock()
+	if len(mgrMTUs) < 2 || mgrMTUs[0] != 1420 || mgrMTUs[len(mgrMTUs)-1] != 1360 {
+		t.Fatalf("expected mgr MTU sequence [1420 -> 1360], got %v", mgrMTUs)
+	}
+	if len(wrkMTUs) < 2 || wrkMTUs[0] != 1420 || wrkMTUs[len(wrkMTUs)-1] != 1360 {
+		t.Fatalf("expected wrk MTU sequence [1420 -> 1360], got %v", wrkMTUs)
+	}
+}

@@ -78,7 +78,7 @@ func TestRenderWireGuardConfAndScriptValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildWireGuardContainerScript failed: %v", err)
 	}
-	for _, want := range []string{"wg syncconf", wgReadyMarker, "wg show \"$IFACE\" listen-port", "CUR_LINK"} {
+	for _, want := range []string{"wg syncconf", wgReadyMarker, "wg show \"$IFACE\" listen-port", "CUR_LINK", "CUR_MTU"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("expected container script to contain %q:\n%s", want, script)
 		}
@@ -136,5 +136,47 @@ PING 10.200.0.3 FAIL
 	}
 	if st.Peers[1].HandshakeRecent || st.Peers[1].PingOK || st.Peers[1].Endpoint != "" {
 		t.Fatalf("unexpected peer[1]: %+v", st.Peers[1])
+	}
+}
+
+func TestWireGuardDefaultMTUAndDFProbeParsing(t *testing.T) {
+	if DefaultWireGuardMTU != 1360 {
+		t.Fatalf("expected DefaultWireGuardMTU=1360, got %d", DefaultWireGuardMTU)
+	}
+	if got := RecommendSafeWireGuardMTU(1420, 1392); got != 1360 {
+		t.Fatalf("expected RecommendSafeWireGuardMTU(1420, 1392)=1360, got %d", got)
+	}
+	if got := RecommendSafeWireGuardMTU(1360, 1340); got != 1312 {
+		t.Fatalf("expected RecommendSafeWireGuardMTU(1360, 1340)=1312, got %d", got)
+	}
+	if got := RecommendSafeWireGuardMTU(1360, 1280); got != 1280 {
+		t.Fatalf("expected RecommendSafeWireGuardMTU(1360, 1280)=1280, got %d", got)
+	}
+
+	sample := `===ADDR===
+4: tpwg0    inet 10.200.0.1/24 scope global tpwg0
+===LINK===
+4: tpwg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN
+===DUMP===
+PRIVKEY	PUBKEY_SELF	51820	off
+PUBKEY_PEER1	PSK1	13.239.97.149:51820	10.200.0.2/32	1700000100	1024	2048	25
+PUBKEY_PEER2	PSK2	13.239.97.150:51820	10.200.0.3/32	1700000100	1024	2048	25
+===PING===
+PING 10.200.0.2 OK 64 bytes from 10.200.0.2: seq=0 ttl=64 time=1.2 ms
+PING 10.200.0.3 OK 64 bytes from 10.200.0.3: seq=0 ttl=64 time=1.5 ms
+===MTUPROBE===
+MTUPROBE 10.200.0.2 FAIL 1420 1392
+MTUPROBE 10.200.0.3 OK 1420 1420
+`
+	st := &WireGuardNodeStatus{InterfaceName: "tpwg0", ContainerRunning: true}
+	parseWireGuardInspectOutput(sample, st, 1700000120)
+	if len(st.Peers) != 2 {
+		t.Fatalf("expected 2 peers, got %d", len(st.Peers))
+	}
+	if !st.Peers[0].MTUProbeSupported || st.Peers[0].MTUProbeOK || st.Peers[0].MTUProbeSize != 1420 || st.Peers[0].EffectiveMTU != 1392 {
+		t.Fatalf("unexpected peer[0] DF MTU probe result: %+v", st.Peers[0])
+	}
+	if !st.Peers[1].MTUProbeSupported || !st.Peers[1].MTUProbeOK || st.Peers[1].MTUProbeSize != 1420 || st.Peers[1].EffectiveMTU != 1420 {
+		t.Fatalf("unexpected peer[1] DF MTU probe result: %+v", st.Peers[1])
 	}
 }

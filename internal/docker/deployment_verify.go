@@ -38,17 +38,24 @@ func (e *Executor) VerifyDeploymentReadiness(ctx context.Context, svc *store.Ser
 		return fmt.Errorf("swarm service spec does not match deployment %q", deploymentID)
 	}
 	mode, _ := current.Spec["Mode"].(map[string]any)
-	rep, _ := mode["Replicated"].(map[string]any)
-	count, ok := rep["Replicas"].(float64)
+	isGlobal := svc.SwarmConfig.EffectiveMode() == "global"
 	cp := *svc
 	expected := svc.Replicas
-	if expected <= 0 {
-		expected = 1
+	if isGlobal {
+		if _, ok := mode["Global"]; !ok {
+			return fmt.Errorf("swarm service mode changed from global")
+		}
+	} else {
+		rep, _ := mode["Replicated"].(map[string]any)
+		count, ok := rep["Replicas"].(float64)
+		if expected <= 0 {
+			expected = 1
+		}
+		if !ok || count != float64(expected) {
+			return fmt.Errorf("swarm desired replica count has changed")
+		}
+		cp.Replicas = expected
 	}
-	if !ok || count != float64(expected) {
-		return fmt.Errorf("swarm desired replica count has changed")
-	}
-	cp.Replicas = expected
 	if _, err = e.waitForSwarmTaskReadyWithPolicy(ctx, &cp, name, e.networkName, deploymentID, func(string) {}, true); err != nil {
 		return err
 	}
@@ -65,11 +72,17 @@ func (e *Executor) VerifyDeploymentReadiness(ctx context.Context, svc *store.Ser
 		return fmt.Errorf("swarm revision changed during verification")
 	}
 	mode, _ = current.Spec["Mode"].(map[string]any)
-	rep, _ = mode["Replicated"].(map[string]any)
-	count, ok = rep["Replicas"].(float64)
 	state := strings.ToLower(current.UpdateStatus.State)
-	if !ok || count != float64(expected) || state == "paused" || state == "updating" || strings.HasPrefix(state, "rollback") {
-		return fmt.Errorf("swarm deployment state changed during verification: %s", state)
+	if isGlobal {
+		if _, ok := mode["Global"]; !ok || state == "paused" || state == "updating" || strings.HasPrefix(state, "rollback") {
+			return fmt.Errorf("swarm deployment state changed during verification: %s", state)
+		}
+	} else {
+		rep, _ := mode["Replicated"].(map[string]any)
+		count, ok := rep["Replicas"].(float64)
+		if !ok || count != float64(expected) || state == "paused" || state == "updating" || strings.HasPrefix(state, "rollback") {
+			return fmt.Errorf("swarm deployment state changed during verification: %s", state)
+		}
 	}
 	return nil
 }

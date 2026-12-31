@@ -103,6 +103,10 @@ func (s *Server) handleScaleService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "replica scaling applies to Docker Swarm services")
 		return
 	}
+	if sv.SwarmConfig.EffectiveMode() == "global" {
+		writeErr(w, http.StatusBadRequest, "global-mode Swarm services automatically run one task per matching node and cannot be scaled manually")
+		return
+	}
 	var req struct {
 		Replicas int `json:"replicas"`
 	}
