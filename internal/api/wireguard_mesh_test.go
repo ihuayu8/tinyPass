@@ -468,8 +468,24 @@ func TestWireGuardRepairLoopbackManagerWithReadyWorkers(t *testing.T) {
 	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready"})
 }
 
+func TestWireGuardRepairManagerAfterPreviousRebuild(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "down", previousRebuild: true})
+}
+
 func TestWireGuardRepairStopsIfManagerStillAdvertisesLoopback(t *testing.T) {
 	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", keepLoopback: true})
+}
+
+func TestWireGuardManagerRepairStopsBeforeActionOnMissingPeer(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", missingPeer: true})
+}
+
+func TestWireGuardManagerRepairRequiresCapableAgent(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", oldAgent: true})
+}
+
+func TestWireGuardRebuildStopsIfManagerStillAdvertisesLoopback(t *testing.T) {
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "down", keepLoopback: true})
 }
 
 func TestWireGuardRepairSkipsHealthyManagerDespiteOldAgentWarning(t *testing.T) {
@@ -477,7 +493,7 @@ func TestWireGuardRepairSkipsHealthyManagerDespiteOldAgentWarning(t *testing.T) 
 }
 
 func TestWireGuardRepairRechecksManagerAfterWorkersRejoin(t *testing.T) {
-	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "ready", revertAfterRejoin: true})
+	testWireGuardManagerRepair(t, managerRepairScenario{workerState: "down", revertAfterRejoin: true})
 }
 
 type managerRepairScenario struct {
@@ -485,6 +501,9 @@ type managerRepairScenario struct {
 	keepLoopback      bool
 	healthy           bool
 	revertAfterRejoin bool
+	missingPeer       bool
+	oldAgent          bool
+	previousRebuild   bool
 }
 
 func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
@@ -562,7 +581,7 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 	}
 
 	wantDown := 2
-	if workerState == "ready" {
+	if workerState == "ready" || scenario.previousRebuild {
 		// Only ManagerStatus.Addr is broken. Even /info and the other
 		// Swarm addresses look correct, and all tunnels are working.
 		sw.NodeAddr = "10.200.0.1"
@@ -570,7 +589,9 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 		sw.SwarmNodes[0].Addr = sw.NodeAddr
 		sw.SwarmNodes[1].State = workerState
 		sw.SwarmNodes[2].State = workerState
-		wantDown = 0
+		if workerState == "ready" {
+			wantDown = 0
+		}
 	}
 	if scenario.healthy {
 		// An older agent can flag NodeAddr even with a valid Raft endpoint.
@@ -584,6 +605,9 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 	dataPathSeen := map[string]string{}
 	var initRequest docker.SwarmActionRequest
 	var initCount, removed int
+	repairOnly := (workerState == "ready" || scenario.previousRebuild) && !scenario.healthy
+	repairIssued := false
+	var actions []docker.SwarmActionRequest
 	var wg sync.WaitGroup
 	agentCtx, stopAgents := context.WithCancel(ctx)
 	defer wg.Wait()
@@ -592,6 +616,9 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 	connectNode := func(swarmID, hostname, pubIP, privIP string, isMgr bool) {
 		headers := http.Header{}
 		headers.Set(hub.HeaderAgentCapabilities, strings.Join(hub.AgentCapabilities(), ","))
+		if scenario.oldAgent && isMgr {
+			headers.Set(hub.HeaderAgentCapabilities, strings.Join([]string{hub.MsgSwarmAction, hub.MsgSwarmInspect, hub.MsgWireGuardMesh}, ","))
+		}
 		headers.Set(hub.HeaderAgentVersion, "0.5.0")
 		id := mgrNode.ID
 		if !isMgr {
@@ -621,6 +648,10 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 					mu.Lock()
 					cp := sw
 					cp.SwarmNodes = append([]docker.SwarmNodeInfo(nil), sw.SwarmNodes...)
+					if repairIssued && scenario.previousRebuild {
+						// The first inspect still reports both workers as down.
+						sw.SwarmNodes[1].State, sw.SwarmNodes[2].State = "ready", "ready"
+					}
 					mu.Unlock()
 					data = cp
 				case hub.MsgWireGuardMesh:
@@ -633,6 +664,16 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 					savedReq := wgApplied[hostname]
 					mu.Unlock()
 					var peers []docker.WireGuardPeerStatus
+					if repairOnly && req.Action == "status" {
+						ips := map[string]string{"q1qex68wgmbc": "10.200.0.1", "cleuaozytflv": "10.200.0.2", "w73omnqqx4hr": "10.200.0.3"}
+						savedReq.AddressCIDR = ips[swarmID] + "/24"
+						for _, ip := range req.VerifyPeers {
+							if scenario.missingPeer && isMgr {
+								ip = "10.200.0.2" // Duplicate replies must not count for the missing .3 peer.
+							}
+							peers = append(peers, docker.WireGuardPeerStatus{PeerIP: ip, PingOK: true})
+						}
+					}
 					for _, p := range savedReq.Peers {
 						pip := strings.TrimSuffix(p.AllowedIPs, "/32")
 						peers = append(peers, docker.WireGuardPeerStatus{
@@ -662,7 +703,13 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 					var req docker.SwarmActionRequest
 					_ = json.Unmarshal(env.Payload, &req)
 					mu.Lock()
+					actions = append(actions, req)
 					switch req.Action {
+					case docker.RepairManagerAction:
+						if isMgr && !scenario.keepLoopback {
+							sw.SwarmNodes[0].ManagerAddr = req.AdvertiseAddr + ":2377"
+							repairIssued = true
+						}
 					case "init":
 						initRequest = req
 						initCount++
@@ -783,10 +830,35 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 
 	// 3. Apply WireGuard repair and verify the manager before rejoining any workers.
 	body := `{"interface_name":"tpwg0","subnet_cidr":"10.200.0.0/24","listen_port":51820,"mtu":1420,"auto_switch_swarm":true}`
+	if repairOnly {
+		if plan.ManagerRepair == nil || plan.ManagerRepair.TargetIP != "10.200.0.1" || plan.ManagerRepair.From != "127.0.0.1:2377" ||
+			(plan.ManagerRepair.BlockedReason != "") != scenario.oldAgent {
+			t.Fatalf("unexpected address repair preview: %+v", plan.ManagerRepair)
+		}
+		raw, _ := json.Marshal(map[string]any{"manager_repair": plan.ManagerRepair})
+		for _, invalid := range []string{body, strings.Replace(string(raw), "10.200.0.1", "10.200.0.3", 1)} {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/apply", strings.NewReader(invalid))
+			req.Header.Set("Authorization", "Bearer "+owner)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("stale or unconfirmed plan should be blocked, got %d %s", rec.Code, rec.Body.String())
+			}
+		}
+		body = string(raw)
+	} else if plan.ManagerRepair != nil {
+		t.Fatalf("unexpected address-only repair: %+v", plan.ManagerRepair)
+	}
 	applyReq := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/"+mgrNode.ID+"/swarm/wireguard/apply", strings.NewReader(body))
 	applyReq.Header.Set("Authorization", "Bearer "+owner)
 	applyRec := httptest.NewRecorder()
 	router.ServeHTTP(applyRec, applyReq)
+	if scenario.oldAgent {
+		if applyRec.Code != http.StatusConflict || !strings.Contains(applyRec.Body.String(), "Agent") {
+			t.Fatalf("old manager must be blocked: %s", applyRec.Body.String())
+		}
+		return
+	}
 	if applyRec.Code != http.StatusAccepted {
 		t.Fatalf("apply repair failed (%d): %s", applyRec.Code, applyRec.Body.String())
 	}
@@ -812,6 +884,35 @@ func testWireGuardManagerRepair(t *testing.T, scenario managerRepairScenario) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	if repairOnly {
+		if len(wgApplied) != 0 || job.SwarmSwitchJob != nil || initCount != 0 || removed != 0 {
+			t.Fatalf("address-only repair must not redeploy, rebuild, or remove nodes: %+v", actions)
+		}
+		if scenario.missingPeer {
+			if job.Status != "partial" || job.TunnelVerified || len(actions) != 0 {
+				t.Fatalf("missing mesh peer must block repair: %+v", job)
+			}
+			return
+		}
+		want := docker.SwarmActionRequest{Action: docker.RepairManagerAction, SwarmNodeID: "q1qex68wgmbc",
+			SwarmClusterID: "cluster-reboot", AdvertiseAddr: "10.200.0.1", WireGuardInterface: "tpwg0"}
+		actual, _ := json.Marshal(actions)
+		expected, _ := json.Marshal([]docker.SwarmActionRequest{want})
+		if !bytes.Equal(expected, actual) || !job.TunnelVerified || job.Swarm == nil {
+			t.Fatalf("unexpected repair actions: %s, error %q", actual, job.Error)
+		}
+		if scenario.keepLoopback {
+			if job.Status != "partial" || job.SwarmSwitched || !strings.Contains(job.Error, "127.0.0.1:2377") || !strings.Contains(job.Error, "10.200.0.1:2377") {
+				t.Fatalf("stale Raft endpoint after successful RPC: %+v", job)
+			}
+			return
+		}
+		if job.Status != "completed" || !job.SwarmSwitched || job.Swarm.SelfManagerAddr() != "10.200.0.1:2377" ||
+			job.Swarm.WireGuardMesh.NeedsRepair || !job.Swarm.WireGuardMesh.SwarmUsingWG || job.Swarm.SwarmNodes[1].ID != "cleuaozytflv" {
+			t.Fatalf("expected restored manager and unchanged workers: %+v", job)
+		}
+		return
+	}
 	if scenario.healthy {
 		if initCount != 0 || len(dataPathSeen) != 0 || removed != 0 || job.Status != "completed" || !job.SwarmSwitched || job.SwarmSwitchJob != nil {
 			t.Fatalf("healthy cluster should skip rebuild and rejoin, got job=%+v", job)

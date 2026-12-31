@@ -578,6 +578,13 @@ export interface WireGuardMeshPlan {
   swarm_using_wg: boolean
   needs_repair?: boolean
   repair_reason?: string
+  manager_repair?: {
+    cluster_id: string
+    node_id: string
+    from: string
+    target_ip: string
+    blocked_reason?: string
+  }
   current_swarm_mode: string
   interface_name: string
   subnet_cidr: string
@@ -1146,6 +1153,55 @@ export interface BackupRecord {
   finished_at: number
 }
 
+export interface PlatformBackupPolicy {
+  enabled: boolean
+  storage_id: string
+  interval_hours: number
+  retention_count: number
+  include_certs: boolean
+  last_run_at: number
+  last_status: string
+  last_error?: string
+}
+
+export interface PlatformBackupRecord {
+  id: string
+  trigger_type: 'manual' | 'scheduled' | 'pre_restore' | string
+  storage_id: string
+  storage_name?: string
+  filename: string
+  local_path: string
+  remote_key: string
+  size_bytes: number
+  db_dialect: string
+  includes_certs: boolean
+  note?: string
+  status: string
+  error_msg?: string
+  created_at: number
+  finished_at: number
+}
+
+export interface PlatformBackupOverview {
+  policy: PlatformBackupPolicy
+  records: PlatformBackupRecord[]
+  running: boolean
+  next_run_at: number
+  db_dialect: string
+  db_size_bytes: number
+}
+
+export interface PlatformRestoreResult {
+  pre_backup_id?: string
+  pre_backup_filename?: string
+  restored_db: boolean
+  restored_secret_key: boolean
+  restored_stacks: number
+  restored_certs: number
+  requires_restart: boolean
+  message: string
+}
+
 export interface AppTemplate {
   id: string
   name: string
@@ -1480,6 +1536,41 @@ export const api = {
   restoreBackup: (recordId: string) =>
     request<{ status: string }>(`/api/v1/backups/records/${recordId}/restore`, { method: 'POST' }),
 
+  // Control Plane Data Backups
+  getPlatformBackups: () => request<PlatformBackupOverview>('/api/v1/system/backups'),
+  updatePlatformBackupPolicy: (body: Partial<PlatformBackupPolicy>) =>
+    request<PlatformBackupPolicy>('/api/v1/system/backups/policy', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  runPlatformBackupNow: (body?: { storage_id?: string; include_certs?: boolean; note?: string }) =>
+    request<PlatformBackupRecord>('/api/v1/system/backups/run', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  deletePlatformBackup: (id: string) =>
+    request<{ status: string }>(`/api/v1/system/backups/${id}`, { method: 'DELETE' }),
+  restorePlatformBackup: (id: string) =>
+    request<PlatformRestoreResult>(`/api/v1/system/backups/${id}/restore`, { method: 'POST' }),
+  restorePlatformBackupUpload: async (file: File): Promise<PlatformRestoreResult> => {
+    const form = new FormData()
+    form.append('file', file)
+    const res = await fetch('/api/v1/system/backups/restore-upload', {
+      method: 'POST',
+      credentials: 'include',
+      body: form,
+    })
+    if (!res.ok) {
+      let msg = res.statusText
+      try {
+        const data = await res.json()
+        if (data?.error) msg = data.error
+      } catch {}
+      throw new Error(msg || 'Upload restore failed')
+    }
+    return (await res.json()) as PlatformRestoreResult
+  },
+
   // Overview
   overview: () => request<OverviewResponse>('/api/v1/overview'),
 
@@ -1592,6 +1683,7 @@ export const api = {
       listen_port?: number
       mtu?: number
       auto_switch_swarm?: boolean
+      manager_repair?: WireGuardMeshPlan['manager_repair']
       endpoint_ips?: Record<string, string>
       mesh_ips?: Record<string, string>
     },

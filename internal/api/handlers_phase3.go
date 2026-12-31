@@ -1,12 +1,9 @@
 package api
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -741,62 +738,14 @@ func (s *Server) handleDownloadPlatformSnapshot(w http.ResponseWriter, r *http.R
 	defer os.RemoveAll(tmpDir)
 
 	filename := fmt.Sprintf("tinypass-platform-backup-%s.tar.gz", time.Now().UTC().Format("20060102-150405"))
+	archivePath := filepath.Join(tmpDir, filename)
+	if _, err := s.backup.CreatePlatformArchive(r.Context(), archivePath, s.version, s.cfg.DBDSN, true); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-
-	gz := gzip.NewWriter(w)
-	defer gz.Close()
-	tw := tar.NewWriter(gz)
-	defer tw.Close()
-
-	// 1. Consistent hot SQLite snapshot
-	if s.store.Dialect() == store.DialectSQLite {
-		snapDB := filepath.Join(tmpDir, "tinypass.db")
-		if err := s.store.SnapshotSQLite(r.Context(), snapDB); err == nil {
-			_ = addFileToTar(tw, snapDB, "tinypass.db")
-		}
-	}
-
-	// 2. Include secret key & Compose stacks for one-step server migration
-	secretPath := filepath.Join(s.cfg.DataDir, ".secret_key")
-	if _, err := os.Stat(secretPath); err == nil {
-		_ = addFileToTar(tw, secretPath, ".secret_key")
-	}
-
-	stacksDir := filepath.Join(s.cfg.DataDir, "stacks")
-	_ = filepath.Walk(stacksDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil || info == nil || info.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(s.cfg.DataDir, path)
-		if err != nil {
-			return nil
-		}
-		return addFileToTar(tw, path, filepath.ToSlash(rel))
-	})
-
+	_ = backup.CopyToWriter(archivePath, w)
 	s.audit(r, "system.snapshot.download", "system", "global", map[string]any{"filename": filename})
-}
-
-func addFileToTar(tw *tar.Writer, srcPath, tarName string) error {
-	f, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	hdr := &tar.Header{
-		Name:    tarName,
-		Size:    st.Size(),
-		Mode:    0o600,
-		ModTime: st.ModTime(),
-	}
-	if err := tw.WriteHeader(hdr); err != nil {
-		return err
-	}
-	_, err = io.Copy(tw, f)
-	return err
 }

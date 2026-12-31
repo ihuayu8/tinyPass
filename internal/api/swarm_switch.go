@@ -465,7 +465,20 @@ func (s *Server) handleSwitchSwarmNetworkMode(w http.ResponseWriter, r *http.Req
 		})
 	}
 
+	// Serialize registration with WireGuard jobs. Always take the mesh lock first.
+	s.wgMeshes.mu.RLock()
+	if s.wgMeshes.busyLocked(nodeID) {
+		s.wgMeshes.mu.RUnlock()
+		writeErr(w, http.StatusConflict, "该集群正在组网或修复 Manager，暂时无法切换 Swarm 网络")
+		return
+	}
 	s.swarmSwitches.mu.Lock()
+	if active := s.swarmSwitches.jobs[s.swarmSwitches.latestByCl[nodeID]]; active != nil && active.Status == "running" {
+		s.swarmSwitches.mu.Unlock()
+		s.wgMeshes.mu.RUnlock()
+		writeErr(w, http.StatusConflict, "该集群已有 Swarm 网络切换任务在运行")
+		return
+	}
 	s.swarmSwitches.jobs[job.ID] = job
 	s.swarmSwitches.latestByCl[nodeID] = job.ID
 	if len(s.swarmSwitches.jobs) > 16 {
@@ -480,6 +493,7 @@ func (s *Server) handleSwitchSwarmNetworkMode(w http.ResponseWriter, r *http.Req
 	}
 	snap := s.swarmSwitches.cloneJob(job)
 	s.swarmSwitches.mu.Unlock()
+	s.wgMeshes.mu.RUnlock()
 
 	s.audit(r, "swarm.switch_mode", "node", nodeID, map[string]any{
 		"name":         node.Name,

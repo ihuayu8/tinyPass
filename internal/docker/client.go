@@ -217,6 +217,7 @@ func (c *Client) ListContainers(ctx context.Context, all bool) ([]ContainerSumma
 
 type ContainerInspect struct {
 	ID           string `json:"Id"`
+	Image        string `json:"Image"`
 	Name         string `json:"Name"`
 	RestartCount int    `json:"RestartCount"`
 	State        struct {

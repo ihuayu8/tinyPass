@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -261,7 +262,92 @@ func (s *Store) SnapshotSQLite(ctx context.Context, dstPath string) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", dstPath))
+	escaped := strings.ReplaceAll(dstPath, "'", "''")
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
+	return err
+}
+
+// SQLitePath returns the underlying SQLite file path (empty when using PostgreSQL).
+func (s *Store) SQLitePath() string {
+	return s.sqlitePath
+}
+
+// ---- Platform (Control Plane) Backups ----
+
+func (s *Store) CreatePlatformBackup(ctx context.Context, rec *PlatformBackupRecord) error {
+	if rec.ID == "" {
+		rec.ID = NewID()
+	}
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = time.Now().Unix()
+	}
+	if rec.TriggerType == "" {
+		rec.TriggerType = "manual"
+	}
+	_, err := s.exec(ctx,
+		`INSERT INTO platform_backups (
+			id, trigger_type, storage_id, storage_name, filename, local_path, remote_key,
+			size_bytes, db_dialect, includes_certs, note, status, error_msg, created_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.TriggerType, rec.StorageID, rec.StorageName, rec.Filename, rec.LocalPath, rec.RemoteKey,
+		rec.SizeBytes, rec.DBDialect, rec.IncludesCerts, rec.Note, rec.Status, rec.ErrorMsg, rec.CreatedAt, rec.FinishedAt,
+	)
+	return err
+}
+
+func (s *Store) UpdatePlatformBackup(ctx context.Context, id, status, remoteKey string, size int64, errMsg string, finishedAt int64) error {
+	_, err := s.exec(ctx,
+		`UPDATE platform_backups SET status = ?, remote_key = ?, size_bytes = ?, error_msg = ?, finished_at = ? WHERE id = ?`,
+		status, remoteKey, size, errMsg, finishedAt, id,
+	)
+	return err
+}
+
+func (s *Store) GetPlatformBackupByID(ctx context.Context, id string) (*PlatformBackupRecord, error) {
+	var r PlatformBackupRecord
+	err := s.queryRow(ctx,
+		`SELECT id, trigger_type, storage_id, storage_name, filename, local_path, remote_key,
+		        size_bytes, db_dialect, includes_certs, note, status, error_msg, created_at, finished_at
+		   FROM platform_backups WHERE id = ?`, id,
+	).Scan(
+		&r.ID, &r.TriggerType, &r.StorageID, &r.StorageName, &r.Filename, &r.LocalPath, &r.RemoteKey,
+		&r.SizeBytes, &r.DBDialect, &r.IncludesCerts, &r.Note, &r.Status, &r.ErrorMsg, &r.CreatedAt, &r.FinishedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &r, err
+}
+
+func (s *Store) ListPlatformBackups(ctx context.Context, limit int) ([]PlatformBackupRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.query(ctx,
+		`SELECT id, trigger_type, storage_id, storage_name, filename, local_path, remote_key,
+		        size_bytes, db_dialect, includes_certs, note, status, error_msg, created_at, finished_at
+		   FROM platform_backups ORDER BY created_at DESC LIMIT ?`, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]PlatformBackupRecord, 0)
+	for rows.Next() {
+		var r PlatformBackupRecord
+		if err := rows.Scan(
+			&r.ID, &r.TriggerType, &r.StorageID, &r.StorageName, &r.Filename, &r.LocalPath, &r.RemoteKey,
+			&r.SizeBytes, &r.DBDialect, &r.IncludesCerts, &r.Note, &r.Status, &r.ErrorMsg, &r.CreatedAt, &r.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeletePlatformBackup(ctx context.Context, id string) error {
+	_, err := s.exec(ctx, `DELETE FROM platform_backups WHERE id = ?`, id)
 	return err
 }
 

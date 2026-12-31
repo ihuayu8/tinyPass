@@ -133,7 +133,12 @@ const ACTION_CATALOG: Record<string, ActionMeta> = {
   'mcp.settings.update': { zh: '更新 MCP 设置', en: 'Update MCP Settings', tone: 'warning' },
   'ai.config.update': { zh: '更新 AI 助手配置', en: 'Update AI Config', tone: 'warning' },
   'system.settings.update': { zh: '修改系统设置', en: 'Update System Settings', tone: 'warning' },
-  'system.snapshot.download': { zh: '下载平台快照', en: 'Download Snapshot', tone: 'warning' },
+  'system.snapshot.download': { zh: '导出控制面快照', en: 'Download Snapshot', tone: 'warning' },
+  'platform_backup.policy.update': { zh: '更新控制面备份策略', en: 'Update Platform Backup Policy', tone: 'info' },
+  'platform_backup.run': { zh: '执行控制面数据备份', en: 'Run Platform Backup', tone: 'success' },
+  'platform_backup.download': { zh: '下载控制面备份', en: 'Download Platform Backup', tone: 'warning' },
+  'platform_backup.delete': { zh: '删除控制面备份', en: 'Delete Platform Backup', tone: 'destructive' },
+  'platform_backup.restore': { zh: '恢复控制面数据', en: 'Restore Platform Backup', tone: 'warning' },
   'audit.export': { zh: '导出审计日志', en: 'Export Audit Logs', tone: 'info' },
   'audit.prune': { zh: '清理历史审计日志', en: 'Prune Audit Logs', tone: 'destructive' },
 }

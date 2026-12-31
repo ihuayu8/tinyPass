@@ -1235,6 +1235,14 @@ func (h *Hub) ExecuteNodeSwarmAction(ctx context.Context, nodeID string, req doc
 
 // SupportsSwarmRejoin reports whether the connected node agent supports atomic Swarm rejoin.
 func (h *Hub) SupportsSwarmRejoin(nodeID string) bool {
+	return h.hasNodeCapability(nodeID, CapSwarmRejoin)
+}
+
+func (h *Hub) SupportsManagerRepair(nodeID string) bool {
+	return h.hasNodeCapability(nodeID, CapRepairManager)
+}
+
+func (h *Hub) hasNodeCapability(nodeID, capability string) bool {
 	if nodeID == "" || nodeID == h.localNodeID {
 		return true
 	}
@@ -1246,23 +1254,12 @@ func (h *Hub) SupportsSwarmRejoin(nodeID string) bool {
 	}
 	ac.metaMu.RLock()
 	defer ac.metaMu.RUnlock()
-	return ac.hasCapabilities && ac.capabilities[CapSwarmRejoin]
+	return ac.hasCapabilities && ac.capabilities[capability]
 }
 
 // SupportsWireGuardMesh reports whether the connected node agent supports automated WireGuard mesh management.
 func (h *Hub) SupportsWireGuardMesh(nodeID string) bool {
-	if nodeID == "" || nodeID == h.localNodeID {
-		return true
-	}
-	h.mu.RLock()
-	ac, ok := h.agents[nodeID]
-	h.mu.RUnlock()
-	if !ok {
-		return false
-	}
-	ac.metaMu.RLock()
-	defer ac.metaMu.RUnlock()
-	return ac.hasCapabilities && ac.capabilities[MsgWireGuardMesh]
+	return h.hasNodeCapability(nodeID, MsgWireGuardMesh)
 }
 
 // ManageNodeWireGuard configures, queries, or tears down the WireGuard mesh container on a local or remote node.

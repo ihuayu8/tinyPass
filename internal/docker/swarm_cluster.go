@@ -79,19 +79,21 @@ type SwarmClusterInfo struct {
 
 // SwarmActionRequest describes a Swarm cluster or member-node management operation.
 type SwarmActionRequest struct {
-	Action          string            `json:"action"` // init | join | rejoin | leave | update_node | remove_node
-	AdvertiseAddr   string            `json:"advertise_addr,omitempty"`
-	ListenAddr      string            `json:"listen_addr,omitempty"`
-	DataPathAddr    string            `json:"data_path_addr,omitempty"`
-	RemoteAddrs     []string          `json:"remote_addrs,omitempty"`
-	JoinToken       string            `json:"join_token,omitempty"`
-	Force           bool              `json:"force,omitempty"`
-	ForceNewCluster bool              `json:"force_new_cluster,omitempty"`
-	SwarmNodeID     string            `json:"swarm_node_id,omitempty"`
-	Role            string            `json:"role,omitempty"`         // manager | worker
-	Availability    string            `json:"availability,omitempty"` // active | pause | drain
-	Labels          map[string]string `json:"labels,omitempty"`
-	UpdateLabels    bool              `json:"update_labels,omitempty"`
+	Action             string            `json:"action"` // init | join | rejoin | leave | update_node | remove_node
+	AdvertiseAddr      string            `json:"advertise_addr,omitempty"`
+	ListenAddr         string            `json:"listen_addr,omitempty"`
+	DataPathAddr       string            `json:"data_path_addr,omitempty"`
+	RemoteAddrs        []string          `json:"remote_addrs,omitempty"`
+	JoinToken          string            `json:"join_token,omitempty"`
+	Force              bool              `json:"force,omitempty"`
+	ForceNewCluster    bool              `json:"force_new_cluster,omitempty"`
+	SwarmNodeID        string            `json:"swarm_node_id,omitempty"`
+	SwarmClusterID     string            `json:"swarm_cluster_id,omitempty"`
+	WireGuardInterface string            `json:"wireguard_interface,omitempty"`
+	Role               string            `json:"role,omitempty"`         // manager | worker
+	Availability       string            `json:"availability,omitempty"` // active | pause | drain
+	Labels             map[string]string `json:"labels,omitempty"`
+	UpdateLabels       bool              `json:"update_labels,omitempty"`
 }
 
 // InspectSwarmCluster queries Docker Engine for Swarm cluster status, join tokens, and member nodes.
@@ -627,6 +629,8 @@ func (c *Client) RemoveSwarmNode(ctx context.Context, nodeID string, force bool)
 // ExecuteSwarmAction dispatches a Swarm cluster or member-node management command.
 func (e *Executor) ExecuteSwarmAction(ctx context.Context, req SwarmActionRequest) error {
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case RepairManagerAction:
+		return e.client.repairManagerAddress(ctx, req)
 	case "init":
 		return e.client.InitSwarmWithDataPath(ctx, req.AdvertiseAddr, req.ListenAddr, req.DataPathAddr, req.ForceNewCluster)
 	case "join":

@@ -538,6 +538,35 @@ type BackupRecord struct {
 	FinishedAt int64  `json:"finished_at"`
 }
 
+type PlatformBackupPolicy struct {
+	Enabled        bool   `json:"enabled"`
+	StorageID      string `json:"storage_id"`
+	IntervalHours  int    `json:"interval_hours"`
+	RetentionCount int    `json:"retention_count"`
+	IncludeCerts   bool   `json:"include_certs"`
+	LastRunAt      int64  `json:"last_run_at"`
+	LastStatus     string `json:"last_status"`
+	LastError      string `json:"last_error,omitempty"`
+}
+
+type PlatformBackupRecord struct {
+	ID            string `json:"id"`
+	TriggerType   string `json:"trigger_type"` // manual | scheduled | pre_restore
+	StorageID     string `json:"storage_id"`
+	StorageName   string `json:"storage_name,omitempty"`
+	Filename      string `json:"filename"`
+	LocalPath     string `json:"local_path"`
+	RemoteKey     string `json:"remote_key"`
+	SizeBytes     int64  `json:"size_bytes"`
+	DBDialect     string `json:"db_dialect"`
+	IncludesCerts bool   `json:"includes_certs"`
+	Note          string `json:"note,omitempty"`
+	Status        string `json:"status"` // running | success | failed
+	ErrorMsg      string `json:"error_msg,omitempty"`
+	CreatedAt     int64  `json:"created_at"`
+	FinishedAt    int64  `json:"finished_at"`
+}
+
 type AISession struct {
 	ID           string `json:"id"`
 	UserID       string `json:"-"`

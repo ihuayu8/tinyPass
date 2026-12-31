@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Cloud, Copy, Download, Globe, HardDrive, Lock, Plus, Save, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
-import { api, type BackupStorage, type SystemSettings, type User } from '@/lib/api'
+import { Clock, Cloud, Copy, Database, Download, Globe, HardDrive, Loader2, Lock, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react'
+import { api, type BackupStorage, type PlatformBackupOverview, type PlatformBackupRecord, type PlatformRestoreResult, type SystemSettings, type User } from '@/lib/api'
+import { formatBytes, formatDateTime } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label } from '@/components/ui/primitives'
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch } from '@/components/ui/primitives'
 import { MCPAISettingsTab } from '@/components/MCPAISettingsTab'
 import {
   Dialog,
@@ -66,11 +67,29 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
   const [totpURI, setTotpURI] = useState('')
   const [totpCode, setTotpCode] = useState('')
 
+  // Control-plane data backup state
+  const [cpBackup, setCpBackup] = useState<PlatformBackupOverview | null>(null)
+  const [cpRunStorageId, setCpRunStorageId] = useState('__local__')
+  const [cpRunIncludeCerts, setCpRunIncludeCerts] = useState(true)
+  const [cpRunNote, setCpRunNote] = useState('')
+  const [cpRunning, setCpRunning] = useState(false)
+  const [cpPolEnabled, setCpPolEnabled] = useState(false)
+  const [cpPolStorageId, setCpPolStorageId] = useState('__local__')
+  const [cpPolInterval, setCpPolInterval] = useState('24')
+  const [cpPolRetention, setCpPolRetention] = useState('7')
+  const [cpPolIncludeCerts, setCpPolIncludeCerts] = useState(true)
+  const [cpSavingPolicy, setCpSavingPolicy] = useState(false)
+  const [cpRestoringId, setCpRestoringId] = useState('')
+  const [cpUploadingRestore, setCpUploadingRestore] = useState(false)
+  const [cpRestoreResult, setCpRestoreResult] = useState<PlatformRestoreResult | null>(null)
+  const restoreUploadRef = useRef<HTMLInputElement>(null)
+
   const load = async () => {
     try {
-      const [s, stList] = await Promise.all([
+      const [s, stList, cpData] = await Promise.all([
         api.getSystemSettings().catch(() => null),
         api.listBackupStorages().catch(() => []),
+        api.getPlatformBackups().catch(() => null),
       ])
       if (s) {
         setSys(s)
@@ -80,6 +99,15 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
         setAuditRetentionDays(String(s.audit_retention_days ?? 90))
       }
       setStorages(stList)
+      if (cpData) {
+        setCpBackup(cpData)
+        setCpPolEnabled(cpData.policy.enabled)
+        setCpPolStorageId(cpData.policy.storage_id || '__local__')
+        setCpPolInterval(String(cpData.policy.interval_hours || 24))
+        setCpPolRetention(String(cpData.policy.retention_count || 7))
+        setCpPolIncludeCerts(cpData.policy.include_certs ?? true)
+        setCpRunStorageId((prev) => (prev === '__local__' && cpData.policy.storage_id ? cpData.policy.storage_id : prev))
+      }
     } catch {}
   }
 
@@ -221,6 +249,112 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
     }
   }
 
+  const handleRunPlatformBackup = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setCpRunning(true)
+    try {
+      const rec = await api.runPlatformBackupNow({
+        storage_id: cpRunStorageId === '__local__' ? '' : cpRunStorageId,
+        include_certs: cpRunIncludeCerts,
+        note: cpRunNote.trim(),
+      })
+      toast.success(
+        rec.remote_key
+          ? lang === 'zh'
+            ? `控制面数据备份完成并已上传至 S3 (${formatBytes(rec.size_bytes)})`
+            : `Control-plane backup uploaded to S3 (${formatBytes(rec.size_bytes)})`
+          : lang === 'zh'
+            ? `控制面数据备份完成 (${formatBytes(rec.size_bytes)})`
+            : `Control-plane backup created (${formatBytes(rec.size_bytes)})`,
+      )
+      setCpRunNote('')
+      await load()
+    } catch (err: any) {
+      toast.error(err?.message || (lang === 'zh' ? '控制面备份失败' : 'Control-plane backup failed'))
+      await load()
+    } finally {
+      setCpRunning(false)
+    }
+  }
+
+  const handleSavePlatformPolicy = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setCpSavingPolicy(true)
+    try {
+      await api.updatePlatformBackupPolicy({
+        enabled: cpPolEnabled,
+        storage_id: cpPolStorageId === '__local__' ? '' : cpPolStorageId,
+        interval_hours: Math.max(1, Number(cpPolInterval) || 24),
+        retention_count: Math.max(1, Number(cpPolRetention) || 7),
+        include_certs: cpPolIncludeCerts,
+      })
+      toast.success(lang === 'zh' ? '控制面定时备份策略已保存' : 'Control-plane backup policy saved')
+      await load()
+    } catch (err: any) {
+      toast.error(err?.message || 'Save failed')
+    } finally {
+      setCpSavingPolicy(false)
+    }
+  }
+
+  const handleDeletePlatformBackup = async (rec: PlatformBackupRecord) => {
+    if (!window.confirm(lang === 'zh' ? `确认删除控制面备份快照「${rec.filename}」？（将同步删除本地及 S3 副本）` : `Delete snapshot "${rec.filename}"?`)) return
+    try {
+      await api.deletePlatformBackup(rec.id)
+      toast.success(lang === 'zh' ? '备份快照已删除' : 'Backup deleted')
+      await load()
+    } catch (err: any) {
+      toast.error(err?.message || 'Delete failed')
+    }
+  }
+
+  const handleRestorePlatformBackup = async (rec: PlatformBackupRecord) => {
+    if (
+      !window.confirm(
+        lang === 'zh'
+          ? `确认从快照「${rec.filename}」恢复控制面数据？\n系统会先自动创建一份当前状态的应急备份，恢复文件落盘后需重启 tinyPass 控制面生效。`
+          : `Restore control plane from "${rec.filename}"? A pre-restore safety snapshot will be created automatically.`,
+      )
+    )
+      return
+    setCpRestoringId(rec.id)
+    try {
+      const res = await api.restorePlatformBackup(rec.id)
+      setCpRestoreResult(res)
+      toast.success(res.message)
+      await load()
+    } catch (err: any) {
+      toast.error(err?.message || 'Restore failed')
+    } finally {
+      setCpRestoringId('')
+    }
+  }
+
+  const handleUploadRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (
+      !window.confirm(
+        lang === 'zh'
+          ? `确认上传并从「${file.name}」恢复控制面数据？恢复前将自动保存一份当前状态应急快照。`
+          : `Upload and restore control plane from "${file.name}"?`,
+      )
+    )
+      return
+    setCpUploadingRestore(true)
+    try {
+      const res = await api.restorePlatformBackupUpload(file)
+      setCpRestoreResult(res)
+      toast.success(res.message)
+      await load()
+    } catch (err: any) {
+      toast.error(err?.message || 'Upload restore failed')
+    } finally {
+      setCpUploadingRestore(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div>
@@ -247,7 +381,7 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
             <ShieldCheck className="h-3.5 w-3.5" /> {lang === 'zh' ? '2FA 安全认证' : '2FA Security'}
           </TabsTrigger>
           <TabsTrigger value="snapshot">
-            <HardDrive className="h-3.5 w-3.5" /> {lang === 'zh' ? '平台自备份迁移' : 'Platform Backup'}
+            <HardDrive className="h-3.5 w-3.5" /> {lang === 'zh' ? '控制面数据备份' : 'Control Plane Backups'}
           </TabsTrigger>
         </TabsList>
 
@@ -480,6 +614,11 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
                     <div className="space-y-1">
                       <Label>Endpoint URL</Label>
                       <Input className="font-mono" placeholder="https://<account>.r2.cloudflarestorage.com" value={s3Endpoint} onChange={(e) => setS3Endpoint(e.target.value)} required />
+                      <p className="text-[10px] text-muted-foreground">
+                        {lang === 'zh'
+                          ? '支持 Cloudflare R2、MinIO、RustFS、AWS S3、阿里云 OSS（oss-cn-xxx.aliyuncs.com）、腾讯云 COS（cos.ap-xxx.myqcloud.com）；点击测试连通性将同时验证读取与 PUT 写入。'
+                          : 'Supports Cloudflare R2, MinIO, AWS S3, Aliyun OSS, Tencent COS. Test checks both read and PUT write.'}
+                      </p>
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       <div className="space-y-1">
@@ -623,27 +762,334 @@ export function SettingsPage({ user, onUserUpdate }: { user: User; onUserUpdate:
           </Card>
         </TabsContent>
 
-        <TabsContent value="snapshot">
-          <Card className="max-w-xl">
-            <CardHeader>
-              <CardTitle>{lang === 'zh' ? '平台完整配置与状态一键导出' : 'Platform Self-Backup & Migration Snapshot'}</CardTitle>
-              <CardDescription>
-                {lang === 'zh'
-                  ? '打包 SQLite 一致性在线热快照（VACUUM INTO）、加密主密钥及所有 Compose 编排文件为 .tar.gz，换机解压即可分钟级恢复控制平面。'
-                  : 'Downloads a consistent hot SQLite snapshot, master secret key, and all Compose stacks as a single .tar.gz archive.'}
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-400">
-                {lang === 'zh'
-                  ? '安全提示：该快照包含主加密密钥与数据库配置，请妥善保存在离线或加密存储中（仅超级管理员 Owner 可下载）。'
-                  : 'Security note: Archive contains master encryption key and database state. Owner permission required.'}
+        <TabsContent value="snapshot" className="space-y-4">
+          {/* Overview KPI Cards */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <Card>
+              <CardContent className="pt-4 font-mono">
+                <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '控制面数据库' : 'Control Plane DB'}</div>
+                <div className="mt-1 text-sm font-semibold">
+                  {cpBackup?.db_dialect || sys?.db_dialect || 'sqlite'}
+                  {cpBackup?.db_size_bytes ? ` · ${formatBytes(cpBackup.db_size_bytes)}` : ''}
+                </div>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardContent className="pt-4 font-mono">
+                <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '定时自动备份' : 'Scheduled Backup'}</div>
+                <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold">
+                  <Badge variant={cpBackup?.policy.enabled ? 'success' : 'secondary'} className="text-[10px]">
+                    {cpBackup?.policy.enabled ? (lang === 'zh' ? '已启用' : 'Enabled') : (lang === 'zh' ? '未开启' : 'Off')}
+                  </Badge>
+                  {cpBackup?.policy.enabled && (
+                    <span className="text-xs text-muted-foreground">每 {cpBackup.policy.interval_hours}h</span>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardContent className="pt-4 font-mono">
+                <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '最近一次备份' : 'Last Backup'}</div>
+                <div className="mt-1 text-xs font-semibold truncate">
+                  {cpBackup?.policy.last_run_at ? formatDateTime(cpBackup.policy.last_run_at, lang) : (lang === 'zh' ? '暂无记录' : 'Never')}
+                </div>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardContent className="pt-4 font-mono">
+                <div className="text-[10px] text-muted-foreground uppercase">{lang === 'zh' ? '历史快照数' : 'Snapshots'}</div>
+                <div className="mt-1 text-sm font-semibold text-sky-400">
+                  {cpBackup?.records.length ?? 0}
+                  {cpBackup?.records.some((r) => !!r.remote_key) && (
+                    <span className="ml-1.5 text-[11px] text-emerald-400">
+                      ({cpBackup.records.filter((r) => !!r.remote_key).length} S3)
+                    </span>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+
+          {cpRestoreResult && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3.5 text-xs space-y-1.5">
+              <div className="font-semibold text-emerald-400">{cpRestoreResult.message}</div>
+              <div className="font-mono text-[11px] text-muted-foreground flex flex-wrap gap-3">
+                {cpRestoreResult.restored_db && <span>DB: 已暂存待切换</span>}
+                {cpRestoreResult.restored_secret_key && <span>密钥: 已暂存待切换</span>}
+                <span>Stacks: {cpRestoreResult.restored_stacks} 个文件</span>
+                <span>Certs: {cpRestoreResult.restored_certs} 个文件</span>
+                {cpRestoreResult.pre_backup_filename && <span>应急快照: {cpRestoreResult.pre_backup_filename}</span>}
               </div>
-              <Button asChild size="sm">
-                <a href="/api/v1/system/backup/download" download>
-                  <Download className="h-3.5 w-3.5" /> {lang === 'zh' ? '下载控制平面完整快照 (.tar.gz)' : 'Download Platform Snapshot (.tar.gz)'}
-                </a>
-              </Button>
+              {cpRestoreResult.requires_restart && (
+                <div className="text-[11px] text-amber-400">
+                  {lang === 'zh'
+                    ? '请在宿主机执行 docker restart tinypass 重启控制面容器，启动时将自动完成数据库与加密主密钥的原子切换。'
+                    : 'Run `docker restart tinypass` on the control plane host to atomically apply the restored database and secret key.'}
+                </div>
+              )}
+            </div>
+          )}
+
+          {user.global_role !== 'owner' && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-400">
+              {lang === 'zh'
+                ? '安全提示：控制面快照包含主加密密钥与全量数据库配置，仅超级管理员 (Owner) 可执行备份、下载、修改策略及恢复操作。'
+                : 'Owner permission is required to run, download, configure, or restore control-plane backups.'}
+            </div>
+          )}
+
+          {/* Manual Backup + Scheduled Policy */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Database className="h-4 w-4 text-sky-400" />
+                  {lang === 'zh' ? '立即备份控制面数据' : 'Run Control-Plane Backup Now'}
+                </CardTitle>
+                <CardDescription>
+                  {lang === 'zh'
+                    ? '打包控制面 SQLite/PG 数据库热快照、AES 加密主密钥 (.secret_key)、Compose 编排目录与可选 HTTPS 证书。'
+                    : 'Archives hot database snapshot, master secret key, Compose stacks, and optional ACME certificates.'}
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={handleRunPlatformBackup} className="space-y-3.5">
+                  <div className="space-y-1.5">
+                    <Label>{lang === 'zh' ? '存储目标' : 'Destination'}</Label>
+                    <Select value={cpRunStorageId} onValueChange={setCpRunStorageId}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__local__">{lang === 'zh' ? '仅保存至控制面本地磁盘' : 'Local Control-Plane Disk Only'}</SelectItem>
+                        {storages.map((st) => (
+                          <SelectItem key={st.id} value={st.id}>
+                            S3 · {st.name} ({st.bucket})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{lang === 'zh' ? '快照备注（可选）' : 'Note (optional)'}</Label>
+                    <Input
+                      placeholder={lang === 'zh' ? '例如：升级前备份 / 迁移前全量快照' : 'e.g. Pre-upgrade snapshot'}
+                      value={cpRunNote}
+                      onChange={(e) => setCpRunNote(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                    <div className="text-xs">
+                      <div className="font-medium">{lang === 'zh' ? '包含 HTTPS / ACME 证书目录 (certs/)' : 'Include TLS Certificates (certs/)'}</div>
+                      <div className="text-[11px] text-muted-foreground">{lang === 'zh' ? '换机恢复时可避免重复触发 Let\'s Encrypt 频控' : 'Avoids Let\'s Encrypt rate limits on migration'}</div>
+                    </div>
+                    <Switch checked={cpRunIncludeCerts} onCheckedChange={setCpRunIncludeCerts} />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button type="submit" size="sm" disabled={cpRunning || user.global_role !== 'owner'}>
+                      {cpRunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <HardDrive className="h-3.5 w-3.5" />}
+                      {cpRunning ? (lang === 'zh' ? '正在备份...' : 'Backing up...') : (lang === 'zh' ? '立即备份并归档' : 'Create Backup Now')}
+                    </Button>
+                    <Button asChild size="sm" variant="outline">
+                      <a href="/api/v1/system/backup/download" download>
+                        <Download className="h-3.5 w-3.5" /> {lang === 'zh' ? '直接导出下载 (.tar.gz)' : 'Direct Export (.tar.gz)'}
+                      </a>
+                    </Button>
+                  </div>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-emerald-400" />
+                  {lang === 'zh' ? '定时自动备份策略' : 'Scheduled Auto-Backup Policy'}
+                </CardTitle>
+                <CardDescription>
+                  {lang === 'zh'
+                    ? '按周期自动备份控制面数据并自动轮转清理旧快照，推荐绑定外部 S3 存储实现异地容灾。'
+                    : 'Automatically backs up control-plane data on schedule with retention pruning and optional off-site S3 sync.'}
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={handleSavePlatformPolicy} className="space-y-3.5">
+                  <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                    <Label className="text-xs font-medium cursor-pointer">{lang === 'zh' ? '启用控制面定时自动备份' : 'Enable Scheduled Control-Plane Backups'}</Label>
+                    <Switch checked={cpPolEnabled} onCheckedChange={setCpPolEnabled} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{lang === 'zh' ? '自动备份存储目标' : 'Target Storage'}</Label>
+                    <Select value={cpPolStorageId} onValueChange={setCpPolStorageId}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__local__">{lang === 'zh' ? '仅本地磁盘' : 'Local Disk Only'}</SelectItem>
+                        {storages.map((st) => (
+                          <SelectItem key={st.id} value={st.id}>
+                            S3 · {st.name} ({st.bucket})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? '备份周期' : 'Interval'}</Label>
+                      <Select value={cpPolInterval} onValueChange={setCpPolInterval}>
+                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="6">{lang === 'zh' ? '每 6 小时' : 'Every 6h'}</SelectItem>
+                          <SelectItem value="12">{lang === 'zh' ? '每 12 小时' : 'Every 12h'}</SelectItem>
+                          <SelectItem value="24">{lang === 'zh' ? '每天 (24h)' : 'Daily (24h)'}</SelectItem>
+                          <SelectItem value="72">{lang === 'zh' ? '每 3 天' : 'Every 3d'}</SelectItem>
+                          <SelectItem value="168">{lang === 'zh' ? '每周 (168h)' : 'Weekly (168h)'}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>{lang === 'zh' ? '保留份数' : 'Retention'}</Label>
+                      <Input type="number" min={1} max={100} className="font-mono" value={cpPolRetention} onChange={(e) => setCpPolRetention(e.target.value)} />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs">{lang === 'zh' ? '自动备份包含 TLS 证书 (certs/)' : 'Include TLS certs'}</Label>
+                    <Switch checked={cpPolIncludeCerts} onCheckedChange={setCpPolIncludeCerts} />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <Button type="submit" size="sm" disabled={cpSavingPolicy || user.global_role !== 'owner'}>
+                      <Save className="h-3.5 w-3.5" /> {lang === 'zh' ? '保存定时策略' : 'Save Policy'}
+                    </Button>
+                    {cpBackup?.next_run_at ? (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {lang === 'zh' ? '下次执行: ' : 'Next: '}{formatDateTime(cpBackup.next_run_at, lang)}
+                      </span>
+                    ) : null}
+                  </div>
+                </form>
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Snapshot History & Restore */}
+          <Card>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+              <div>
+                <CardTitle>{lang === 'zh' ? '控制面历史备份快照' : 'Control-Plane Backup History'}</CardTitle>
+                <CardDescription>
+                  {lang === 'zh'
+                    ? '支持下载（本地不存在时自动从 S3 代理拉取）、一键恢复以及上传离线快照包恢复。'
+                    : 'Download from local disk or S3, restore from any snapshot, or upload an external .tar.gz snapshot.'}
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2">
+                <input ref={restoreUploadRef} type="file" accept=".tar.gz,.tgz,application/gzip" className="hidden" onChange={handleUploadRestore} />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={cpUploadingRestore || user.global_role !== 'owner'}
+                  onClick={() => restoreUploadRef.current?.click()}
+                >
+                  {cpUploadingRestore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                  {lang === 'zh' ? '上传快照包恢复' : 'Restore from File'}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={load}>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              {!cpBackup?.records?.length ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">
+                  <HardDrive className="mx-auto h-6 w-6 mb-2 opacity-40" />
+                  {lang === 'zh' ? '暂无已归档的控制面备份快照，点击上方「立即备份并归档」生成第一份快照。' : 'No control-plane backup snapshots yet.'}
+                </div>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{lang === 'zh' ? '快照文件 / 备注' : 'Snapshot / Note'}</TableHead>
+                      <TableHead>{lang === 'zh' ? '触发方式 / 存储' : 'Trigger / Storage'}</TableHead>
+                      <TableHead>{lang === 'zh' ? '体积' : 'Size'}</TableHead>
+                      <TableHead>{lang === 'zh' ? '状态' : 'Status'}</TableHead>
+                      <TableHead>{lang === 'zh' ? '创建时间' : 'Created'}</TableHead>
+                      <TableHead className="text-right">{lang === 'zh' ? '操作' : 'Action'}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {cpBackup.records.map((rec) => (
+                      <TableRow key={rec.id} className="text-xs">
+                        <TableCell>
+                          <div className="font-mono font-medium">{rec.filename}</div>
+                          {rec.note && <div className="text-[11px] text-muted-foreground mt-0.5">{rec.note}</div>}
+                          {rec.error_msg && <div className="text-[11px] text-rose-400 mt-0.5 break-all">{rec.error_msg}</div>}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge variant="outline" className="text-[10px]">
+                              {rec.trigger_type === 'scheduled'
+                                ? lang === 'zh' ? '定时' : 'Scheduled'
+                                : rec.trigger_type === 'pre_restore'
+                                  ? lang === 'zh' ? '恢复前应急' : 'Pre-Restore'
+                                  : lang === 'zh' ? '手动' : 'Manual'}
+                            </Badge>
+                            {rec.remote_key ? (
+                              <Badge variant="info" className="text-[10px]">
+                                S3{rec.storage_name ? ` · ${rec.storage_name}` : ''}
+                              </Badge>
+                            ) : (
+                              <Badge variant="secondary" className="text-[10px]">{lang === 'zh' ? '本地' : 'Local'}</Badge>
+                            )}
+                            {rec.includes_certs && <Badge variant="outline" className="text-[10px]">+certs</Badge>}
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono whitespace-nowrap">
+                          {rec.size_bytes > 0 ? formatBytes(rec.size_bytes) : '—'}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={rec.status === 'success' ? 'success' : rec.status === 'failed' ? 'destructive' : 'warning'} className="text-[10px]">
+                            {rec.status === 'success' ? (lang === 'zh' ? '成功' : 'Success') : rec.status === 'failed' ? (lang === 'zh' ? '失败' : 'Failed') : (lang === 'zh' ? '进行中' : 'Running')}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-muted-foreground whitespace-nowrap">
+                          {formatDateTime(rec.created_at, lang)}
+                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {rec.status === 'success' && (
+                              <>
+                                <a
+                                  href={`/api/v1/system/backups/${rec.id}/download`}
+                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] hover:bg-muted"
+                                  title={lang === 'zh' ? '下载快照' : 'Download'}
+                                >
+                                  <Download className="h-3 w-3" /> {lang === 'zh' ? '下载' : 'Download'}
+                                </a>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 px-2 text-[11px]"
+                                  disabled={cpRestoringId === rec.id || user.global_role !== 'owner'}
+                                  onClick={() => handleRestorePlatformBackup(rec)}
+                                >
+                                  {cpRestoringId === rec.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
+                                  {lang === 'zh' ? '恢复' : 'Restore'}
+                                </Button>
+                              </>
+                            )}
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 text-rose-400"
+                              disabled={user.global_role !== 'owner'}
+                              onClick={() => handleDeletePlatformBackup(rec)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
             </CardContent>
           </Card>
         </TabsContent>

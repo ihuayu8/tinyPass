@@ -92,8 +92,8 @@ func (c *Client) EnsureSwarm(ctx context.Context) error {
 		return nil
 	}
 	adv := netutil.DetectLocalIP()
-	if adv == "" {
-		adv = "127.0.0.1"
+	if adv == "" || netutil.IsLoopbackOrUnspecified(adv) {
+		return errors.New("docker swarm init: no usable advertise IP found, configure the manager address explicitly")
 	}
 	payload := map[string]any{
 		"ListenAddr":    "0.0.0.0:2377",

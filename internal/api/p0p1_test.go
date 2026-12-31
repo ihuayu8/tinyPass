@@ -313,4 +313,34 @@ func TestP0P1APIs_EndToEnd(t *testing.T) {
 	if afterDep.Status != "cancelled" {
 		t.Fatalf("expected deployment status cancelled, got %q", afterDep.Status)
 	}
+
+	// 7. Control-Plane Data Backup Policy + Manual Run + List + Delete API
+	polRec := doReq(http.MethodPut, "/api/v1/system/backups/policy", map[string]any{
+		"enabled":         true,
+		"interval_hours":  12,
+		"retention_count": 5,
+		"include_certs":   true,
+	})
+	if polRec.Code != http.StatusOK {
+		t.Fatalf("update platform backup policy failed: %d %s", polRec.Code, polRec.Body.String())
+	}
+	runCpRec := doReq(http.MethodPost, "/api/v1/system/backups/run", map[string]any{
+		"note": "api test snapshot",
+	})
+	if runCpRec.Code != http.StatusCreated {
+		t.Fatalf("run platform backup failed: %d %s", runCpRec.Code, runCpRec.Body.String())
+	}
+	var cpSnap store.PlatformBackupRecord
+	_ = json.Unmarshal(runCpRec.Body.Bytes(), &cpSnap)
+	if cpSnap.Status != "success" || cpSnap.SizeBytes == 0 {
+		t.Fatalf("unexpected platform backup record: %+v", cpSnap)
+	}
+	listCpRec := doReq(http.MethodGet, "/api/v1/system/backups", nil)
+	if listCpRec.Code != http.StatusOK || !strings.Contains(listCpRec.Body.String(), cpSnap.Filename) {
+		t.Fatalf("list platform backups failed: %d %s", listCpRec.Code, listCpRec.Body.String())
+	}
+	delCpRec := doReq(http.MethodDelete, "/api/v1/system/backups/"+cpSnap.ID, nil)
+	if delCpRec.Code != http.StatusOK {
+		t.Fatalf("delete platform backup failed: %d %s", delCpRec.Code, delCpRec.Body.String())
+	}
 }

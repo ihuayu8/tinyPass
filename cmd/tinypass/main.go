@@ -29,6 +29,9 @@ import (
 var version = "0.1.0"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == docker.ManagerRepairCommand {
+		os.Exit(docker.RunManagerRepairHelper(os.Args[2:]))
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := config.Load()

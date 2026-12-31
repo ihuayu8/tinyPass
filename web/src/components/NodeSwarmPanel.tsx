@@ -676,7 +676,9 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
           </div>
           <Button size="sm" className="shrink-0" onClick={() => setWgOpen(true)}>
             <ShieldCheck className="h-3.5 w-3.5" />
-            {lang === 'zh' ? '一键修复 WireGuard 与离线节点' : 'Repair WireGuard & Rejoin'}
+            {info.loopback_advertise_warning
+              ? (lang === 'zh' ? '检查并修复 Manager 地址' : 'Check & Repair Manager Address')
+              : (lang === 'zh' ? '一键修复 WireGuard 与离线节点' : 'Repair WireGuard & Rejoin')}
           </Button>
         </div>
       )}
@@ -715,8 +717,8 @@ export function NodeSwarmPanel({ node, allNodes, onTriggerAgentUpdate }: NodeSwa
               <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
                 {lang === 'zh'
-                  ? `检测到该 Swarm 初始广播地址为回环地址 (127.0.0.1)，已自动将加入命令替换为可访问地址 ${effectiveJoinAddr}。若其他主机加入仍提示连接 127.0.0.1 失败，建议退出后指定公网或内网 IP 重新初始化 Swarm。`
-                  : `Swarm was originally initialized on loopback (127.0.0.1); join commands below have been rewritten to ${effectiveJoinAddr}. If remote nodes still fail to reach Raft, re-init Swarm with an explicit AdvertiseAddr.`}
+                  ? `加入命令已使用 ${effectiveJoinAddr}，但 Docker 仍通告回环地址。请先检查 Manager 地址，避免让唯一的 Manager 退出集群。`
+                  : `Join commands use ${effectiveJoinAddr}, but Docker still advertises loopback. Check the manager address and keep the sole manager in the swarm.`}
               </span>
             </div>
           )}

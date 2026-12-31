@@ -47,6 +47,7 @@ const (
 	MsgNetworkDiagnostics = "network_diagnostics"
 	MsgSwarmAction        = "swarm_action"
 	CapSwarmRejoin        = "swarm_rejoin"
+	CapRepairManager      = "repair_manager_addr"
 	MsgWireGuardMesh      = "wireguard_mesh"
 	MsgEnsureSwarmAgent   = "ensure_swarm_agent"
 	MsgSyncEdgeIngress    = "sync_edge_ingress"
@@ -84,6 +85,7 @@ func AgentCapabilities() []string {
 		MsgNetworkDiagnostics,
 		MsgSwarmAction,
 		CapSwarmRejoin,
+		CapRepairManager,
 		MsgWireGuardMesh,
 		MsgEnsureSwarmAgent,
 		MsgSyncEdgeIngress,

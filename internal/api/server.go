@@ -46,8 +46,9 @@ type Server struct {
 	agentUpdates  *agentUpdateTracker
 	swarmSwitches *swarmSwitchTracker
 	wgMeshes      *wireGuardMeshTracker
-	autoPrune     *clusterAutoPruneState
-	cronSched     *cronSchedulerState
+	autoPrune      *clusterAutoPruneState
+	platformBackup *platformBackupState
+	cronSched      *cronSchedulerState
 	topology      *clusterTopologyState
 	webFS        fs.FS
 	logger       *slog.Logger
@@ -84,8 +85,9 @@ func NewServer(
 		agentUpdates:  newAgentUpdateTracker(),
 		swarmSwitches: newSwarmSwitchTracker(),
 		wgMeshes:      newWireGuardMeshTracker(),
-		autoPrune:     &clusterAutoPruneState{},
-		cronSched:     newCronSchedulerState(),
+		autoPrune:      &clusterAutoPruneState{},
+		platformBackup: &platformBackupState{},
+		cronSched:      newCronSchedulerState(),
 		topology:      newClusterTopologyState(),
 		webFS:        webFS,
 		logger:       logger,
@@ -214,10 +216,17 @@ func (s *Server) Router() http.Handler {
 			r.Post("/auth/2fa/disable", s.handle2FADisable)
 			r.Get("/overview", s.handleOverview)
 
-			// System Settings (DNS-01 / ACME) & Platform Self-Backup
+			// System Settings (DNS-01 / ACME) & Control-Plane Data Backups
 			r.Get("/system/settings", s.handleGetSystemSettings)
 			r.Patch("/system/settings", s.handleUpdateSystemSettings)
 			r.Get("/system/backup/download", s.handleDownloadPlatformSnapshot)
+			r.Get("/system/backups", s.handleGetPlatformBackups)
+			r.Put("/system/backups/policy", s.handleUpdatePlatformBackupPolicy)
+			r.Post("/system/backups/run", s.handleRunPlatformBackupNow)
+			r.Get("/system/backups/{id}/download", s.handleDownloadPlatformBackupRecord)
+			r.Delete("/system/backups/{id}", s.handleDeletePlatformBackupRecord)
+			r.Post("/system/backups/{id}/restore", s.handleRestorePlatformBackupRecord)
+			r.Post("/system/backups/restore-upload", s.handleRestorePlatformBackupUpload)
 
 			// One-Click Template Store
 			r.Get("/templates", s.handleListTemplates)

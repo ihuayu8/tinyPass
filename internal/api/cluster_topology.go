@@ -95,6 +95,7 @@ func (s *Server) StartBackgroundTasks(ctx context.Context) {
 				s.runDueCronJobs(ctx)
 			case <-pruneTicker.C:
 				s.maybeRunScheduledClusterPrune(ctx)
+				s.maybeRunScheduledPlatformBackup(ctx)
 			}
 		}
 	}()

@@ -62,6 +62,19 @@ func Open(dsn, dataDir string, cipher *crypto.Cipher) (*Store, error) {
 			sqlitePath = strings.TrimPrefix(path, "file:")
 			connStr = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path)
 		}
+		// Apply pending control-plane SQLite restore cleanly before opening database handles.
+		pendingDB := sqlitePath + ".pending_restore"
+		if st, serr := os.Stat(pendingDB); serr == nil && !st.IsDir() && st.Size() > 0 {
+			_ = os.Remove(sqlitePath + "-wal")
+			_ = os.Remove(sqlitePath + "-shm")
+			if rerr := os.Rename(pendingDB, sqlitePath); rerr != nil {
+				if data, rdErr := os.ReadFile(pendingDB); rdErr == nil {
+					if wErr := os.WriteFile(sqlitePath, data, 0o600); wErr == nil {
+						_ = os.Remove(pendingDB)
+					}
+				}
+			}
+		}
 	}
 
 	db, err := sql.Open(driverName, connStr)
@@ -560,6 +573,24 @@ func (s *Store) migrate(ctx context.Context) error {
 			duration_ms BIGINT NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id, started_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS platform_backups (
+			id TEXT PRIMARY KEY,
+			trigger_type TEXT NOT NULL DEFAULT 'manual',
+			storage_id TEXT NOT NULL DEFAULT '',
+			storage_name TEXT NOT NULL DEFAULT '',
+			filename TEXT NOT NULL,
+			local_path TEXT NOT NULL DEFAULT '',
+			remote_key TEXT NOT NULL DEFAULT '',
+			size_bytes BIGINT NOT NULL DEFAULT 0,
+			db_dialect TEXT NOT NULL DEFAULT 'sqlite',
+			includes_certs BOOLEAN NOT NULL DEFAULT TRUE,
+			note TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'running',
+			error_msg TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			finished_at BIGINT NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_platform_backups_created ON platform_backups(created_at DESC)`,
 	}
 
 	for _, stmt := range stmts {

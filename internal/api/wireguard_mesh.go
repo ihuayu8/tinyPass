@@ -76,6 +76,7 @@ type WireGuardMeshPlan struct {
 	SwarmUsingWG     bool                      `json:"swarm_using_wg"`
 	NeedsRepair      bool                      `json:"needs_repair,omitempty"`
 	RepairReason     string                    `json:"repair_reason,omitempty"`
+	ManagerRepair    *managerAddressRepair     `json:"manager_repair,omitempty"`
 	CurrentSwarmMode string                    `json:"current_swarm_mode"`
 	InterfaceName    string                    `json:"interface_name"`
 	SubnetCIDR       string                    `json:"subnet_cidr"`
@@ -143,13 +144,21 @@ type wireGuardMeshTracker struct {
 	mu         sync.RWMutex
 	latestByCl map[string]string
 	jobs       map[string]*WireGuardMeshJob
+	teardown   map[string]bool
 }
 
 func newWireGuardMeshTracker() *wireGuardMeshTracker {
 	return &wireGuardMeshTracker{
 		latestByCl: make(map[string]string),
 		jobs:       make(map[string]*WireGuardMeshJob),
+		teardown:   make(map[string]bool),
 	}
+}
+
+// Caller must hold at least a read lock until the competing operation is registered.
+func (t *wireGuardMeshTracker) busyLocked(nodeID string) bool {
+	job := t.jobs[t.latestByCl[nodeID]]
+	return t.teardown[nodeID] || (job != nil && job.Status == "running")
 }
 
 func (t *wireGuardMeshTracker) cloneJob(j *WireGuardMeshJob) *WireGuardMeshJob {
@@ -386,7 +395,7 @@ func (s *Server) attachSwarmWireGuardAndNAT(ctx context.Context, node *store.Nod
 		case mgrAddr != "" && netutil.IsLoopbackOrUnspecified(mgrAddr):
 			needsRepair = true
 			repairReason = fmt.Sprintf(
-				"Docker 返回的 ManagerStatus.Addr 为 %s，其他节点无法使用该地址。自动切换将使用 %s 的地址原地重建 Manager，验证管理地址后再重连成员。期间服务可能短暂中断。",
+				"Docker 返回的 ManagerStatus.Addr 为 %s，其他节点无法使用该地址。请在 WireGuard 组网面板检查 %s 和 Manager 地址修复方案。",
 				mgrAddr, saved.InterfaceName)
 		case allInWG && selfNode != nil && mgrAddr != "" && mgrAdvIP != docker.SwarmNodeEffectiveIP(*selfNode):
 			allInWG = false
@@ -728,6 +737,9 @@ func (s *Server) buildWireGuardMeshPlan(ctx context.Context, node *store.Node, s
 		})
 	}
 
+	if plan.Configured && saved.SubnetCIDR == plan.SubnetCIDR {
+		plan.ManagerRepair = s.planManagerAddressRepair(sw, plan)
+	}
 	if inspectLive && plan.Configured {
 		var wg sync.WaitGroup
 		for i := range plan.Members {
@@ -834,13 +846,14 @@ func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request
 	}
 
 	var req struct {
-		InterfaceName   string            `json:"interface_name"`
-		SubnetCIDR      string            `json:"subnet_cidr"`
-		ListenPort      int               `json:"listen_port"`
-		MTU             int               `json:"mtu"`
-		AutoSwitchSwarm *bool             `json:"auto_switch_swarm"`
-		EndpointIPs     map[string]string `json:"endpoint_ips"` // swarm_node_id -> public endpoint IP
-		MeshIPs         map[string]string `json:"mesh_ips"`     // swarm_node_id -> mesh IP
+		InterfaceName   string                `json:"interface_name"`
+		SubnetCIDR      string                `json:"subnet_cidr"`
+		ListenPort      int                   `json:"listen_port"`
+		MTU             int                   `json:"mtu"`
+		AutoSwitchSwarm *bool                 `json:"auto_switch_swarm"`
+		ManagerRepair   *managerAddressRepair `json:"manager_repair"`
+		EndpointIPs     map[string]string     `json:"endpoint_ips"` // swarm_node_id -> public endpoint IP
+		MeshIPs         map[string]string     `json:"mesh_ips"`     // swarm_node_id -> mesh IP
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -913,6 +926,27 @@ func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.ManagerRepair != nil {
+		if !autoSwitch || req.SubnetCIDR != "" || req.InterfaceName != "" || req.ListenPort != 0 || req.MTU != 0 ||
+			len(req.EndpointIPs)+len(req.MeshIPs) != 0 {
+			writeErr(w, http.StatusBadRequest, "修复 Manager 地址时不能同时更改组网参数")
+			return
+		}
+		if plan.ManagerRepair == nil || *req.ManagerRepair != *plan.ManagerRepair {
+			writeErr(w, http.StatusConflict, "集群状态或修复目标已变化，请刷新组网规划")
+			return
+		}
+		if plan.ManagerRepair.BlockedReason != "" {
+			writeErr(w, http.StatusConflict, plan.ManagerRepair.BlockedReason)
+			return
+		}
+		s.startWireGuardJob(w, r, node, sw, plan, subnetPfx, true, true)
+		return
+	}
+	if autoSwitch && plan.ManagerRepair != nil {
+		writeErr(w, http.StatusConflict, "检测到 Manager 管理地址异常，请使用「一键修复 Manager 地址」，避免重建集群")
+		return
+	}
 	plan.InterfaceName = ifaceName
 	plan.ListenPort = listenPort
 	plan.MTU = mtu
@@ -946,7 +980,13 @@ func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request
 		seenMeshIPs[m.MeshIP] = m.Hostname
 	}
 
+	s.startWireGuardJob(w, r, node, sw, plan, subnetPfx, autoSwitch, false)
+}
+
+func (s *Server) startWireGuardJob(w http.ResponseWriter, r *http.Request, node *store.Node, sw *docker.SwarmClusterInfo, plan *WireGuardMeshPlan, subnetPfx netip.Prefix, autoSwitch, repairOnly bool) {
 	now := time.Now().Unix()
+	nodeID := node.ID
+	ifaceName, listenPort, mtu := plan.InterfaceName, plan.ListenPort, plan.MTU
 	job := &WireGuardMeshJob{
 		ID:              store.NewID(),
 		ClusterNodeID:   nodeID,
@@ -977,7 +1017,24 @@ func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request
 		})
 	}
 
+	if repairOnly {
+		job.Message = "正在检查现有 WireGuard 隧道和 Manager 身份"
+		job.Logs = []string{fmt.Sprintf("修复 ManagerStatus.Addr，当前 %s，目标 %s:2377", plan.ManagerRepair.From, plan.ManagerRepair.TargetIP)}
+		for _, member := range job.Members {
+			member.Message = "等待校验现有隧道"
+		}
+	}
 	s.wgMeshes.mu.Lock()
+	if s.wgMeshes.busyLocked(nodeID) {
+		s.wgMeshes.mu.Unlock()
+		writeErr(w, http.StatusConflict, "该集群已有组网任务在运行")
+		return
+	}
+	if active := s.swarmSwitches.getLatestForCluster(nodeID); active != nil && active.Status == "running" {
+		s.wgMeshes.mu.Unlock()
+		writeErr(w, http.StatusConflict, "该集群正在切换 Swarm 网络")
+		return
+	}
 	s.wgMeshes.jobs[job.ID] = job
 	s.wgMeshes.latestByCl[nodeID] = job.ID
 	if len(s.wgMeshes.jobs) > 16 {
@@ -993,6 +1050,12 @@ func (s *Server) handleApplyWireGuardMesh(w http.ResponseWriter, r *http.Request
 	snap := s.wgMeshes.cloneJob(job)
 	s.wgMeshes.mu.Unlock()
 
+	if repairOnly {
+		s.audit(r, "swarm.repair_manager_addr", "node", nodeID, map[string]any{"job_id": job.ID, "repair": plan.ManagerRepair})
+		go s.runManagerAddressRepair(job, node, plan)
+		writeJSON(w, http.StatusAccepted, snap)
+		return
+	}
 	s.audit(r, "swarm.wireguard_apply", "node", nodeID, map[string]any{
 		"name":              node.Name,
 		"interface_name":    ifaceName,
@@ -1640,6 +1703,18 @@ func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	results, allOK := s.probeWireGuardMesh(ctx, plan)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             allOK,
+		"interface_name": saved.InterfaceName,
+		"subnet_cidr":    saved.SubnetCIDR,
+		"listen_port":    saved.ListenPort,
+		"swarm_using_wg": sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
+		"members":        results,
+	})
+}
+
+func (s *Server) probeWireGuardMesh(ctx context.Context, plan *WireGuardMeshPlan) ([]*WireGuardMeshMemberStatus, bool) {
 	meshIPToHost := map[string]string{}
 	allMeshIPs := make([]string, 0, len(plan.Members))
 	for _, m := range plan.Members {
@@ -1677,7 +1752,7 @@ func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Reques
 			vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
 			st, err := s.hub.ManageNodeWireGuard(vCtx, mem.AgentRPCID, s.cfg.AgentImage, docker.WireGuardSetupRequest{
 				Action:        "status",
-				InterfaceName: saved.InterfaceName,
+				InterfaceName: plan.InterfaceName,
 				VerifyPeers:   verifyIPs,
 			})
 			vCancel()
@@ -1687,10 +1762,14 @@ func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			if st == nil || !st.Active {
-				results[idx].Message = fmt.Sprintf("网卡 %s 未运行", saved.InterfaceName)
+				results[idx].Message = fmt.Sprintf("网卡 %s 未运行", plan.InterfaceName)
 				return
 			}
-			okPeers := 0
+			if st.IP != mem.MeshIP || st.InterfaceName != plan.InterfaceName {
+				results[idx].Message = fmt.Sprintf("网卡地址 %s 与规划 %s 不一致", st.IP, mem.MeshIP)
+				return
+			}
+			reached := make(map[string]bool, len(verifyIPs))
 			for _, p := range st.Peers {
 				results[idx].PeerChecks = append(results[idx].PeerChecks, WireGuardPeerCheckResult{
 					PeerHostname:    meshIPToHost[p.PeerIP],
@@ -1701,16 +1780,17 @@ func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Reques
 					RxBytes:         p.RxBytes,
 					TxBytes:         p.TxBytes,
 				})
-				if p.PingOK || p.HandshakeRecent {
-					okPeers++
+				if _, planned := meshIPToHost[p.PeerIP]; planned && p.PeerIP != mem.MeshIP && (p.PingOK || p.HandshakeRecent) {
+					reached[p.PeerIP] = true
 				}
 			}
-			if len(verifyIPs) == 0 || okPeers >= len(verifyIPs) {
+			okPeers := len(reached)
+			if okPeers == len(verifyIPs) {
 				results[idx].Status = "ready"
 				results[idx].Message = fmt.Sprintf("全部 %d 个对端互通", okPeers)
 			} else {
 				results[idx].Status = "failed"
-				results[idx].Message = fmt.Sprintf("仅 %d/%d 个对端互通（请检查 UDP %d）", okPeers, len(verifyIPs), saved.ListenPort)
+				results[idx].Message = fmt.Sprintf("仅 %d/%d 个对端互通（请检查 UDP %d）", okPeers, len(verifyIPs), plan.ListenPort)
 			}
 		}(i, m)
 	}
@@ -1723,14 +1803,7 @@ func (s *Server) handleVerifyWireGuardMesh(w http.ResponseWriter, r *http.Reques
 			break
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             allOK,
-		"interface_name": saved.InterfaceName,
-		"subnet_cidr":    saved.SubnetCIDR,
-		"listen_port":    saved.ListenPort,
-		"swarm_using_wg": sw.WireGuardMesh != nil && sw.WireGuardMesh.SwarmUsingWG,
-		"members":        results,
-	})
+	return results, allOK
 }
 
 func (s *Server) handleTeardownWireGuardMesh(w http.ResponseWriter, r *http.Request) {
@@ -1748,6 +1821,19 @@ func (s *Server) handleTeardownWireGuardMesh(w http.ResponseWriter, r *http.Requ
 		Force bool `json:"force"`
 	}
 	_ = decodeJSON(r, &req)
+	s.wgMeshes.mu.Lock()
+	if s.wgMeshes.busyLocked(nodeID) {
+		s.wgMeshes.mu.Unlock()
+		writeErr(w, http.StatusConflict, "该集群正在组网或修复 Manager，暂时无法移除 WireGuard")
+		return
+	}
+	s.wgMeshes.teardown[nodeID] = true
+	s.wgMeshes.mu.Unlock()
+	defer func() {
+		s.wgMeshes.mu.Lock()
+		delete(s.wgMeshes.teardown, nodeID)
+		s.wgMeshes.mu.Unlock()
+	}()
 
 	saved := s.loadWireGuardMeshState(r.Context(), nodeID)
 	ifaceName := docker.DefaultWireGuardInterface

@@ -134,6 +134,7 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 
 	ts := time.Now().UTC().Format("20060102-150405")
 	isDatabase := svc.Type == "database"
+	safeSvcName := sanitizeBackupFilePrefix(svc.Name, svc.ID)
 
 	var filename string
 	if isDatabase {
@@ -143,9 +144,9 @@ func (s *Service) RunBackup(ctx context.Context, svc *store.Service, storageID, 
 		} else if svc.DBEngine == "redis" {
 			ext = "rdb.gz"
 		}
-		filename = fmt.Sprintf("%s-%s-%s.%s", svc.Name, svc.DBEngine, ts, ext)
+		filename = fmt.Sprintf("%s-%s-%s.%s", safeSvcName, svc.DBEngine, ts, ext)
 	} else {
-		filename = fmt.Sprintf("%s-volumes-%s.tar.gz", svc.Name, ts)
+		filename = fmt.Sprintf("%s-volumes-%s.tar.gz", safeSvcName, ts)
 	}
 	localPath := filepath.Join(dir, filename)
 
@@ -394,6 +395,31 @@ func buildRestoreCommand(containerRef string, svc *store.Service) ([]string, err
 	default:
 		return nil, fmt.Errorf("online restore not supported for engine %q", svc.DBEngine)
 	}
+}
+
+// sanitizeBackupFilePrefix produces an ASCII/filesystem/S3-safe filename prefix from a service name.
+func sanitizeBackupFilePrefix(name, fallbackID string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		case r == ' ' || r == '/' || r == '\\':
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-._")
+	if out == "" {
+		short := strings.TrimSpace(fallbackID)
+		if len(short) > 8 {
+			short = short[len(short)-8:]
+		}
+		if short == "" {
+			return "service"
+		}
+		return "svc-" + strings.ToLower(short)
+	}
+	return out
 }
 
 // CopyToWriter copies a backup archive file directly to an HTTP response writer.

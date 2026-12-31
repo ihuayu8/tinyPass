@@ -130,6 +130,15 @@ func ensureDirs(base string) error {
 }
 
 func loadOrCreateSecretKey(path string) (string, error) {
+	// Apply pending control-plane restore secret key atomically on startup before opening the store.
+	pendingPath := path + ".pending_restore"
+	if raw, err := os.ReadFile(pendingPath); err == nil {
+		if k := strings.TrimSpace(string(raw)); len(k) >= 32 {
+			if werr := os.WriteFile(path, []byte(k+"\n"), 0o600); werr == nil {
+				_ = os.Remove(pendingPath)
+			}
+		}
+	}
 	if raw, err := os.ReadFile(path); err == nil {
 		k := strings.TrimSpace(string(raw))
 		if len(k) >= 32 {

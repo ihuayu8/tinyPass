@@ -84,6 +84,7 @@ export function WireGuardMeshDialog({
   const [listenPort, setListenPort] = useState('51820')
   const [mtu, setMtu] = useState('1420')
   const [autoSwitchSwarm, setAutoSwitchSwarm] = useState(true)
+  const repair = autoSwitchSwarm ? plan?.manager_repair : undefined
   const [endpointOverrides, setEndpointOverrides] = useState<Record<string, string>>({})
   const [meshIPOverrides, setMeshIPOverrides] = useState<Record<string, string>>({})
 
@@ -117,6 +118,7 @@ export function WireGuardMeshDialog({
 
   useEffect(() => {
     if (!open) return
+    setAutoSwitchSwarm(true)
     setVerifyRes(null)
     setForceTeardown(false)
     let cancelled = false
@@ -167,12 +169,12 @@ export function WireGuardMeshDialog({
 
   const handleApply = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!plan) return
+    if (!plan || starting || loadingPlan || repair?.blocked_reason) return
     const portNum = Number(listenPort) || 51820
     const mtuNum = Number(mtu) || 1420
     setStarting(true)
     try {
-      const started = await api.applyWireGuardMesh(nodeId, {
+      const started = await api.applyWireGuardMesh(nodeId, repair ? { manager_repair: repair } : {
         interface_name: interfaceName.trim() || 'tpwg0',
         subnet_cidr: subnetCIDR.trim() || '10.200.0.0/24',
         listen_port: portNum,
@@ -183,7 +185,9 @@ export function WireGuardMeshDialog({
       })
       setJob(started)
       setVerifyRes(null)
-      toast.success(zh ? '已启动一键 WireGuard 组网任务' : 'Started WireGuard mesh deployment')
+      toast.success(repair
+        ? (zh ? '已开始校验并修复 Manager 地址' : 'Started manager address checks and repair')
+        : (zh ? '已启动一键 WireGuard 组网任务' : 'Started WireGuard mesh deployment'))
     } catch (err: any) {
       toast.error(err?.message || (zh ? '启动 WireGuard 组网失败' : 'Failed to start WireGuard mesh'))
     } finally {
@@ -232,13 +236,14 @@ export function WireGuardMeshDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-emerald-500" />
-            {zh ? '一键 WireGuard 加密虚拟内网组网' : 'One-Click WireGuard Mesh Networking'}
+            {repair ? (zh ? '修复 Swarm Manager 地址' : 'Repair Swarm Manager Address')
+              : (zh ? '一键 WireGuard 加密虚拟内网组网' : 'One-Click WireGuard Mesh Networking')}
           </DialogTitle>
           <DialogDescription>
             {nodeName} ·{' '}
-            {zh
-              ? '自动在集群全部节点建立点对点 WireGuard 虚拟网卡（tpwg0），先实测全节点握手打通后再切换 Docker Swarm，彻底解决云主机 1:1 NAT 导致的 VXLAN Overlay 与端口路由网格失效。'
-              : 'Deploys a persistent full-mesh WireGuard interface (tpwg0) on every node, verifies peer handshakes before touching Swarm, and switches Swarm onto the private mesh to bypass 1:1 NAT VXLAN breakage.'}
+            {repair
+              ? (zh ? '校验现有隧道和单 Manager 身份，保留集群和所有 Worker。' : 'Verify existing tunnels and the sole manager identity. Keep the cluster and its workers in place.')
+              : (zh ? '先实测 WireGuard 隧道，再按需切换 Docker Swarm。' : 'Verify the WireGuard mesh before optionally switching Docker Swarm.')}
           </DialogDescription>
         </DialogHeader>
 
@@ -417,7 +422,23 @@ export function WireGuardMeshDialog({
               </div>
             ) : plan ? (
               <>
-                {plan.needs_repair && (
+                {repair && (
+                  <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                    <div className="font-medium">ManagerStatus.Addr</div>
+                    <div className="flex flex-wrap gap-2 font-mono text-sm">
+                      <span className="text-amber-600 dark:text-amber-300">{repair.from}</span>
+                      <span>→</span>
+                      <span className="font-semibold">{repair.target_ip}:2377</span>
+                    </div>
+                    <p className="leading-relaxed">
+                      {zh
+                        ? 'Manager 会在本机只读使用节点证书和私钥，通过 SwarmKit 更新自身的 Raft 地址。密钥留在宿主机。为让新地址在重启后保留，系统会临时将快照间隔设为 1，再恢复原值。请避免同时修改集群配置。'
+                        : 'The manager uses its certificate and private key locally to update its Raft address via SwarmKit. Keys stay on the host. The snapshot interval briefly changes to 1 and is then restored to persist the address. Avoid concurrent cluster changes.'}
+                    </p>
+                    {repair.blocked_reason && <p className="font-medium text-rose-500">{repair.blocked_reason}</p>}
+                  </div>
+                )}
+                {!plan.manager_repair && plan.needs_repair && (
                   <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                     <div className="space-y-1">
@@ -434,7 +455,7 @@ export function WireGuardMeshDialog({
                   </div>
                 )}
 
-                {plan.nat_vxlan_warning && (
+                {!repair && plan.nat_vxlan_warning && (
                   <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                     <div className="space-y-1">
@@ -510,6 +531,7 @@ export function WireGuardMeshDialog({
                   </div>
                 )}
 
+                {!repair && <div className="space-y-4">
                 <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
                   <strong className="text-foreground">
                     {zh ? '安全提示与前置条件：' : 'Prerequisite & Safety Gate: '}
@@ -677,24 +699,26 @@ export function WireGuardMeshDialog({
                   </div>
                 </div>
 
+                </div>}
+
                 {/* Auto-switch Swarm toggle */}
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-secondary/20 px-3 py-2.5 text-xs">
                   <div className="space-y-0.5">
                     <div className="font-medium">
-                      {zh
-                        ? '隧道验证通过后，自动将 Docker Swarm 切换至 WireGuard 加密内网'
-                        : 'Automatically switch Docker Swarm to WireGuard mesh after verification'}
+                      {plan.manager_repair
+                        ? (zh ? '只修复 Manager 地址' : 'Repair only the manager address')
+                        : (zh ? '验证隧道后，将 Docker Swarm 切换至 WireGuard 内网' : 'Switch Docker Swarm to WireGuard after verification')}
                     </div>
                     <div className="text-[11px] text-muted-foreground">
-                      {zh
-                        ? '切换完成后，集群 Overlay 跨节点服务互访（如 App 连 Redis）、全部节点端口网格与域名反代将立即恢复正常。'
-                        : 'Restores cross-node Overlay DNS (e.g. App -> Redis), Ingress published ports on all nodes, and HTTPS reverse proxy.'}
+                      {plan.manager_repair
+                        ? (zh ? '关闭后仅同步 WireGuard 网卡和隧道，不修改 Swarm。' : 'Turn off to sync WireGuard only and leave Swarm unchanged.')
+                        : (zh ? '切换后请通过服务端口诊断验证跨节点转发。' : 'Verify cross-node forwarding in port diagnostics after switching.')}
                     </div>
                   </div>
                   <Switch checked={autoSwitchSwarm} onCheckedChange={setAutoSwitchSwarm} />
                 </div>
 
-                {autoSwitchSwarm && plan.stateful_services && plan.stateful_services.length > 0 && !plan.swarm_using_wg && (
+                {!repair && autoSwitchSwarm && plan.stateful_services && plan.stateful_services.length > 0 && !plan.swarm_using_wg && (
                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-600 dark:text-amber-300">
                     {zh
                       ? `提示：集群包含有状态服务（${plan.stateful_services.join('、')}），切换 Swarm 时 Worker 节点将短暂重连（约 10-20 秒），本地数据卷不会丢失。`
@@ -702,7 +726,7 @@ export function WireGuardMeshDialog({
                   </div>
                 )}
 
-                {plan.configured && (
+                {!repair && plan.configured && (
                   <details className="rounded-lg border border-rose-500/20 bg-rose-500/5 p-2.5 text-xs">
                     <summary className="cursor-pointer font-medium text-rose-500">
                       {zh ? '危险操作：移除 WireGuard 组网' : 'Danger zone: Remove WireGuard mesh'}
@@ -738,9 +762,13 @@ export function WireGuardMeshDialog({
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 {zh ? '取消' : 'Cancel'}
               </Button>
-              <Button type="submit" disabled={starting || loadingPlan || !plan || plan.members.length < 2}>
+              <Button type="submit" disabled={starting || loadingPlan || !plan || plan.members.length < 2 || !!repair?.blocked_reason || tearingDown}>
                 {starting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                {plan?.needs_repair || plan?.current_swarm_mode === 'loopback' || plan?.members.some((m) => m.state !== 'ready')
+                {repair
+                  ? (zh ? '一键修复 Manager 地址' : 'Repair Manager Address')
+                  : !autoSwitchSwarm
+                  ? (zh ? '仅同步 WireGuard' : 'Sync WireGuard Only')
+                  : plan?.needs_repair || plan?.current_swarm_mode === 'loopback' || plan?.members.some((m) => m.state !== 'ready')
                   ? zh
                     ? '一键修复 WireGuard 并重连 Swarm'
                     : 'Repair WireGuard & Rejoin Swarm'
