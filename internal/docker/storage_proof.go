@@ -229,10 +229,79 @@ func (c *Client) StorageRequirementForService(ctx context.Context, name string) 
 	return &req, nil
 }
 
+var isRunningInContainer = detectRunningInContainer
+
+// verifyHostBindViaDocker validates that a host bind source path exists on the
+// target Docker daemon without mounting host "/" into a containerized Agent.
+// Docker's HostConfig.Mounts (type=bind) rejects nonexistent source paths on
+// container creation without creating directories; the probe container is never
+// started and is immediately deleted.
+func (c *Client) verifyHostBindViaDocker(ctx context.Context, src string) bool {
+	src = strings.TrimSpace(src)
+	if src == "" {
+		return false
+	}
+	probeImage := ""
+	if self, err := c.InspectSelfContainer(ctx); err == nil && self != nil {
+		if img := strings.TrimSpace(self.Image); img != "" {
+			probeImage = img
+		} else if img := strings.TrimSpace(self.Config.Image); img != "" {
+			probeImage = img
+		}
+	}
+	if probeImage == "" {
+		var imgs []struct {
+			ID string `json:"Id"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, "/images/json", nil, &imgs); err == nil {
+			for _, img := range imgs {
+				if id := strings.TrimSpace(img.ID); id != "" {
+					probeImage = id
+					break
+				}
+			}
+		}
+	}
+	if probeImage == "" {
+		return false
+	}
+
+	payload := map[string]any{
+		"Image": probeImage,
+		"Cmd":   []string{"true"},
+		"Labels": map[string]string{
+			"tinypass.ephemeral_probe": "true",
+		},
+		"HostConfig": map[string]any{
+			"Mounts": []map[string]any{
+				{
+					"Type":     "bind",
+					"Source":   src,
+					"Target":   "/.tinypass-bind-probe",
+					"ReadOnly": true,
+				},
+			},
+		},
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/containers/create", payload, &created); err != nil {
+		return false
+	}
+	if strings.TrimSpace(created.ID) != "" {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = c.doJSON(cleanCtx, http.MethodDelete, "/containers/"+url.PathEscape(created.ID)+"?force=1", nil, nil)
+	}
+	return strings.TrimSpace(created.ID) != ""
+}
+
 // VerifyStorageRequirement is executed only on the actual owning daemon.
 // A volume inspection must succeed for every declared prior named volume.
 // A running container's bind mount metadata proves that the host path is
-// attached to the old workload; otherwise only a direct-host stat is accepted.
+// attached to the old workload; when stopped, a direct-host stat or read-only
+// Docker daemon bind-create probe verifies host path existence.
 // This is existence/attachment evidence, not a data integrity/restore test.
 func (c *Client) VerifyStorageRequirement(ctx context.Context, req StorageRequirement) error {
 	info, err := c.Info(ctx)
@@ -267,10 +336,12 @@ func (c *Client) VerifyStorageRequirement(ctx context.Context, req StorageRequir
 			if attached[src] {
 				continue
 			}
-			if !detectRunningInContainer() {
+			if !isRunningInContainer() {
 				if _, err := os.Stat(src); err == nil {
 					continue
 				}
+			} else if c.verifyHostBindViaDocker(ctx, src) {
+				continue
 			}
 			return fmt.Errorf("original host bind %q is not verified on owner node %s", src, req.OwnerNode)
 		}

@@ -316,3 +316,78 @@ func TestInspectStatefulStorageStatusAndPin(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyStoppedHostBindInContainerizedAgent(t *testing.T) {
+	orig := isRunningInContainer
+	isRunningInContainer = func() bool { return true }
+	t.Cleanup(func() { isRunningInContainer = orig })
+
+	t.Run("existing-host-bind-passes-and-cleans-up-probe", func(t *testing.T) {
+		deleted := false
+		var probedSource string
+		c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/info"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"Swarm": map[string]string{"NodeID": "wrk-2"}})
+			case strings.HasSuffix(r.URL.Path, "/images/json"):
+				_ = json.NewEncoder(w).Encode([]map[string]string{{"Id": "sha256:localimg"}})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+				var body struct {
+					HostConfig struct {
+						Mounts []struct {
+							Type     string `json:"Type"`
+							Source   string `json:"Source"`
+							ReadOnly bool   `json:"ReadOnly"`
+						} `json:"Mounts"`
+					} `json:"HostConfig"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if len(body.HostConfig.Mounts) != 1 || body.HostConfig.Mounts[0].Type != "bind" || !body.HostConfig.Mounts[0].ReadOnly {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				probedSource = body.HostConfig.Mounts[0].Source
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "probe-ctr-1"})
+			case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/containers/probe-ctr-1"):
+				deleted = true
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		err := c.VerifyStorageRequirement(context.Background(), StorageRequirement{
+			OwnerNode: "wrk-2",
+			Binds:     []string{"/root/agent2api/data"},
+		})
+		if err != nil {
+			t.Fatalf("expected stopped host bind probe to succeed, got %v", err)
+		}
+		if probedSource != "/root/agent2api/data" || !deleted {
+			t.Fatalf("unexpected probe state: source=%q deleted=%v", probedSource, deleted)
+		}
+	})
+
+	t.Run("missing-host-bind-rejected", func(t *testing.T) {
+		c := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/info"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"Swarm": map[string]string{"NodeID": "wrk-2"}})
+			case strings.HasSuffix(r.URL.Path, "/images/json"):
+				_ = json.NewEncoder(w).Encode([]map[string]string{{"Id": "sha256:localimg"}})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"invalid mount config for type \"bind\": bind source path does not exist: /missing"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		err := c.VerifyStorageRequirement(context.Background(), StorageRequirement{
+			OwnerNode: "wrk-2",
+			Binds:     []string{"/missing"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "original host bind") {
+			t.Fatalf("expected missing host bind failure, got %v", err)
+		}
+	})
+}
