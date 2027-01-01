@@ -42,6 +42,152 @@ func storageProofFrom(ctx context.Context) *StorageProof {
 	return p
 }
 
+// ServiceStorageStatus summarizes live Swarm stateful storage ownership and
+// recovery state observed on the Swarm manager.
+type ServiceStorageStatus struct {
+	ServiceExists      bool     `json:"service_exists"`
+	ServiceID          string   `json:"service_id,omitempty"`
+	Version            uint64   `json:"version,omitempty"`
+	ManagerNode        string   `json:"manager_node,omitempty"`
+	ClusterID          string   `json:"cluster_id,omitempty"`
+	Stateful           bool     `json:"stateful"`
+	StorageNodeID      string   `json:"storage_node_id,omitempty"`
+	LabelRecorded      bool     `json:"label_recorded"`
+	ConstraintPinned   bool     `json:"constraint_pinned"`
+	ObservedNodeIDs    []string `json:"observed_node_ids,omitempty"`
+	RunningNodeIDs     []string `json:"running_node_ids,omitempty"`
+	RunningContainerID string   `json:"running_container_id,omitempty"`
+	Volumes            []string `json:"volumes,omitempty"`
+	Binds              []string `json:"binds,omitempty"`
+	Replicas           uint64   `json:"replicas"`
+	Status             string   `json:"status"` // stateless | not_deployed | pinned | inferred | ambiguous | owner_unavailable | missing_service
+	Reason             string   `json:"reason,omitempty"`
+}
+
+func extractSwarmStorageMounts(spec map[string]any) (volumes []string, binds []string) {
+	tt, _ := spec["TaskTemplate"].(map[string]any)
+	cs, _ := tt["ContainerSpec"].(map[string]any)
+	mounts, _ := cs["Mounts"].([]any)
+	for _, raw := range mounts {
+		mount, _ := raw.(map[string]any)
+		source, _ := mount["Source"].(string)
+		kind, _ := mount["Type"].(string)
+		if source == "" {
+			continue
+		}
+		if kind == "volume" {
+			volumes = append(volumes, source)
+		}
+		if kind == "bind" {
+			if ro, _ := mount["ReadOnly"].(bool); !ro {
+				binds = append(binds, source)
+			}
+		}
+	}
+	sort.Strings(volumes)
+	sort.Strings(binds)
+	return volumes, binds
+}
+
+// InspectStatefulStorageStatus inspects the Swarm manager for authoritative
+// storage ownership metadata and classifies whether manual recovery is required.
+func (c *Client) InspectStatefulStorageStatus(ctx context.Context, name string, expectStateful, previouslyDeployed bool) (*ServiceStorageStatus, error) {
+	out := &ServiceStorageStatus{
+		Stateful: expectStateful,
+		Status:   "stateless",
+	}
+	if info, err := c.Info(ctx); err == nil && info != nil {
+		out.ManagerNode = info.Swarm.NodeID
+		if info.Swarm.Cluster != nil {
+			out.ClusterID = info.Swarm.Cluster.ID
+		}
+	}
+
+	current, err := c.InspectSwarmService(ctx, name)
+	if dockerNotFound(err) {
+		if !expectStateful {
+			out.Status = "stateless"
+		} else if previouslyDeployed {
+			out.Status = "missing_service"
+			out.Reason = "previously deployed stateful service missing; confirm data migration/restore before recreating"
+		} else {
+			out.Status = "not_deployed"
+		}
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	out.ServiceExists = true
+	out.ServiceID = current.ID
+	out.Version = current.Version.Index
+	out.Replicas = swarmSpecReplicas(current.Spec)
+	out.Volumes, out.Binds = extractSwarmStorageMounts(current.Spec)
+	out.Stateful = expectStateful || statefulSwarmSpec(current.Spec)
+	if !out.Stateful {
+		out.Status = "stateless"
+		return out, nil
+	}
+
+	tasks, err := c.ListSwarmServiceTasks(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	observedSet := map[string]bool{}
+	runningSet := map[string]bool{}
+	for _, t := range tasks {
+		if t.NodeID != "" && t.ContainerID != "" {
+			observedSet[t.NodeID] = true
+		}
+		if t.DesiredState == "running" && t.State == "running" && t.NodeID != "" {
+			runningSet[t.NodeID] = true
+		}
+	}
+	for nid := range observedSet {
+		out.ObservedNodeIDs = append(out.ObservedNodeIDs, nid)
+	}
+	sort.Strings(out.ObservedNodeIDs)
+	for nid := range runningSet {
+		out.RunningNodeIDs = append(out.RunningNodeIDs, nid)
+	}
+	sort.Strings(out.RunningNodeIDs)
+
+	labelOwner := storageNodeLabel(current.Spec)
+	owner := labelOwner
+	if labelOwner != "" {
+		out.LabelRecorded = true
+	} else {
+		inferred, ierr := c.inferUnlabelledStatefulNode(ctx, current.Spec, tasks)
+		if ierr != nil {
+			out.Status = "ambiguous"
+			out.Reason = ierr.Error()
+			return out, nil
+		}
+		owner = inferred
+	}
+
+	out.StorageNodeID = owner
+	out.ConstraintPinned = specHasNodePin(current.Spec, owner)
+	for _, t := range tasks {
+		if t.NodeID == owner && t.State == "running" && t.DesiredState == "running" && t.ContainerID != "" {
+			out.RunningContainerID = t.ContainerID
+			break
+		}
+	}
+	if _, err := c.checkStorageNodeInfo(ctx, owner); err != nil {
+		out.Status = "owner_unavailable"
+		out.Reason = err.Error()
+		return out, nil
+	}
+	if out.LabelRecorded {
+		out.Status = "pinned"
+	} else {
+		out.Status = "inferred"
+	}
+	return out, nil
+}
+
 // StorageRequirementForService observes the manager only. Existing unpinned
 // workloads use unambiguous historic task placement, and otherwise fail closed.
 func (c *Client) StorageRequirementForService(ctx context.Context, name string) (*StorageRequirement, error) {
@@ -67,27 +213,7 @@ func (c *Client) StorageRequirementForService(ctx context.Context, name string) 
 	if info.Swarm.Cluster != nil {
 		req.ClusterID = info.Swarm.Cluster.ID
 	}
-	tt, _ := current.Spec["TaskTemplate"].(map[string]any)
-	cs, _ := tt["ContainerSpec"].(map[string]any)
-	mounts, _ := cs["Mounts"].([]any)
-	for _, raw := range mounts {
-		mount, _ := raw.(map[string]any)
-		source, _ := mount["Source"].(string)
-		kind, _ := mount["Type"].(string)
-		if source == "" {
-			continue
-		}
-		if kind == "volume" {
-			req.Volumes = append(req.Volumes, source)
-		}
-		if kind == "bind" {
-			if ro, _ := mount["ReadOnly"].(bool); !ro {
-				req.Binds = append(req.Binds, source)
-			}
-		}
-	}
-	sort.Strings(req.Volumes)
-	sort.Strings(req.Binds)
+	req.Volumes, req.Binds = extractSwarmStorageMounts(current.Spec)
 	if len(req.Binds) > 0 {
 		tasks, err := c.ListSwarmServiceTasks(ctx, name)
 		if err != nil {

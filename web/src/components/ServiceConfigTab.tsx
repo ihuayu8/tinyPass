@@ -1339,6 +1339,12 @@ export function ServiceConfigTab({ svc, registries, nodes, initialSection, initi
               swarmCtx={swarmCtx}
               swarmLoading={swarmLoading}
               onRefreshSwarm={() => loadSwarmContext(nodeId)}
+              onStoragePinned={async (updatedConstraints) => {
+                if (updatedConstraints) {
+                  setSwarmConfig((prev) => ({ ...prev, constraints: updatedConstraints }))
+                }
+                await Promise.all([onReload(), loadSwarmContext(nodeId)])
+              }}
               onJumpGeneral={() => setSection('general')}
               replicas={replicas}
               setReplicas={setReplicas}

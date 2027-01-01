@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  api,
   type Service,
   type ServiceSwarmContext,
   type ServiceSwarmNodeSummary,
@@ -126,6 +127,7 @@ interface SwarmSchedulingPanelProps {
   swarmCtx: ServiceSwarmContext | null
   swarmLoading: boolean
   onRefreshSwarm: () => void
+  onStoragePinned?: (updatedConstraints?: string[]) => Promise<void> | void
   onJumpGeneral?: () => void
 
   // Existing top-level Service fields
@@ -166,6 +168,7 @@ export function SwarmSchedulingPanel({
   swarmCtx,
   swarmLoading,
   onRefreshSwarm,
+  onStoragePinned,
   onJumpGeneral,
   replicas,
   setReplicas,
@@ -214,7 +217,7 @@ export function SwarmSchedulingPanel({
     ),
   )
 
-  const isStateful = svc.type === 'database' || hasVolumes
+  const isStateful = svc.type === 'database' || hasVolumes || Boolean(swarmCtx?.is_stateful)
   const isGlobal = swarmConfig.mode === 'global'
   const constraints = swarmConfig.constraints ?? []
   const preferences = swarmConfig.preferences ?? []
@@ -287,10 +290,103 @@ export function SwarmSchedulingPanel({
     [matchingActiveNodes],
   )
 
+  const storageStatus = swarmCtx?.storage_status
+  const needsStorageRecovery = Boolean(
+    storageStatus && ['ambiguous', 'owner_unavailable', 'missing_service'].includes(storageStatus.status),
+  )
+  const canManageStoragePin = Boolean(
+    isStateful &&
+      swarmCtx?.control_available &&
+      storageStatus &&
+      storageStatus.status !== 'stateless' &&
+      storageStatus.status !== 'not_deployed',
+  )
+
+  const [showRepinPanel, setShowRepinPanel] = useState(false)
+  const [selectedStorageNodeId, setSelectedStorageNodeId] = useState('')
+  const [allowUnverifiedStorage, setAllowUnverifiedStorage] = useState(false)
+  const [confirmStorageMigration, setConfirmStorageMigration] = useState(false)
+  const [pinningStorage, setPinningStorage] = useState(false)
+  const [pinStorageError, setPinStorageError] = useState('')
+
   const storageOwnerNode = useMemo(
     () => (swarmCtx?.storage_node_id ? swarmNodes.find((n) => n.id === swarmCtx.storage_node_id) : undefined),
     [swarmCtx?.storage_node_id, swarmNodes],
   )
+
+  const effectiveStorageTargetId = useMemo(() => {
+    if (selectedStorageNodeId && activeReadyNodes.some((n) => n.id === selectedStorageNodeId)) {
+      return selectedStorageNodeId
+    }
+    if (storageStatus?.storage_node_id && activeReadyNodes.some((n) => n.id === storageStatus.storage_node_id)) {
+      return storageStatus.storage_node_id
+    }
+    for (const obs of storageStatus?.observed_node_ids ?? []) {
+      if (activeReadyNodes.some((n) => n.id === obs)) return obs
+    }
+    return activeReadyNodes[0]?.id ?? ''
+  }, [selectedStorageNodeId, storageStatus, activeReadyNodes])
+
+  const requiresMigrationConfirm = Boolean(
+    storageStatus?.status === 'missing_service' ||
+      (storageStatus?.label_recorded &&
+        storageStatus.storage_node_id &&
+        effectiveStorageTargetId &&
+        storageStatus.storage_node_id !== effectiveStorageTargetId),
+  )
+
+  const handleConfirmPinStorageNode = async () => {
+    if (!effectiveStorageTargetId) {
+      toast.error(lang === 'zh' ? '请先选择一个可用（Ready / Active）的 Swarm 节点' : 'Select an active/ready Swarm node first')
+      return
+    }
+    if (requiresMigrationConfirm && !confirmStorageMigration) {
+      toast.error(
+        lang === 'zh'
+          ? '切换已绑定节点或重置缺失服务前，请先勾选迁移/恢复确认项'
+          : 'Please confirm data migration/restore before switching or resetting the storage node',
+      )
+      return
+    }
+    setPinningStorage(true)
+    setPinStorageError('')
+    try {
+      const res = await api.pinServiceStorageNode(svc.id, {
+        storage_node_id: effectiveStorageTargetId,
+        allow_unverified: allowUnverifiedStorage,
+        confirm_migration: confirmStorageMigration,
+      })
+      const targetNode = swarmNodes.find((n) => n.id === res.storage_node_id)
+      const label = targetNode?.hostname || res.storage_node_id
+      toast.success(
+        res.service_missing
+          ? lang === 'zh'
+            ? `已重置服务存储归属到 ${label}，现在可以重新部署`
+            : `Reset stateful placement to ${label}. You can redeploy now.`
+          : res.verified
+            ? lang === 'zh'
+              ? `已校验存储并将数据卷绑定到节点 ${label}，现在可以重新部署`
+              : `Verified storage and pinned volume ownership to ${label}. You can redeploy now.`
+            : lang === 'zh'
+              ? `已将数据卷绑定到节点 ${label}（跳过存在性校验），现在可以重新部署`
+              : `Pinned volume ownership to ${label} (existence check skipped). You can redeploy now.`,
+      )
+      setShowRepinPanel(false)
+      setAllowUnverifiedStorage(false)
+      setConfirmStorageMigration(false)
+      if (onStoragePinned) {
+        await onStoragePinned(res.updated_constraints)
+      } else {
+        onRefreshSwarm()
+      }
+    } catch (err: any) {
+      const msg = err?.message || (lang === 'zh' ? '绑定存储节点失败' : 'Failed to pin storage node')
+      setPinStorageError(msg)
+      toast.error(msg)
+    } finally {
+      setPinningStorage(false)
+    }
+  }
 
   const storageConflict = useMemo(() => {
     if (!isStateful || !swarmCtx?.deployed || !storageOwnerNode || constraints.length === 0) return false
@@ -517,37 +613,220 @@ export function SwarmSchedulingPanel({
           {/* Stateful Pinning Safety Banner */}
           {isStateful && (
             <div
-              className={`rounded-lg border p-3 text-xs flex items-start gap-2.5 ${
-                storageConflict
-                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+              className={`rounded-lg border p-3 text-xs space-y-2.5 ${
+                storageConflict || needsStorageRecovery
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
                   : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
               }`}
             >
-              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="font-medium">
-                  {swarmCtx?.deployed
-                    ? lang === 'zh'
-                      ? '有状态持久化服务节点锁定保护'
-                      : 'Stateful Volume Pinning Protection'
-                    : lang === 'zh'
-                      ? '首次部署前可自由指定持久化卷落盘节点'
-                      : 'Choose Initial Storage Node Before First Deploy'}
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="font-medium">
+                      {needsStorageRecovery
+                        ? storageStatus?.status === 'missing_service'
+                          ? lang === 'zh'
+                            ? '原有状态 Swarm 服务已不存在，需要确认存储归属后恢复'
+                            : 'Previously Deployed Stateful Service Missing in Swarm'
+                          : storageStatus?.status === 'owner_unavailable'
+                            ? lang === 'zh'
+                              ? '本地数据卷归属节点当前不可用'
+                              : 'Local Volume Owner Node Unavailable'
+                            : lang === 'zh'
+                              ? '无法自动确定原始本地卷节点（部署将被拦截）'
+                              : 'Cannot Automatically Determine Original Local Volume Node'
+                        : swarmCtx?.deployed
+                          ? lang === 'zh'
+                            ? '有状态持久化服务节点锁定保护'
+                            : 'Stateful Volume Pinning Protection'
+                          : lang === 'zh'
+                            ? '首次部署前可自由指定持久化卷落盘节点'
+                            : 'Choose Initial Storage Node Before First Deploy'}
+                    </div>
+                    <div className="text-[11px] opacity-90 leading-relaxed">
+                      {needsStorageRecovery ? (
+                        storageStatus?.status === 'missing_service' ? (
+                          lang === 'zh'
+                            ? '控制面记录该有状态服务曾部署过，但当前 Swarm 中未找到对应服务。请先确认数据已备份或恢复到目标节点，然后在下方确认并绑定目标存储节点后重新部署。'
+                            : 'This stateful service was previously deployed but is now missing from Swarm. Verify backups/restore and confirm the target storage node below before redeploying.'
+                        ) : storageStatus?.status === 'owner_unavailable' ? (
+                          lang === 'zh'
+                            ? `当前绑定的存储节点（${storageOwnerNode?.hostname || storageStatus?.storage_node_id}）处于离线或不可调度状态。请先恢复该节点，或在完成数据迁移/恢复后在下方重新绑定到新的健康节点。`
+                            : `Pinned storage owner (${storageOwnerNode?.hostname || storageStatus?.storage_node_id}) is not ready/active. Restore that node or migrate/restore backups and re-pin below.`
+                        ) : (
+                          lang === 'zh'
+                            ? '该存量 Swarm 服务缺少 tinypass.storage_node 标签，且当前历史任务无法唯一指向单个节点（0 副本或曾在多个节点运行）。为防止数据丢失，直接部署会被拒绝；请核对数据实际所在节点并在下方手动确认绑定。'
+                            : 'This legacy Swarm service lacks the tinypass.storage_node label and task history cannot uniquely identify a single owner node (0 tasks or multi-node history). Verify where the data lives and pin the storage node below before redeploying.'
+                        )
+                      ) : swarmCtx?.deployed ? (
+                        storageConflict ? (
+                          lang === 'zh'
+                            ? `该服务的本地数据卷已绑定在节点 ${storageOwnerNode?.hostname || swarmCtx.storage_node_id}，当前调度约束与该节点冲突，直接部署将被拒绝以防止数据丢失。如需迁移节点，请先使用「备份与恢复」迁移数据。`
+                            : `Local storage is pinned to ${storageOwnerNode?.hostname || swarmCtx.storage_node_id}, which conflicts with current constraints. Migrate/restore data first.`
+                        ) : lang === 'zh' ? (
+                          `该服务已挂载持久化卷${storageOwnerNode ? `（当前绑定节点：${storageOwnerNode.hostname}）` : swarmCtx.storage_node_id ? `（当前绑定节点：${swarmCtx.storage_node_id.slice(0, 12)}）` : ''}。为防止跨节点丢失本地卷数据，Swarm 会保持数据卷与原节点绑定；如需迁移至新节点请先备份/迁移数据再重新绑定。`
+                        ) : (
+                          `This service uses persistent local volumes${storageOwnerNode ? ` (pinned to ${storageOwnerNode.hostname})` : ''}. Migrate/restore backups before moving to another node.`
+                        )
+                      ) : lang === 'zh' ? (
+                        '该服务尚未首次部署，您现在可以点击下方任意活跃 Swarm 节点作为首次落盘目标节点，首次部署成功后数据卷将自动绑定到该节点。'
+                      ) : (
+                        'Not deployed yet: pick any active Swarm node below to place the initial volume on that node.'
+                      )}
+                    </div>
+
+                    {storageStatus && ((storageStatus.volumes?.length ?? 0) > 0 || (storageStatus.binds?.length ?? 0) > 0 || (storageStatus.observed_node_ids?.length ?? 0) > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10px] font-mono">
+                        {(storageStatus.volumes ?? []).map((vol) => (
+                          <Badge key={`vol-${vol}`} variant="outline" className="text-[10px] font-mono border-current/30 text-current">
+                            volume: {vol}
+                          </Badge>
+                        ))}
+                        {(storageStatus.binds ?? []).map((bind) => (
+                          <Badge key={`bind-${bind}`} variant="outline" className="text-[10px] font-mono border-current/30 text-current">
+                            bind: {bind}
+                          </Badge>
+                        ))}
+                        {(storageStatus.observed_node_ids ?? []).length > 0 && (
+                          <span className="opacity-80">
+                            {lang === 'zh' ? '历史节点: ' : 'Observed nodes: '}
+                            {(storageStatus.observed_node_ids ?? [])
+                              .map((nid) => swarmNodes.find((n) => n.id === nid)?.hostname || nid.slice(0, 12))
+                              .join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <div className="text-[11px] opacity-90 leading-relaxed">
-                  {swarmCtx?.deployed
-                    ? storageConflict
+
+                {canManageStoragePin && !needsStorageRecovery && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 shrink-0 text-[11px] border-current/30 bg-background/40"
+                    onClick={() => {
+                      setShowRepinPanel((v) => !v)
+                      setPinStorageError('')
+                    }}
+                  >
+                    <MapPin className="h-3 w-3" />
+                    {showRepinPanel
                       ? lang === 'zh'
-                        ? `该服务的本地数据卷已绑定在节点 ${storageOwnerNode?.hostname || swarmCtx.storage_node_id}，当前调度约束与该节点冲突，直接部署将被拒绝以防止数据丢失。如需迁移节点，请先使用「备份与恢复」迁移数据。`
-                        : `Local storage is pinned to ${storageOwnerNode?.hostname || swarmCtx.storage_node_id}, which conflicts with current constraints. Migrate/restore data first.`
+                        ? '收起'
+                        : 'Close'
                       : lang === 'zh'
-                        ? `该服务已挂载持久化卷${storageOwnerNode ? `（当前绑定节点：${storageOwnerNode.hostname}）` : ''}。为防止跨节点丢失本地卷数据，Swarm 会保持数据卷与原节点绑定；如需迁移至新节点请使用「数据卷备份 / 连接与备份」先导出数据。`
-                        : `This service uses persistent local volumes${storageOwnerNode ? ` (pinned to ${storageOwnerNode.hostname})` : ''}. Migrate/restore backups before moving to another node.`
-                    : lang === 'zh'
-                      ? '该服务尚未首次部署，您现在可以点击下方任意活跃 Swarm 节点作为首次落盘目标节点，首次部署成功后数据卷将自动绑定到该节点。'
-                      : 'Not deployed yet: pick any active Swarm node below to place the initial volume on that node.'}
-                </div>
+                        ? '迁移后重新绑定'
+                        : 'Re-pin Storage'}
+                  </Button>
+                )}
               </div>
+
+              {canManageStoragePin && (needsStorageRecovery || showRepinPanel) && (
+                <div className="rounded-md border border-current/25 bg-background/60 p-3 space-y-2.5 text-foreground">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex-1 min-w-[200px]">
+                      <Label className="text-[11px] text-muted-foreground mb-1 block">
+                        {lang === 'zh' ? '选择数据卷归属的 Swarm 节点' : 'Target Swarm Storage Node'}
+                      </Label>
+                      <Select
+                        value={effectiveStorageTargetId}
+                        onValueChange={(v) => {
+                          setSelectedStorageNodeId(v)
+                          setPinStorageError('')
+                        }}
+                        disabled={pinningStorage || activeReadyNodes.length === 0}
+                      >
+                        <SelectTrigger className="h-8 text-xs font-mono">
+                          <SelectValue placeholder={lang === 'zh' ? '选择活跃节点...' : 'Select active node...'} />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {activeReadyNodes.map((n) => (
+                            <SelectItem key={n.id} value={n.id} className="text-xs font-mono">
+                              {n.hostname || n.id.slice(0, 12)} ({n.role} · {n.id.slice(0, 12)})
+                              {n.id === storageStatus?.storage_node_id
+                                ? lang === 'zh'
+                                  ? ' [当前绑定]'
+                                  : ' [Current]'
+                                : ''}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="pt-5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-8 text-xs"
+                        disabled={
+                          pinningStorage ||
+                          !effectiveStorageTargetId ||
+                          (requiresMigrationConfirm && !confirmStorageMigration)
+                        }
+                        onClick={handleConfirmPinStorageNode}
+                      >
+                        {pinningStorage ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <MapPin className="h-3.5 w-3.5" />}
+                        {lang === 'zh' ? '确认并绑定存储节点' : 'Confirm & Pin Storage Node'}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {storageStatus && storageStatus.replicas > 0 && storageStatus.storage_node_id !== effectiveStorageTargetId && (
+                    <div className="text-[11px] text-amber-300">
+                      {lang === 'zh'
+                        ? '提示：服务当前处于运行状态，切换到其他节点前请先停止服务（副本数为 0）。'
+                        : 'Note: Stop the service (0 replicas) before switching storage ownership to a different node.'}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 text-[11px] text-muted-foreground">
+                    {requiresMigrationConfirm && (
+                      <label className="flex items-start gap-2 cursor-pointer select-none text-foreground">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5 accent-sky-500"
+                          checked={confirmStorageMigration}
+                          onChange={(e) => setConfirmStorageMigration(e.target.checked)}
+                        />
+                        <span>
+                          {storageStatus?.status === 'missing_service'
+                            ? lang === 'zh'
+                              ? '我已确认旧服务数据已备份或恢复到目标节点，允许重置存储绑定并在该节点重建服务'
+                              : 'I confirm previous data is backed up/restored on the target node and allow recreating the service there'
+                            : lang === 'zh'
+                              ? '我已确认数据已迁移或恢复到所选新节点，允许修改 tinypass.storage_node 归属'
+                              : 'I confirm data has been migrated/restored to the selected node and allow changing storage ownership'}
+                        </span>
+                      </label>
+                    )}
+
+                    {storageStatus?.service_exists && ((storageStatus.volumes?.length ?? 0) > 0 || (storageStatus.binds?.length ?? 0) > 0) && (
+                      <label className="flex items-start gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5 accent-sky-500"
+                          checked={allowUnverifiedStorage}
+                          onChange={(e) => setAllowUnverifiedStorage(e.target.checked)}
+                        />
+                        <span>
+                          {lang === 'zh'
+                            ? '跳过目标节点存储存在性校验（默认会先在目标节点核验原卷/目录是否存在；若打算全新初始化或在容器化 Agent 下绑定停机宿主机目录，可勾选此项）'
+                            : 'Skip storage existence verification on target node (by default the target Agent verifies prior volumes/binds exist; check this only if initializing fresh or using stopped host binds under a containerized Agent)'}
+                        </span>
+                      </label>
+                    )}
+                  </div>
+
+                  {pinStorageError && (
+                    <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 font-mono break-all">
+                      {pinStorageError}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

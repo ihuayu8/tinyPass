@@ -291,7 +291,7 @@ func (a *agentConn) checkCommandSupport(cmd string) error {
 	}
 	// Stop-only migration was introduced after capability negotiation. Never
 	// fall back to remove_app_source on an Agent that cannot confirm support.
-	if cmd == MsgDeployServiceWithBuildSecrets || cmd == MsgDeployComposeRollback || cmd == MsgStopAppSource || cmd == MsgNetworkDiagnostics || (verKnown && knownPreCommandVersion(ver, cmd)) {
+	if cmd == MsgDeployServiceWithBuildSecrets || cmd == MsgDeployComposeRollback || cmd == MsgStopAppSource || cmd == MsgNetworkDiagnostics || cmd == MsgStorageStatus || cmd == MsgPinStorageNode || (verKnown && knownPreCommandVersion(ver, cmd)) {
 		return a.unsupportedErr(cmd)
 	}
 	return nil
@@ -310,7 +310,7 @@ func (a *agentConn) send(ctx context.Context, env Envelope) error {
 	// Cancelling an in-flight WebSocket write closes the shared Agent connection.
 	// Finish this frame even if the user has already switched tasks or tabs.
 	switch env.Type {
-	case MsgFollowLogs, MsgStopLogs, MsgFetchLogs, MsgListTasks, MsgSwarmInspect, MsgNetworkDiagnostics:
+	case MsgFollowLogs, MsgStopLogs, MsgFetchLogs, MsgListTasks, MsgSwarmInspect, MsgNetworkDiagnostics, MsgStorageStatus:
 		ctx = context.WithoutCancel(ctx)
 	}
 	wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

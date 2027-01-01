@@ -449,3 +449,211 @@ func TestSessionAttachmentOnlyMessagePersistsAndSendsMultimodalPayload(t *testin
 		t.Fatalf("expected image_url part, got %+v", part1)
 	}
 }
+
+func TestSessionRetriesTransientUpstreamFailureBeforeOutput(t *testing.T) {
+	var attempts int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&attempts, 1)
+		if n == 1 {
+			http.Error(w, "upstream gateway timeout", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"重试后成功恢复\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	svc, _, u := newTestService(t)
+	ctx := context.Background()
+	if err := svc.SaveConfig(ctx, Config{Provider: "custom", BaseURL: srv.URL, APIKey: "test", Model: "mock"}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	sess, err := svc.CreateSession(ctx, u, PageContext{Lang: "zh"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := svc.StartSessionMessage(ctx, u, sess.ID, "测试瞬断重试", nil, PageContext{Lang: "zh"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	detail := waitNotRunning(t, svc, u, sess.ID)
+	last := detail.Messages[len(detail.Messages)-1]
+	if last.Status != "done" || last.Content != "重试后成功恢复" {
+		t.Fatalf("expected retry success, got status=%q content=%q error=%q", last.Status, last.Content, last.Error)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 2 {
+		t.Fatalf("expected 2 attempts, got %d", got)
+	}
+}
+
+func TestSessionAutoContinuesOnLengthLimitAndSurfacesInlineSSEError(t *testing.T) {
+	t.Run("auto-continues on finish_reason=length", func(t *testing.T) {
+		var calls int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := atomic.AddInt32(&calls, 1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if n == 1 {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"第一段内容，\"},\"finish_reason\":\"length\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			} else {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"第二段续写完成。\"},\"finish_reason\":\"stop\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		svc, _, u := newTestService(t)
+		ctx := context.Background()
+		_ = svc.SaveConfig(ctx, Config{Provider: "custom", BaseURL: srv.URL, APIKey: "test", Model: "mock"})
+		sess, _ := svc.CreateSession(ctx, u, PageContext{Lang: "zh"})
+		if _, err := svc.StartSessionMessage(ctx, u, sess.ID, "生成长报告", nil, PageContext{Lang: "zh"}); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		detail := waitNotRunning(t, svc, u, sess.ID)
+		last := detail.Messages[len(detail.Messages)-1]
+		if last.Status != "done" || last.Content != "第一段内容，第二段续写完成。" {
+			t.Fatalf("expected stitched continuation, got status=%q content=%q error=%q", last.Status, last.Content, last.Error)
+		}
+		if atomic.LoadInt32(&calls) != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", atomic.LoadInt32(&calls))
+		}
+	})
+
+	t.Run("surfaces inline SSE error instead of silent stop", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, "data: {\"error\":{\"type\":\"server_error\",\"message\":\"upstream quota exceeded\"}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		svc, _, u := newTestService(t)
+		ctx := context.Background()
+		_ = svc.SaveConfig(ctx, Config{Provider: "custom", BaseURL: srv.URL, APIKey: "test", Model: "mock"})
+		sess, _ := svc.CreateSession(ctx, u, PageContext{Lang: "zh"})
+		if _, err := svc.StartSessionMessage(ctx, u, sess.ID, "test inline error", nil, PageContext{Lang: "zh"}); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		detail := waitNotRunning(t, svc, u, sess.ID)
+		last := detail.Messages[len(detail.Messages)-1]
+		if last.Status != "error" || !strings.Contains(last.Error, "upstream quota exceeded") {
+			t.Fatalf("expected inline error surfaced, got status=%q error=%q", last.Status, last.Error)
+		}
+	})
+}
+
+func TestSessionBroadcastsToMultipleConcurrentSubscribers(t *testing.T) {
+	srv := httptest.NewServer(sseHandler([]string{"1", "2", "3", "4", "5"}, 40*time.Millisecond))
+	defer srv.Close()
+
+	svc, _, u := newTestService(t)
+	ctx := context.Background()
+	_ = svc.SaveConfig(ctx, Config{Provider: "custom", BaseURL: srv.URL, APIKey: "test", Model: "mock"})
+	sess, _ := svc.CreateSession(ctx, u, PageContext{})
+	if _, err := svc.StartSessionMessage(ctx, u, sess.ID, "broadcast", nil, PageContext{}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	results := make([]string, 2)
+	errs := make([]error, 2)
+	subCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var sb strings.Builder
+			errs[idx] = svc.SubscribeSession(subCtx, u, sess.ID, 0, func(evt StreamEvent) {
+				if evt.Type == "delta" {
+					sb.WriteString(evt.Content)
+				}
+			}, nil)
+			results[idx] = sb.String()
+		}(i)
+	}
+	wg.Wait()
+
+	for i := 0; i < 2; i++ {
+		if errs[i] != nil {
+			t.Fatalf("subscriber %d failed: %v", i, errs[i])
+		}
+		if results[i] != "12345" {
+			t.Fatalf("subscriber %d got %q, want 12345", i, results[i])
+		}
+	}
+}
+
+func TestSessionPreservesReasoningAndDuplicateIndexToolCalls(t *testing.T) {
+	var round int32
+	var mu sync.Mutex
+	var round2Messages []any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := atomic.AddInt32(&round, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step\"}}]}\n\n")
+			// Two parallel tool calls both reporting index=0 (as some Gemini-compatible gateways do)
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"list_projects\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"list_alerts\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		} else {
+			mu.Lock()
+			round2Messages, _ = body["messages"].([]any)
+			mu.Unlock()
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"全部完成\"},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	svc, _, u := newTestService(t)
+	ctx := context.Background()
+	_ = svc.SaveConfig(ctx, Config{Provider: "deepseek", BaseURL: srv.URL, APIKey: "test", Model: "deepseek-reasoner"})
+	sess, _ := svc.CreateSession(ctx, u, PageContext{Lang: "zh"})
+	if _, err := svc.StartSessionMessage(ctx, u, sess.ID, "检查项目和告警", nil, PageContext{Lang: "zh"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	detail := waitNotRunning(t, svc, u, sess.ID)
+	last := detail.Messages[len(detail.Messages)-1]
+	if last.Status != "done" || last.Content != "全部完成" {
+		t.Fatalf("expected done, got status=%q content=%q error=%q", last.Status, last.Content, last.Error)
+	}
+	if len(last.Tools) != 2 || last.Tools[0].Name != "list_projects" || last.Tools[1].Name != "list_alerts" {
+		t.Fatalf("expected 2 distinct tools, got %+v", last.Tools)
+	}
+
+	mu.Lock()
+	msgs := round2Messages
+	mu.Unlock()
+	foundReasoning := false
+	for _, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		if m["role"] == "assistant" && m["reasoning_content"] == "plan step" {
+			foundReasoning = true
+		}
+	}
+	if !foundReasoning {
+		t.Fatalf("expected reasoning_content echoed on assistant tool_calls message, got %+v", msgs)
+	}
+}

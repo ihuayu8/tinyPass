@@ -1093,6 +1093,26 @@ export interface ServiceSwarmNodeSummary {
   running_tasks: number
 }
 
+export interface ServiceStorageStatus {
+  service_exists: boolean
+  service_id?: string
+  version?: number
+  manager_node?: string
+  cluster_id?: string
+  stateful: boolean
+  storage_node_id?: string
+  label_recorded: boolean
+  constraint_pinned: boolean
+  observed_node_ids?: string[]
+  running_node_ids?: string[]
+  running_container_id?: string
+  volumes?: string[]
+  binds?: string[]
+  replicas: number
+  status: 'stateless' | 'not_deployed' | 'pinned' | 'inferred' | 'ambiguous' | 'owner_unavailable' | 'missing_service'
+  reason?: string
+}
+
 export interface ServiceSwarmContext {
   swarm_active: boolean
   control_available: boolean
@@ -1103,6 +1123,7 @@ export interface ServiceSwarmContext {
   is_stateful: boolean
   deployed: boolean
   storage_node_id?: string
+  storage_status?: ServiceStorageStatus
   nodes: ServiceSwarmNodeSummary[]
   label_keys: string[]
   label_values: Record<string, string[]>
@@ -2156,6 +2177,22 @@ export const api = {
     const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
     return request<ServiceSwarmContext>(`/api/v1/services/${id}/swarm-nodes${qs}`)
   },
+  pinServiceStorageNode: (
+    id: string,
+    body: { storage_node_id: string; allow_unverified?: boolean; confirm_migration?: boolean },
+  ) =>
+    request<{
+      status: string
+      storage_node_id: string
+      previous_storage_node_id?: string
+      verified: boolean
+      service_missing?: boolean
+      storage_status?: ServiceStorageStatus
+      updated_constraints?: string[]
+    }>(`/api/v1/services/${id}/storage-node`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   scaleService: (id: string, replicas: number) =>
     request<{ replicas: number; status: string }>(`/api/v1/services/${id}/scale`, {
       method: 'POST',
@@ -2514,6 +2551,7 @@ export const api = {
 async function consumeSSE(
   res: Response,
   onEvent: (evt: AIStreamEvent) => void,
+  onActivity?: () => void,
 ): Promise<void> {
   if (!res.ok || !res.body) {
     let msg = res.statusText
@@ -2526,12 +2564,8 @@ async function consumeSSE(
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const parts = buffer.split('\n\n')
-    buffer = parts.pop() || ''
+
+  const flushParts = (parts: string[]) => {
     for (const part of parts) {
       for (const line of part.split('\n')) {
         const trimmed = line.trim()
@@ -2544,6 +2578,21 @@ async function consumeSSE(
       }
     }
   }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    onActivity?.()
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() || ''
+    flushParts(parts)
+  }
+
+  buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
+  if (buffer.trim()) {
+    flushParts(buffer.split('\n\n'))
+  }
 }
 
 export async function streamAISession(
@@ -2551,6 +2600,7 @@ export async function streamAISession(
   after: number,
   onEvent: (evt: AIStreamEvent) => void,
   signal?: AbortSignal,
+  onActivity?: () => void,
 ): Promise<void> {
   const res = await fetch(`/api/v1/ai/sessions/${id}/stream?after=${after}`, {
     method: 'GET',
@@ -2558,7 +2608,7 @@ export async function streamAISession(
     headers: { Accept: 'text/event-stream' },
     signal,
   })
-  await consumeSSE(res, onEvent)
+  await consumeSSE(res, onEvent, onActivity)
 }
 
 export async function streamAIChat(

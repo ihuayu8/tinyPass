@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
   AlertCircle,
+  ArrowDown,
   Bot,
   Brain,
   CheckCircle2,
@@ -161,6 +162,7 @@ export const AI_PROVIDER_PRESETS: {
 ]
 
 const SESSION_KEY = 'tinypass_ai_session_v1'
+const SCROLL_BOTTOM_THRESHOLD = 40
 
 function detectPageContext(pathname: string) {
   const svcMatch = pathname.match(/^\/services\/([^/]+)/)
@@ -375,16 +377,174 @@ export function AIAssistant({
   const [pendingAttachments, setPendingAttachments] = useState<AIAttachment[]>([])
   const [dragActive, setDragActive] = useState(false)
   const [previewImage, setPreviewImage] = useState<{ name: string; src: string } | null>(null)
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
+  const attemptAbortRef = useRef<AbortController | null>(null)
   const retryTimerRef = useRef<number | null>(null)
+  const watchdogTimerRef = useRef<number | null>(null)
+  const lastStreamActivityRef = useRef(0)
   const cursorRef = useRef(0)
   const sessionIdRef = useRef('')
   const openRef = useRef(open)
+  const prevOpenRef = useRef(open)
+  const streamingRef = useRef(false)
+  streamingRef.current = streaming
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const shouldAutoScrollRef = useRef(true)
+  const programmaticSmoothRef = useRef(false)
+  const smoothScrollTimerRef = useRef<number | null>(null)
+  const lastScrollTopRef = useRef(0)
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const pageCtx = useMemo(() => detectPageContext(location.pathname), [location.pathname])
+
+  const getDistanceFromBottom = (el: HTMLElement) =>
+    Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
+
+  const clearSmoothScrollTimer = useCallback(() => {
+    if (smoothScrollTimerRef.current !== null) {
+      window.clearTimeout(smoothScrollTimerRef.current)
+      smoothScrollTimerRef.current = null
+    }
+  }, [])
+
+  const syncScrollToBottomButton = useCallback((el: HTMLElement | null) => {
+    if (!el) {
+      setShowScrollToBottom(false)
+      return
+    }
+    const shouldShow = getDistanceFromBottom(el) > SCROLL_BOTTOM_THRESHOLD
+    setShowScrollToBottom((prev) => (prev === shouldShow ? prev : shouldShow))
+  }, [])
+
+  const scheduleSmoothScrollFinish = useCallback(() => {
+    clearSmoothScrollTimer()
+    smoothScrollTimerRef.current = window.setTimeout(() => {
+      smoothScrollTimerRef.current = null
+      if (!programmaticSmoothRef.current) return
+      programmaticSmoothRef.current = false
+      const el = scrollRef.current
+      if (!el) return
+      if (shouldAutoScrollRef.current) {
+        el.scrollTop = el.scrollHeight
+        lastScrollTopRef.current = el.scrollTop
+        setShowScrollToBottom(false)
+      } else {
+        syncScrollToBottomButton(el)
+      }
+    }, 160)
+  }, [clearSmoothScrollTimer, syncScrollToBottomButton])
+
+  const resetAutoScroll = useCallback(() => {
+    shouldAutoScrollRef.current = true
+    programmaticSmoothRef.current = false
+    clearSmoothScrollTimer()
+    setShowScrollToBottom(false)
+  }, [clearSmoothScrollTimer])
+
+  const handleScrollToBottomClick = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    shouldAutoScrollRef.current = true
+    programmaticSmoothRef.current = true
+    setShowScrollToBottom(false)
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    scheduleSmoothScrollFinish()
+  }, [scheduleSmoothScrollFinish])
+
+  const handleMessagesScroll = useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      const el = e.currentTarget
+      const distance = getDistanceFromBottom(el)
+      const deltaTop = el.scrollTop - lastScrollTopRef.current
+      lastScrollTopRef.current = el.scrollTop
+
+      if (deltaTop < 0) {
+        if (distance > 1) {
+          clearSmoothScrollTimer()
+          programmaticSmoothRef.current = false
+          shouldAutoScrollRef.current = false
+          syncScrollToBottomButton(el)
+        } else {
+          setShowScrollToBottom(false)
+        }
+        return
+      }
+
+      if (distance <= SCROLL_BOTTOM_THRESHOLD) {
+        if (deltaTop > 0 || distance <= 1 || programmaticSmoothRef.current) {
+          clearSmoothScrollTimer()
+          programmaticSmoothRef.current = false
+          shouldAutoScrollRef.current = true
+        }
+        setShowScrollToBottom(false)
+        return
+      }
+
+      if (programmaticSmoothRef.current) {
+        scheduleSmoothScrollFinish()
+        return
+      }
+
+      syncScrollToBottomButton(el)
+    },
+    [clearSmoothScrollTimer, scheduleSmoothScrollFinish, syncScrollToBottomButton],
+  )
+
+  const handleMessagesWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      const el = scrollRef.current
+      if (!el || el.scrollHeight <= el.clientHeight + 2) return
+      if (e.deltaY < 0 && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        clearSmoothScrollTimer()
+        programmaticSmoothRef.current = false
+        shouldAutoScrollRef.current = false
+      }
+    },
+    [clearSmoothScrollTimer],
+  )
+
+  const handleMessagesTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const touch = e.touches[0]
+    touchStartRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null
+  }, [])
+
+  const handleMessagesTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const touch = e.touches[0]
+      const prev = touchStartRef.current
+      if (!touch || !prev) return
+      const dx = touch.clientX - prev.x
+      const dy = touch.clientY - prev.y
+      const el = scrollRef.current
+      // Finger dragging downward scrolls the message viewport upward toward older messages.
+      if (dy > 4 && Math.abs(dy) > Math.abs(dx) && el && el.scrollHeight > el.clientHeight + 2) {
+        clearSmoothScrollTimer()
+        programmaticSmoothRef.current = false
+        shouldAutoScrollRef.current = false
+      }
+      touchStartRef.current = { x: touch.clientX, y: touch.clientY }
+    },
+    [clearSmoothScrollTimer],
+  )
+
+  const handleMessagesTouchEnd = useCallback(() => {
+    touchStartRef.current = null
+  }, [])
+
+  const handleMessagesPointerDown = useCallback(() => {
+    if (!programmaticSmoothRef.current) return
+    clearSmoothScrollTimer()
+    programmaticSmoothRef.current = false
+    const el = scrollRef.current
+    if (el && getDistanceFromBottom(el) > SCROLL_BOTTOM_THRESHOLD) {
+      shouldAutoScrollRef.current = false
+      syncScrollToBottomButton(el)
+    }
+  }, [clearSmoothScrollTimer, syncScrollToBottomButton])
 
   const loadConfig = async () => {
     try {
@@ -399,11 +559,58 @@ export function AIAssistant({
     } catch {}
   }
 
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+  useLayoutEffect(() => {
+    const justOpened = open && !prevOpenRef.current
+    prevOpenRef.current = open
+    if (!open) return
+    if (justOpened) {
+      resetAutoScroll()
     }
-  }, [messages, streaming])
+    const el = scrollRef.current
+    if (!el) return
+    if (messages.length === 0) {
+      resetAutoScroll()
+      lastScrollTopRef.current = 0
+      return
+    }
+    if (programmaticSmoothRef.current) return
+    if (shouldAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight
+      lastScrollTopRef.current = el.scrollTop
+      setShowScrollToBottom(false)
+    } else {
+      syncScrollToBottomButton(el)
+    }
+  }, [messages, streaming, open, resetAutoScroll, syncScrollToBottomButton])
+
+  useEffect(() => {
+    if (!open) return
+    const scrollEl = scrollRef.current
+    const contentEl = contentRef.current
+    if (!scrollEl || !contentEl || typeof ResizeObserver === 'undefined') return
+
+    const handleResize = (isViewportResize: boolean) => {
+      if (programmaticSmoothRef.current) return
+      if (shouldAutoScrollRef.current && (streamingRef.current || isViewportResize)) {
+        scrollEl.scrollTop = scrollEl.scrollHeight
+        lastScrollTopRef.current = scrollEl.scrollTop
+        setShowScrollToBottom(false)
+      } else {
+        syncScrollToBottomButton(scrollEl)
+      }
+    }
+
+    const viewportObserver = new ResizeObserver(() => handleResize(true))
+    const contentObserver = new ResizeObserver(() => handleResize(false))
+    viewportObserver.observe(scrollEl)
+    contentObserver.observe(contentEl)
+    return () => {
+      viewportObserver.disconnect()
+      contentObserver.disconnect()
+    }
+  }, [open, syncScrollToBottomButton])
+
+  useEffect(() => () => clearSmoothScrollTimer(), [clearSmoothScrollTimer])
 
   const contextLabel = useMemo(() => {
     if (pageCtx.service_id) {
@@ -558,7 +765,17 @@ export function AIAssistant({
     } catch {}
   }
 
+  const clearWatchdog = () => {
+    if (watchdogTimerRef.current !== null) {
+      window.clearTimeout(watchdogTimerRef.current)
+      watchdogTimerRef.current = null
+    }
+  }
+
   const stopConnection = () => {
+    clearWatchdog()
+    attemptAbortRef.current?.abort()
+    attemptAbortRef.current = null
     abortRef.current?.abort()
     abortRef.current = null
     if (retryTimerRef.current !== null) {
@@ -582,84 +799,151 @@ export function AIAssistant({
     setStreaming(true)
     let cursor = after
     let finished = false
+    let consecutiveFailures = 0
     cursorRef.current = after
+    lastStreamActivityRef.current = Date.now()
 
-    const scheduleRetry = (from: number, attempt: number) => {
-      if (abortRef.current !== ctrl) return
+    const MAX_CONSECUTIVE_FAILURES = 12
+    const SSE_STALE_TIMEOUT_MS = 35_000
+
+    const armWatchdog = (attemptCtrl: AbortController) => {
+      clearWatchdog()
+      lastStreamActivityRef.current = Date.now()
+      watchdogTimerRef.current = window.setTimeout(() => {
+        watchdogTimerRef.current = null
+        if (abortRef.current !== ctrl || attemptAbortRef.current !== attemptCtrl || finished) return
+        // No bytes (including 10s server heartbeats) for 35s: recycle stale/half-open connection.
+        attemptCtrl.abort()
+      }, SSE_STALE_TIMEOUT_MS)
+    }
+
+    const scheduleRetry = (from: number, failures: number) => {
+      if (abortRef.current !== ctrl || ctrl.signal.aborted || finished) return
       if (!openRef.current || sessionIdRef.current !== sid) return
-      if (attempt > 8) {
+      if (failures > MAX_CONSECUTIVE_FAILURES) {
         setStreaming(false)
+        toast.error(
+          lang === 'zh'
+            ? 'AI 流式连接多次中断，请重新打开助手以同步最新进度'
+            : 'AI stream disconnected repeatedly; reopen the assistant to resync',
+        )
         return
       }
       if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current)
-      const delay = Math.min(1500 * Math.pow(1.6, Math.min(attempt, 5)), 10000)
+      // Clean proxy recycles or watchdog recoveries reconnect promptly without burning failure budget.
+      const delay =
+        failures === 0 ? 400 : Math.min(1000 * Math.pow(1.6, Math.min(failures, 5)), 10000)
       retryTimerRef.current = window.setTimeout(async () => {
-        if (abortRef.current !== ctrl || !openRef.current || sessionIdRef.current !== sid) return
+        retryTimerRef.current = null
+        if (abortRef.current !== ctrl || ctrl.signal.aborted || !openRef.current || sessionIdRef.current !== sid) return
         try {
           const detail = await api.getAISession(sid)
-          if (abortRef.current !== ctrl || sessionIdRef.current !== sid) return
+          if (abortRef.current !== ctrl || ctrl.signal.aborted || sessionIdRef.current !== sid) return
+          consecutiveFailures = 0
           setMessages(detail.messages.map(toUIMessage))
           cursor = detail.cursor || 0
           cursorRef.current = cursor
           if (detail.running) {
-            connect(cursor, attempt)
+            finished = false
+            connect(cursor)
           } else {
+            finished = true
             setStreaming(false)
             void refreshSessions()
           }
         } catch {
-          scheduleRetry(from, attempt + 1)
+          consecutiveFailures = failures + 1
+          scheduleRetry(from, consecutiveFailures)
         }
       }, delay)
     }
 
-    const connect = (from: number, attempt: number) => {
-      if (!openRef.current || sessionIdRef.current !== sid) return
+    const connect = (from: number) => {
+      if (abortRef.current !== ctrl || ctrl.signal.aborted || !openRef.current || sessionIdRef.current !== sid) return
+      attemptAbortRef.current?.abort()
+      const attemptCtrl = new AbortController()
+      attemptAbortRef.current = attemptCtrl
+
+      const onOuterAbort = () => attemptCtrl.abort()
+      ctrl.signal.addEventListener('abort', onOuterAbort, { once: true })
+      armWatchdog(attemptCtrl)
+
       streamAISession(
         sid,
         from,
         (evt) => {
-          if (abortRef.current !== ctrl) return
+          if (abortRef.current !== ctrl || ctrl.signal.aborted) return
+          consecutiveFailures = 0
           if (evt.seq && evt.seq > cursor) {
             cursor = evt.seq
             cursorRef.current = cursor
           }
           if (evt.type === 'done') {
             finished = true
-            setStreaming(false)
+            clearWatchdog()
             api
               .getAISession(sid)
               .then((detail) => {
-                if (sessionIdRef.current !== sid) return
+                if (abortRef.current !== ctrl || ctrl.signal.aborted || sessionIdRef.current !== sid) return
                 setMessages(detail.messages.map(toUIMessage))
-                cursorRef.current = detail.cursor || cursor
-                setStreaming(detail.running)
+                cursor = detail.cursor || cursor
+                cursorRef.current = cursor
                 if (detail.running && openRef.current) {
-                  connect(detail.cursor || cursor, attempt + 1)
+                  finished = false
+                  setStreaming(true)
+                  connect(cursor)
                 } else {
+                  setStreaming(false)
                   void refreshSessions()
                 }
               })
-              .catch(() => {})
+              .catch(() => {
+                if (abortRef.current !== ctrl || ctrl.signal.aborted) return
+                finished = false
+                consecutiveFailures += 1
+                scheduleRetry(cursor, consecutiveFailures)
+              })
             return
           }
           setMessages((prev) => applyEventToMessages(prev, evt))
         },
-        ctrl.signal,
+        attemptCtrl.signal,
+        () => {
+          if (abortRef.current !== ctrl || attemptAbortRef.current !== attemptCtrl) return
+          consecutiveFailures = 0
+          armWatchdog(attemptCtrl)
+        },
       )
         .then(() => {
-          if (abortRef.current !== ctrl || finished) return
+          ctrl.signal.removeEventListener('abort', onOuterAbort)
+          if (attemptAbortRef.current === attemptCtrl) {
+            clearWatchdog()
+            attemptAbortRef.current = null
+          }
+          if (abortRef.current !== ctrl || ctrl.signal.aborted || finished) return
           if (openRef.current && sessionIdRef.current === sid) {
-            scheduleRetry(cursor, attempt + 1)
+            // Proxy/gateway closed the stream cleanly before "done": reconnect promptly.
+            scheduleRetry(cursor, 0)
           }
         })
         .catch((err: any) => {
-          if (err?.name === 'AbortError' || abortRef.current !== ctrl) return
-          scheduleRetry(cursor, attempt + 1)
+          ctrl.signal.removeEventListener('abort', onOuterAbort)
+          if (attemptAbortRef.current === attemptCtrl) {
+            clearWatchdog()
+            attemptAbortRef.current = null
+          }
+          if (abortRef.current !== ctrl || ctrl.signal.aborted || finished) return
+          if (err?.name === 'AbortError' && attemptCtrl.signal.aborted) {
+            // Watchdog or tab-resume aborted a stale fetch: resync and reconnect immediately.
+            scheduleRetry(cursor, 0)
+            return
+          }
+          consecutiveFailures += 1
+          scheduleRetry(cursor, consecutiveFailures)
         })
     }
 
-    connect(after, 0)
+    connect(after)
   }
 
   const loadSessionDetail = async (id: string, autoSubscribe = true) => {
@@ -674,8 +958,9 @@ export function AIAssistant({
         setStreaming(false)
         if (!detail.running) void refreshSessions()
       }
-    } catch {
-      if (sessionIdRef.current === id) {
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase()
+      if (sessionIdRef.current === id && (msg.includes('not found') || msg.includes('404'))) {
         setActiveSession('')
         setMessages([])
       }
@@ -714,10 +999,30 @@ export function AIAssistant({
     } else {
       // Closing the drawer only detaches the SSE connection; the server task keeps running.
       stopConnection()
+      resetAutoScroll()
       setStreaming(false)
       setHistoryOpen(false)
     }
-  }, [open])
+  }, [open, resetAutoScroll])
+
+  useEffect(() => {
+    if (!open || !streaming) return
+    const handleResume = () => {
+      if (document.visibilityState === 'hidden') return
+      if (!sessionIdRef.current) return
+      if (Date.now() - lastStreamActivityRef.current > 12_000) {
+        attemptAbortRef.current?.abort()
+      }
+    }
+    document.addEventListener('visibilitychange', handleResume)
+    window.addEventListener('online', handleResume)
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume)
+      window.removeEventListener('online', handleResume)
+    }
+  }, [open, streaming])
+
+  useEffect(() => () => stopConnection(), [])
 
   const addFiles = async (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList)
@@ -870,6 +1175,7 @@ export function AIAssistant({
     if (textOverride === undefined) {
       setPendingAttachments([])
     }
+    resetAutoScroll()
     setSending(true)
     const tempId = `temp-u-${Date.now()}`
     const tempUser: UIMessage = {
@@ -932,6 +1238,7 @@ export function AIAssistant({
 
   const newChat = () => {
     stopConnection()
+    resetAutoScroll()
     setActiveSession('')
     setMessages([])
     setPendingAttachments([])
@@ -947,6 +1254,7 @@ export function AIAssistant({
       return
     }
     stopConnection()
+    resetAutoScroll()
     setStreaming(false)
     setActiveSession(id)
     setMessages([])
@@ -1002,7 +1310,7 @@ export function AIAssistant({
           }
         }}
         className={cn(
-          'relative z-10 flex h-[100dvh] flex-col border-l border-border bg-background/95 shadow-2xl backdrop-blur-xl transition-all duration-200',
+          'relative z-10 flex h-[100dvh] flex-col overflow-hidden border-l border-border bg-background/95 shadow-2xl backdrop-blur-xl transition-all duration-200',
           wide ? 'w-full max-w-[700px]' : 'w-full max-w-[460px]',
         )}
       >
@@ -1022,7 +1330,7 @@ export function AIAssistant({
           </div>
         )}
         {/* Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-border/80 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-4">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500/20 via-indigo-500/20 to-emerald-500/20 border border-blue-500/30 text-blue-400">
               <Sparkles className="h-4 w-4" />
@@ -1116,7 +1424,7 @@ export function AIAssistant({
 
         {/* Conversation History Panel */}
         {historyOpen && (
-          <div className="max-h-[42dvh] space-y-1 overflow-y-auto border-b border-border/80 bg-card/60 p-2">
+          <div className="max-h-[42dvh] shrink-0 space-y-1 overflow-y-auto border-b border-border/80 bg-card/60 p-2">
             <div className="flex items-center justify-between px-1.5 pb-1">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 {lang === 'zh' ? '历史会话' : 'Conversations'}
@@ -1171,7 +1479,7 @@ export function AIAssistant({
 
         {/* Inline Model Config View */}
         {(configMode || (aiCfg && !aiCfg.configured)) && (
-          <div className="max-h-[55dvh] space-y-3 overflow-y-auto border-b border-border bg-card/70 p-4 sm:max-h-[70vh]">
+          <div className="max-h-[55dvh] shrink-0 space-y-3 overflow-y-auto border-b border-border bg-card/70 p-4 sm:max-h-[70vh]">
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-xs font-semibold">
@@ -1295,9 +1603,26 @@ export function AIAssistant({
         )}
 
         {/* Messages Scroll Area */}
-        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-          {messages.length === 0 ? (
-            <div className="flex h-full flex-col justify-center py-6 space-y-5">
+        <div className="relative min-h-0 flex-1">
+          <div
+            ref={scrollRef}
+            onScroll={handleMessagesScroll}
+            onWheel={handleMessagesWheel}
+            onTouchStart={handleMessagesTouchStart}
+            onTouchMove={handleMessagesTouchMove}
+            onTouchEnd={handleMessagesTouchEnd}
+            onTouchCancel={handleMessagesTouchEnd}
+            onPointerDown={handleMessagesPointerDown}
+            className="h-full overflow-y-auto overscroll-contain px-4 py-4 [overflow-anchor:none]"
+          >
+            <div
+              ref={contentRef}
+              className={cn(
+                messages.length === 0 ? 'flex min-h-full flex-col justify-center' : 'space-y-4',
+              )}
+            >
+              {messages.length === 0 ? (
+                <div className="flex flex-col justify-center py-6 space-y-5">
               <div className="text-center space-y-2">
                 <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500/20 via-indigo-500/15 to-emerald-500/20 border border-blue-500/25 text-blue-400">
                   <Bot className="h-5 w-5" />
@@ -1430,10 +1755,49 @@ export function AIAssistant({
               )
             })
           )}
+            </div>
+          </div>
+
+          {/* Floating Scroll-to-Bottom Icon Button */}
+          <div
+            className={cn(
+              'pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center transition-all duration-200',
+              showScrollToBottom && messages.length > 0
+                ? 'translate-y-0 opacity-100'
+                : 'translate-y-2 opacity-0',
+            )}
+          >
+            <button
+              type="button"
+              onClick={handleScrollToBottomClick}
+              tabIndex={showScrollToBottom && messages.length > 0 ? 0 : -1}
+              aria-hidden={!(showScrollToBottom && messages.length > 0)}
+              aria-label={lang === 'zh' ? '滚动到底部' : 'Scroll to bottom'}
+              title={lang === 'zh' ? '滚动到底部' : 'Scroll to bottom'}
+              className={cn(
+                'relative flex h-8 w-8 items-center justify-center rounded-full border shadow-md backdrop-blur-md transition-all duration-150',
+                'hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                showScrollToBottom && messages.length > 0
+                  ? 'pointer-events-auto cursor-pointer'
+                  : 'pointer-events-none',
+                streaming
+                  ? 'border-blue-500/45 bg-background/95 text-blue-500 shadow-blue-500/15 hover:border-blue-400/70 hover:bg-accent dark:text-blue-400'
+                  : 'border-border bg-background/95 text-muted-foreground shadow-black/15 hover:border-foreground/30 hover:bg-accent hover:text-foreground',
+              )}
+            >
+              <ArrowDown className="h-4 w-4" />
+              {streaming && (
+                <span className="absolute -top-0.5 -right-0.5 flex h-2 w-2">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-75" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-blue-500" />
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Input Composer */}
-        <div className="border-t border-border/80 bg-card/40 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3">
+        <div className="shrink-0 border-t border-border/80 bg-card/40 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3">
           <input
             ref={fileInputRef}
             type="file"

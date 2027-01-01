@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -87,11 +88,21 @@ type Service struct {
 }
 
 func NewService(st *store.Store, mcpEngine *mcp.Engine) *Service {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}).DialContext
+	transport.ResponseHeaderTimeout = 5 * time.Minute
+	transport.IdleConnTimeout = 60 * time.Second
+	transport.ExpectContinueTimeout = 2 * time.Second
+
 	return &Service{
 		store:     st,
 		mcpEngine: mcpEngine,
 		httpClient: &http.Client{
-			Timeout: 0, // streaming requests controlled by request context
+			Timeout:   0, // streaming requests controlled by request context
+			Transport: transport,
 		},
 		runs: make(map[string]*activeRun),
 	}
@@ -370,6 +381,132 @@ type oaiToolCall struct {
 	ArgsText string
 }
 
+type upstreamHTTPError struct {
+	Provider string
+	Status   int
+	Body     string
+}
+
+func (e *upstreamHTTPError) Error() string {
+	return fmt.Sprintf("%s error (%d): %s", e.Provider, e.Status, e.Body)
+}
+
+type turnResult struct {
+	Text         string
+	Reasoning    string
+	ToolCalls    []oaiToolCall
+	FinishReason string
+	Done         bool
+	Emitted      bool
+}
+
+const (
+	aiMaxToolRounds     = 25
+	aiMaxContinuations  = 2
+	aiMaxUpstreamTries  = 3
+	aiContinuationPrompt = "Continue directly from where you stopped without repeating previous text."
+)
+
+func isRetryableUpstreamErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var httpErr *upstreamHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests,
+			http.StatusInternalServerError, http.StatusBadGateway,
+			http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+			520, 522, 524:
+			return true
+		default:
+			return false
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"http2:",
+		"goaway",
+		"tls handshake timeout",
+		"server closed idle connection",
+		"overloaded",
+		"rate_limit",
+		"rate limit",
+		"temporarily unavailable",
+		"bad gateway",
+		"gateway timeout",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return strings.HasSuffix(lower, ": eof") || lower == "eof"
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (s *Service) callToolSafe(ctx context.Context, u *store.User, name string, args map[string]any) (res any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("tool %s panicked: %v", name, r)
+		}
+	}()
+	return s.mcpEngine.CallTool(ctx, u, name, args)
+}
+
+func extractInlineError(raw any) string {
+	switch v := raw.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		msg, _ := v["message"].(string)
+		typ, _ := v["type"].(string)
+		code := ""
+		if c, ok := v["code"]; ok && c != nil {
+			code = fmt.Sprint(c)
+		}
+		parts := make([]string, 0, 3)
+		if typ != "" {
+			parts = append(parts, typ)
+		}
+		if code != "" && code != typ {
+			parts = append(parts, code)
+		}
+		if msg != "" {
+			parts = append(parts, msg)
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, ": ")
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
 func (s *Service) runOpenAILoop(
 	ctx context.Context,
 	u *store.User,
@@ -408,19 +545,46 @@ func (s *Service) runOpenAILoop(
 		})
 	}
 
-	const maxRounds = 12
-	for round := 0; round < maxRounds; round++ {
-		assistantText, toolCalls, err := s.streamOpenAITurn(ctx, cfg, messages, tools, emit)
+	continuations := 0
+	for round := 0; round < aiMaxToolRounds; round++ {
+		res, err := s.streamOpenAITurnWithRetry(ctx, cfg, messages, tools, emit)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return context.Canceled
+			}
+			// If a network drop happened mid-answer after partial text was streamed,
+			// transparently continue from where the assistant stopped.
+			if len(res.ToolCalls) == 0 && res.Text != "" && isRetryableUpstreamErr(err) && continuations < aiMaxContinuations {
+				continuations++
+				if sleepErr := sleepWithContext(ctx, time.Duration(continuations)*1500*time.Millisecond); sleepErr != nil {
+					return context.Canceled
+				}
+				messages = append(messages,
+					map[string]any{"role": "assistant", "content": res.Text},
+					map[string]any{"role": "user", "content": aiContinuationPrompt},
+				)
+				round--
+				continue
+			}
 			return err
 		}
-		if len(toolCalls) == 0 {
+		if len(res.ToolCalls) == 0 {
+			if res.FinishReason == "length" && res.Text != "" && continuations < aiMaxContinuations {
+				continuations++
+				messages = append(messages,
+					map[string]any{"role": "assistant", "content": res.Text},
+					map[string]any{"role": "user", "content": aiContinuationPrompt},
+				)
+				round--
+				continue
+			}
 			return nil
 		}
+		continuations = 0
 
 		// Record assistant message with tool_calls for next round
-		wireCalls := make([]map[string]any, 0, len(toolCalls))
-		for _, tc := range toolCalls {
+		wireCalls := make([]map[string]any, 0, len(res.ToolCalls))
+		for _, tc := range res.ToolCalls {
 			argsStr := tc.ArgsText
 			if strings.TrimSpace(argsStr) == "" {
 				argsStr = "{}"
@@ -435,16 +599,20 @@ func (s *Service) runOpenAILoop(
 			})
 		}
 		asstMsg := map[string]any{"role": "assistant", "tool_calls": wireCalls}
-		if assistantText != "" {
-			asstMsg["content"] = assistantText
+		if res.Text != "" {
+			asstMsg["content"] = res.Text
+		}
+		if res.Reasoning != "" {
+			asstMsg["reasoning_content"] = res.Reasoning
 		}
 		messages = append(messages, asstMsg)
 
 		// Execute each MCP tool call and feed results back
-		for _, tc := range toolCalls {
+		for _, tc := range res.ToolCalls {
 			var parsedArgs map[string]any
+			var parseErr error
 			if strings.TrimSpace(tc.ArgsText) != "" {
-				_ = json.Unmarshal([]byte(tc.ArgsText), &parsedArgs)
+				parseErr = json.Unmarshal([]byte(tc.ArgsText), &parsedArgs)
 			}
 			if parsedArgs == nil {
 				parsedArgs = map[string]any{}
@@ -457,23 +625,27 @@ func (s *Service) runOpenAILoop(
 			})
 
 			start := time.Now()
-			toolMeta := auth.AuditMetaFromContext(ctx)
-			toolMeta.Source = "ai_assistant"
-			res, callErr := s.mcpEngine.CallTool(auth.WithAuditMeta(ctx, toolMeta), u, tc.Name, parsedArgs)
-			dur := time.Since(start).Milliseconds()
-
 			var resultText string
 			isErr := false
-			if callErr != nil {
+			if parseErr != nil {
 				isErr = true
-				resultText = "Error: " + callErr.Error()
+				resultText = fmt.Sprintf("Error: invalid tool arguments JSON (%v); retry with valid compact JSON", parseErr)
 			} else {
-				raw, _ := json.Marshal(res)
-				resultText = string(raw)
-				if len(resultText) > 20000 {
-					resultText = resultText[:20000] + "...(truncated)"
+				toolMeta := auth.AuditMetaFromContext(ctx)
+				toolMeta.Source = "ai_assistant"
+				toolRes, callErr := s.callToolSafe(auth.WithAuditMeta(ctx, toolMeta), u, tc.Name, parsedArgs)
+				if callErr != nil {
+					isErr = true
+					resultText = "Error: " + callErr.Error()
+				} else {
+					raw, _ := json.Marshal(toolRes)
+					resultText = string(raw)
+					if len(resultText) > 20000 {
+						resultText = resultText[:20000] + "...(truncated)"
+					}
 				}
 			}
+			dur := time.Since(start).Milliseconds()
 
 			emit(StreamEvent{
 				Type:       "tool_result",
@@ -491,7 +663,49 @@ func (s *Service) runOpenAILoop(
 			})
 		}
 	}
-	return nil
+
+	// Tool-call round budget reached: run one final synthesis turn without tools
+	// so the assistant always finishes with a clear summary instead of cutting off.
+	messages = append(messages, map[string]any{
+		"role":    "user",
+		"content": "Tool execution limit reached for this turn. Summarize all findings and clear next steps based on the tool outputs already collected.",
+	})
+	_, err := s.streamOpenAITurnWithRetry(ctx, cfg, messages, nil, emit)
+	return err
+}
+
+func (s *Service) streamOpenAITurnWithRetry(
+	ctx context.Context,
+	cfg Config,
+	messages []map[string]any,
+	tools []map[string]any,
+	emit func(StreamEvent),
+) (turnResult, error) {
+	var lastRes turnResult
+	var lastErr error
+	for attempt := 0; attempt < aiMaxUpstreamTries; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 1500 * time.Millisecond
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return lastRes, context.Canceled
+			}
+		}
+		res, err := s.streamOpenAITurn(ctx, cfg, messages, tools, emit)
+		if err == nil {
+			if !res.Done && !res.Emitted && len(res.ToolCalls) == 0 {
+				lastRes = res
+				lastErr = io.ErrUnexpectedEOF
+				continue
+			}
+			return res, nil
+		}
+		lastRes = res
+		lastErr = err
+		if res.Emitted || len(res.ToolCalls) > 0 || !isRetryableUpstreamErr(err) {
+			return res, err
+		}
+	}
+	return lastRes, lastErr
 }
 
 func (s *Service) streamOpenAITurn(
@@ -500,7 +714,7 @@ func (s *Service) streamOpenAITurn(
 	messages []map[string]any,
 	tools []map[string]any,
 	emit func(StreamEvent),
-) (string, []oaiToolCall, error) {
+) (turnResult, error) {
 	payload := map[string]any{
 		"model":    cfg.Model,
 		"messages": messages,
@@ -513,12 +727,12 @@ func (s *Service) streamOpenAITurn(
 
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return "", nil, err
+		return turnResult{}, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(raw))
 	if err != nil {
-		return "", nil, err
+		return turnResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -528,20 +742,55 @@ func (s *Service) streamOpenAITurn(
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("request LLM failed: %w", err)
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return turnResult{}, context.Canceled
+		}
+		return turnResult{}, fmt.Errorf("request LLM failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", nil, fmt.Errorf("LLM error (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return turnResult{}, &upstreamHTTPError{
+			Provider: "LLM",
+			Status:   resp.StatusCode,
+			Body:     strings.TrimSpace(string(errBody)),
+		}
 	}
 
 	var textBuf strings.Builder
+	var reasoningBuf strings.Builder
+	var orderedCalls []*oaiToolCall
 	tcByIdx := make(map[int]*oaiToolCall)
+	tcByID := make(map[string]*oaiToolCall)
+	var finishReason string
+	doneSeen := false
+	emitted := false
+
+	buildResult := func() turnResult {
+		calls := make([]oaiToolCall, 0, len(orderedCalls))
+		for i, tc := range orderedCalls {
+			if tc == nil || tc.Name == "" {
+				continue
+			}
+			cp := *tc
+			if cp.ID == "" {
+				cp.ID = fmt.Sprintf("call_%d", i)
+			}
+			calls = append(calls, cp)
+		}
+		return turnResult{
+			Text:         textBuf.String(),
+			Reasoning:    reasoningBuf.String(),
+			ToolCalls:    calls,
+			FinishReason: finishReason,
+			Done:         doneSeen || finishReason != "",
+			Emitted:      emitted,
+		}
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -549,15 +798,22 @@ func (s *Service) streamOpenAITurn(
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "" {
 			continue
+		}
+		if data == "[DONE]" {
+			doneSeen = true
+			break
 		}
 
 		var chunk struct {
+			Error   any `json:"error"`
 			Choices []struct {
-				Delta struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 					ToolCalls        []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
@@ -572,25 +828,56 @@ func (s *Service) streamOpenAITurn(
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
 		}
+		if chunk.Error != nil {
+			if msg := extractInlineError(chunk.Error); msg != "" {
+				return buildResult(), fmt.Errorf("LLM stream error: %s", msg)
+			}
+		}
 		if len(chunk.Choices) == 0 {
 			continue
 		}
-		delta := chunk.Choices[0].Delta
-		if delta.ReasoningContent != "" {
-			emit(StreamEvent{Type: "thinking", Content: delta.ReasoningContent})
+		choice := chunk.Choices[0]
+		if choice.FinishReason != "" {
+			finishReason = choice.FinishReason
+		}
+		delta := choice.Delta
+		reasoningChunk := delta.ReasoningContent
+		if reasoningChunk == "" {
+			reasoningChunk = delta.Reasoning
+		}
+		if reasoningChunk != "" {
+			reasoningBuf.WriteString(reasoningChunk)
+			emitted = true
+			emit(StreamEvent{Type: "thinking", Content: reasoningChunk})
 		}
 		if delta.Content != "" {
 			textBuf.WriteString(delta.Content)
+			emitted = true
 			emit(StreamEvent{Type: "delta", Content: delta.Content})
 		}
 		for _, tc := range delta.ToolCalls {
-			entry, ok := tcByIdx[tc.Index]
-			if !ok {
-				entry = &oaiToolCall{}
-				tcByIdx[tc.Index] = entry
-			}
+			var entry *oaiToolCall
 			if tc.ID != "" {
-				entry.ID = tc.ID
+				if existing, ok := tcByID[tc.ID]; ok {
+					entry = existing
+				} else if byIdx, ok := tcByIdx[tc.Index]; ok && byIdx.ID == "" {
+					entry = byIdx
+					entry.ID = tc.ID
+					tcByID[tc.ID] = entry
+				} else {
+					entry = &oaiToolCall{ID: tc.ID}
+					orderedCalls = append(orderedCalls, entry)
+					tcByID[tc.ID] = entry
+					tcByIdx[tc.Index] = entry
+				}
+			} else {
+				var ok bool
+				entry, ok = tcByIdx[tc.Index]
+				if !ok {
+					entry = &oaiToolCall{}
+					orderedCalls = append(orderedCalls, entry)
+					tcByIdx[tc.Index] = entry
+				}
 			}
 			if tc.Function.Name != "" {
 				entry.Name += tc.Function.Name
@@ -600,32 +887,17 @@ func (s *Service) streamOpenAITurn(
 			}
 		}
 	}
+	res := buildResult()
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			return textBuf.String(), nil, context.Canceled
+			return res, context.Canceled
 		}
-		return textBuf.String(), nil, err
+		return res, fmt.Errorf("LLM stream interrupted: %w", err)
 	}
 	if ctx.Err() != nil {
-		return textBuf.String(), nil, ctx.Err()
+		return res, context.Canceled
 	}
-
-	var idxs []int
-	for idx := range tcByIdx {
-		idxs = append(idxs, idx)
-	}
-	sort.Ints(idxs)
-	calls := make([]oaiToolCall, 0, len(idxs))
-	for i, idx := range idxs {
-		tc := tcByIdx[idx]
-		if tc.ID == "" {
-			tc.ID = fmt.Sprintf("call_%d", i)
-		}
-		if tc.Name != "" {
-			calls = append(calls, *tc)
-		}
-	}
-	return textBuf.String(), calls, nil
+	return res, nil
 }
 
 // ---- Anthropic Native Messages Streaming + Tool-Use Loop ----
@@ -664,26 +936,52 @@ func (s *Service) runAnthropicLoop(
 		})
 	}
 
-	const maxRounds = 12
-	for round := 0; round < maxRounds; round++ {
-		assistantText, toolCalls, err := s.streamAnthropicTurn(ctx, cfg, sysPrompt, messages, tools, emit)
+	continuations := 0
+	for round := 0; round < aiMaxToolRounds; round++ {
+		res, err := s.streamAnthropicTurnWithRetry(ctx, cfg, sysPrompt, messages, tools, emit)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return context.Canceled
+			}
+			if len(res.ToolCalls) == 0 && res.Text != "" && isRetryableUpstreamErr(err) && continuations < aiMaxContinuations {
+				continuations++
+				if sleepErr := sleepWithContext(ctx, time.Duration(continuations)*1500*time.Millisecond); sleepErr != nil {
+					return context.Canceled
+				}
+				messages = append(messages,
+					map[string]any{"role": "assistant", "content": res.Text},
+					map[string]any{"role": "user", "content": aiContinuationPrompt},
+				)
+				round--
+				continue
+			}
 			return err
 		}
-		if len(toolCalls) == 0 {
+		if len(res.ToolCalls) == 0 {
+			if res.FinishReason == "max_tokens" && res.Text != "" && continuations < aiMaxContinuations {
+				continuations++
+				messages = append(messages,
+					map[string]any{"role": "assistant", "content": res.Text},
+					map[string]any{"role": "user", "content": aiContinuationPrompt},
+				)
+				round--
+				continue
+			}
 			return nil
 		}
+		continuations = 0
 
-		assistantBlocks := make([]map[string]any, 0, len(toolCalls)+1)
-		if assistantText != "" {
-			assistantBlocks = append(assistantBlocks, map[string]any{"type": "text", "text": assistantText})
+		assistantBlocks := make([]map[string]any, 0, len(res.ToolCalls)+1)
+		if res.Text != "" {
+			assistantBlocks = append(assistantBlocks, map[string]any{"type": "text", "text": res.Text})
 		}
-		userResultBlocks := make([]map[string]any, 0, len(toolCalls))
+		userResultBlocks := make([]map[string]any, 0, len(res.ToolCalls))
 
-		for _, tc := range toolCalls {
+		for _, tc := range res.ToolCalls {
 			var parsedArgs map[string]any
+			var parseErr error
 			if strings.TrimSpace(tc.ArgsText) != "" {
-				_ = json.Unmarshal([]byte(tc.ArgsText), &parsedArgs)
+				parseErr = json.Unmarshal([]byte(tc.ArgsText), &parsedArgs)
 			}
 			if parsedArgs == nil {
 				parsedArgs = map[string]any{}
@@ -703,23 +1001,27 @@ func (s *Service) runAnthropicLoop(
 			})
 
 			start := time.Now()
-			toolMeta := auth.AuditMetaFromContext(ctx)
-			toolMeta.Source = "ai_assistant"
-			res, callErr := s.mcpEngine.CallTool(auth.WithAuditMeta(ctx, toolMeta), u, tc.Name, parsedArgs)
-			dur := time.Since(start).Milliseconds()
-
 			var resultText string
 			isErr := false
-			if callErr != nil {
+			if parseErr != nil {
 				isErr = true
-				resultText = "Error: " + callErr.Error()
+				resultText = fmt.Sprintf("Error: invalid tool arguments JSON (%v); retry with valid compact JSON", parseErr)
 			} else {
-				raw, _ := json.Marshal(res)
-				resultText = string(raw)
-				if len(resultText) > 20000 {
-					resultText = resultText[:20000] + "...(truncated)"
+				toolMeta := auth.AuditMetaFromContext(ctx)
+				toolMeta.Source = "ai_assistant"
+				toolRes, callErr := s.callToolSafe(auth.WithAuditMeta(ctx, toolMeta), u, tc.Name, parsedArgs)
+				if callErr != nil {
+					isErr = true
+					resultText = "Error: " + callErr.Error()
+				} else {
+					raw, _ := json.Marshal(toolRes)
+					resultText = string(raw)
+					if len(resultText) > 20000 {
+						resultText = resultText[:20000] + "...(truncated)"
+					}
 				}
 			}
+			dur := time.Since(start).Milliseconds()
 
 			emit(StreamEvent{
 				Type:       "tool_result",
@@ -741,7 +1043,45 @@ func (s *Service) runAnthropicLoop(
 		messages = append(messages, map[string]any{"role": "assistant", "content": assistantBlocks})
 		messages = append(messages, map[string]any{"role": "user", "content": userResultBlocks})
 	}
-	return nil
+
+	finalSys := sysPrompt + "\n\nNote: Tool execution limit reached for this turn. Summarize all findings and clear next steps directly without calling further tools."
+	_, err := s.streamAnthropicTurnWithRetry(ctx, cfg, finalSys, messages, nil, emit)
+	return err
+}
+
+func (s *Service) streamAnthropicTurnWithRetry(
+	ctx context.Context,
+	cfg Config,
+	sysPrompt string,
+	messages []map[string]any,
+	tools []map[string]any,
+	emit func(StreamEvent),
+) (turnResult, error) {
+	var lastRes turnResult
+	var lastErr error
+	for attempt := 0; attempt < aiMaxUpstreamTries; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 1500 * time.Millisecond
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return lastRes, context.Canceled
+			}
+		}
+		res, err := s.streamAnthropicTurn(ctx, cfg, sysPrompt, messages, tools, emit)
+		if err == nil {
+			if !res.Done && !res.Emitted && len(res.ToolCalls) == 0 {
+				lastRes = res
+				lastErr = io.ErrUnexpectedEOF
+				continue
+			}
+			return res, nil
+		}
+		lastRes = res
+		lastErr = err
+		if res.Emitted || len(res.ToolCalls) > 0 || !isRetryableUpstreamErr(err) {
+			return res, err
+		}
+	}
+	return lastRes, lastErr
 }
 
 func (s *Service) streamAnthropicTurn(
@@ -751,23 +1091,25 @@ func (s *Service) streamAnthropicTurn(
 	messages []map[string]any,
 	tools []map[string]any,
 	emit func(StreamEvent),
-) (string, []oaiToolCall, error) {
+) (turnResult, error) {
 	payload := map[string]any{
 		"model":      cfg.Model,
-		"max_tokens": 4096,
+		"max_tokens": 8192,
 		"system":     sysPrompt,
 		"messages":   messages,
-		"tools":      tools,
 		"stream":     true,
+	}
+	if len(tools) > 0 {
+		payload["tools"] = tools
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return "", nil, err
+		return turnResult{}, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/messages", bytes.NewReader(raw))
 	if err != nil {
-		return "", nil, err
+		return turnResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -776,20 +1118,53 @@ func (s *Service) streamAnthropicTurn(
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("request Anthropic failed: %w", err)
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return turnResult{}, context.Canceled
+		}
+		return turnResult{}, fmt.Errorf("request Anthropic failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", nil, fmt.Errorf("Anthropic error (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return turnResult{}, &upstreamHTTPError{
+			Provider: "Anthropic",
+			Status:   resp.StatusCode,
+			Body:     strings.TrimSpace(string(errBody)),
+		}
 	}
 
 	var textBuf strings.Builder
+	var reasoningBuf strings.Builder
 	tcByIdx := make(map[int]*oaiToolCall)
+	var stopReason string
+	doneSeen := false
+	emitted := false
+
+	buildResult := func() turnResult {
+		var idxs []int
+		for idx := range tcByIdx {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+		calls := make([]oaiToolCall, 0, len(idxs))
+		for _, idx := range idxs {
+			if tc := tcByIdx[idx]; tc != nil && tc.Name != "" {
+				calls = append(calls, *tc)
+			}
+		}
+		return turnResult{
+			Text:         textBuf.String(),
+			Reasoning:    reasoningBuf.String(),
+			ToolCalls:    calls,
+			FinishReason: stopReason,
+			Done:         doneSeen || stopReason != "",
+			Emitted:      emitted,
+		}
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -803,6 +1178,7 @@ func (s *Service) streamAnthropicTurn(
 		var evt struct {
 			Type         string `json:"type"`
 			Index        int    `json:"index"`
+			Error        any    `json:"error"`
 			ContentBlock struct {
 				Type string `json:"type"`
 				ID   string `json:"id"`
@@ -813,12 +1189,19 @@ func (s *Service) streamAnthropicTurn(
 				Text        string `json:"text"`
 				Thinking    string `json:"thinking"`
 				PartialJSON string `json:"partial_json"`
+				StopReason  string `json:"stop_reason"`
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &evt); err != nil {
 			continue
 		}
 		switch evt.Type {
+		case "error":
+			msg := extractInlineError(evt.Error)
+			if msg == "" {
+				msg = data
+			}
+			return buildResult(), fmt.Errorf("Anthropic stream error: %s", msg)
 		case "content_block_start":
 			if evt.ContentBlock.Type == "tool_use" {
 				tcByIdx[evt.Index] = &oaiToolCall{
@@ -831,10 +1214,13 @@ func (s *Service) streamAnthropicTurn(
 			case "text_delta":
 				if evt.Delta.Text != "" {
 					textBuf.WriteString(evt.Delta.Text)
+					emitted = true
 					emit(StreamEvent{Type: "delta", Content: evt.Delta.Text})
 				}
 			case "thinking_delta":
 				if evt.Delta.Thinking != "" {
+					reasoningBuf.WriteString(evt.Delta.Thinking)
+					emitted = true
 					emit(StreamEvent{Type: "thinking", Content: evt.Delta.Thinking})
 				}
 			case "input_json_delta":
@@ -842,28 +1228,23 @@ func (s *Service) streamAnthropicTurn(
 					tc.ArgsText += evt.Delta.PartialJSON
 				}
 			}
+		case "message_delta":
+			if evt.Delta.StopReason != "" {
+				stopReason = evt.Delta.StopReason
+			}
+		case "message_stop":
+			doneSeen = true
 		}
 	}
+	res := buildResult()
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			return textBuf.String(), nil, context.Canceled
+			return res, context.Canceled
 		}
-		return textBuf.String(), nil, err
+		return res, fmt.Errorf("Anthropic stream interrupted: %w", err)
 	}
 	if ctx.Err() != nil {
-		return textBuf.String(), nil, ctx.Err()
+		return res, context.Canceled
 	}
-
-	var idxs []int
-	for idx := range tcByIdx {
-		idxs = append(idxs, idx)
-	}
-	sort.Ints(idxs)
-	calls := make([]oaiToolCall, 0, len(idxs))
-	for _, idx := range idxs {
-		if tc := tcByIdx[idx]; tc != nil && tc.Name != "" {
-			calls = append(calls, *tc)
-		}
-	}
-	return textBuf.String(), calls, nil
+	return res, nil
 }

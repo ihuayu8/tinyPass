@@ -351,6 +351,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/services/{id}/scale", s.handleScaleService)
 			r.Get("/services/{id}/tasks", s.handleListServiceTasks)
 			r.Get("/services/{id}/swarm-nodes", s.handleGetServiceSwarmNodes)
+			r.Post("/services/{id}/storage-node", s.handlePinServiceStorageNode)
 			r.Get("/services/{id}/ws", s.handleServiceLiveWS)
 			r.Post("/services/{id}/backups/run", s.handleRunBackupNow)
 			r.Post("/services/{id}/webhook/regenerate", s.handleRegenerateWebhook)

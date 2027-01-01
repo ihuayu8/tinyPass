@@ -38,6 +38,8 @@ const (
 	MsgListTasks                     = "list_tasks"
 	MsgVerifyDeployment              = "verify_deployment_readiness"
 	MsgStorageRequirements           = "storage_requirements"
+	MsgStorageStatus                 = "storage_status"
+	MsgPinStorageNode                = "pin_storage_node"
 	MsgVerifyStorage                 = "verify_storage_owner"
 	MsgDeployStorageVerified         = "deploy_storage_verified"
 	MsgServiceActionStorageVerified  = "service_action_storage_verified"
@@ -89,7 +91,7 @@ func AgentCapabilities() []string {
 		MsgServiceAction,
 		MsgListTasks,
 		MsgVerifyDeployment,
-		MsgStorageRequirements, MsgVerifyStorage, MsgDeployStorageVerified, MsgServiceActionStorageVerified,
+		MsgStorageRequirements, MsgStorageStatus, MsgPinStorageNode, MsgVerifyStorage, MsgDeployStorageVerified, MsgServiceActionStorageVerified,
 		MsgFetchLogs,
 		MsgFollowLogs,
 		MsgUpdateAgent,
@@ -229,6 +231,21 @@ type ServiceActionPayload struct {
 	Action       string               `json:"action"`
 	RegistryAuth *docker.RegistryAuth `json:"registry_auth,omitempty"`
 	StorageProof *docker.StorageProof `json:"storage_proof,omitempty"`
+}
+
+type PinStorageNodePayload struct {
+	Service            store.Service `json:"service"`
+	StorageNodeID      string        `json:"storage_node_id"`
+	AllowRunningSwitch bool          `json:"allow_running_switch,omitempty"`
+}
+
+type PinStorageNodeResult struct {
+	StorageNodeID         string                       `json:"storage_node_id"`
+	PreviousStorageNodeID string                       `json:"previous_storage_node_id,omitempty"`
+	OwnerNode             *docker.SwarmNodeInfo        `json:"owner_node,omitempty"`
+	Verified              bool                         `json:"verified"`
+	ServiceMissing        bool                         `json:"service_missing,omitempty"`
+	StorageStatus         *docker.ServiceStorageStatus `json:"storage_status,omitempty"`
 }
 
 type FetchLogsPayload struct {

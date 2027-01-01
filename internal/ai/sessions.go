@@ -44,15 +44,22 @@ type activeRun struct {
 	messageID string
 	ctx       context.Context
 	cancel    context.CancelFunc
-	notify    chan struct{}
 	doneCh    chan struct{}
 	doneOnce  sync.Once
 
-	mu      sync.Mutex
-	events  []StreamEvent
-	nextSeq int64
-	done    bool
-	message store.AIMessage
+	mu       sync.Mutex
+	notifyCh chan struct{} // closed & recreated on every publish/finish so all concurrent subscribers wake up
+	events   []StreamEvent
+	nextSeq  int64
+	done     bool
+	message  store.AIMessage
+}
+
+func (r *activeRun) broadcastLocked() {
+	if r.notifyCh != nil {
+		close(r.notifyCh)
+	}
+	r.notifyCh = make(chan struct{})
 }
 
 func (r *activeRun) isDone() bool {
@@ -64,11 +71,8 @@ func (r *activeRun) isDone() bool {
 func (r *activeRun) finish() {
 	r.mu.Lock()
 	r.done = true
+	r.broadcastLocked()
 	r.mu.Unlock()
-	select {
-	case r.notify <- struct{}{}:
-	default:
-	}
 	r.doneOnce.Do(func() { close(r.doneCh) })
 }
 
@@ -107,11 +111,8 @@ func (r *activeRun) publish(evt StreamEvent) {
 	evt.MessageID = r.messageID
 	applyStreamEvent(&r.message, evt)
 	r.events = append(r.events, evt)
+	r.broadcastLocked()
 	r.mu.Unlock()
-	select {
-	case r.notify <- struct{}{}:
-	default:
-	}
 }
 
 func applyStreamEvent(m *store.AIMessage, evt StreamEvent) {
@@ -227,9 +228,17 @@ func (s *Service) getRun(sessionID string) *activeRun {
 }
 
 func (s *Service) persistMessage(m *store.AIMessage) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = s.store.UpdateAIMessage(ctx, m)
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := s.store.UpdateAIMessage(ctx, m)
+		cancel()
+		if err == nil {
+			return
+		}
+	}
 }
 
 func (s *Service) persistRunMessage(run *activeRun) {
@@ -424,13 +433,11 @@ func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessio
 	}
 
 	asstMsg := &store.AIMessage{
+		ID:        store.NewID(),
 		SessionID: sessionID,
 		Role:      "assistant",
 		Content:   "",
 		Status:    "running",
-	}
-	if err := s.store.CreateAIMessage(ctx, asstMsg); err != nil {
-		return nil, err
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -439,11 +446,13 @@ func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessio
 		messageID: asstMsg.ID,
 		ctx:       runCtx,
 		cancel:    cancel,
-		notify:    make(chan struct{}, 1),
+		notifyCh:  make(chan struct{}),
 		doneCh:    make(chan struct{}),
 		message:   *asstMsg,
 	}
 
+	// Register the active run before inserting the running assistant row so a
+	// concurrent GetSession never mistakes the brand-new row for a crashed task.
 	s.mu.Lock()
 	if existing, ok := s.runs[sessionID]; ok && !existing.isDone() {
 		s.mu.Unlock()
@@ -452,6 +461,19 @@ func (s *Service) StartSessionMessage(ctx context.Context, u *store.User, sessio
 	}
 	s.runs[sessionID] = run
 	s.mu.Unlock()
+
+	if err := s.store.CreateAIMessage(ctx, asstMsg); err != nil {
+		s.mu.Lock()
+		if s.runs[sessionID] == run {
+			delete(s.runs, sessionID)
+		}
+		s.mu.Unlock()
+		cancel()
+		return nil, err
+	}
+	run.mu.Lock()
+	run.message = *asstMsg
+	run.mu.Unlock()
 
 	go s.executeRun(run, u, cfg, page, chatHistory)
 
@@ -481,7 +503,16 @@ func (s *Service) executeRun(run *activeRun, u *store.User, cfg Config, page Pag
 		}
 	}
 
-	err := s.runChatLoop(run.ctx, u, cfg, sysPrompt, history, emit)
+	var err error
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("AI assistant internal panic recovered: %v", rec)
+			}
+		}()
+		err = s.runChatLoop(run.ctx, u, cfg, sysPrompt, history, emit)
+	}()
+
 	status := "done"
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -574,8 +605,9 @@ func (s *Service) SubscribeSession(
 		return nil
 	}
 
+	const heartbeatInterval = 10 * time.Second
 	cursor := after
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(heartbeatInterval)
 	defer timer.Stop()
 	for {
 		run.mu.Lock()
@@ -586,9 +618,13 @@ func (s *Service) SubscribeSession(
 			}
 		}
 		done := run.done
+		waitCh := run.notifyCh
 		run.mu.Unlock()
 
 		for _, evt := range batch {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			onEvent(evt)
 			cursor = evt.Seq
 		}
@@ -597,19 +633,21 @@ func (s *Service) SubscribeSession(
 		}
 
 		select {
-		case <-run.notify:
+		case <-waitCh:
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
 				default:
 				}
 			}
-			timer.Reset(15 * time.Second)
+			timer.Reset(heartbeatInterval)
+		case <-run.doneCh:
+			// Loop around to drain any remaining tail events before returning.
 		case <-timer.C:
 			if onHeartbeat != nil {
 				onHeartbeat()
 			}
-			timer.Reset(15 * time.Second)
+			timer.Reset(heartbeatInterval)
 		case <-ctx.Done():
 			return ctx.Err()
 		}

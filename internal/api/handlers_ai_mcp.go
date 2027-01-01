@@ -271,19 +271,30 @@ func (s *Server) handleStreamAISession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
-	_ = s.aiSvc.SubscribeSession(r.Context(), u, id, after, func(evt ai.StreamEvent) {
+	subCtx, subCancel := context.WithCancel(r.Context())
+	defer subCancel()
+
+	_ = s.aiSvc.SubscribeSession(subCtx, u, id, after, func(evt ai.StreamEvent) {
 		raw, err := json.Marshal(evt)
 		if err != nil {
 			return
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+			subCancel()
 			return
 		}
 		flusher.Flush()
 	}, func() {
-		_, _ = fmt.Fprint(w, ": ping\n\n")
+		if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			subCancel()
+			return
+		}
 		flusher.Flush()
 	})
 }

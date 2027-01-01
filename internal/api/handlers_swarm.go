@@ -14,6 +14,7 @@ import (
 
 	"github.com/tinypass/tinypass/internal/auth"
 	"github.com/tinypass/tinypass/internal/docker"
+	"github.com/tinypass/tinypass/internal/hub"
 	"github.com/tinypass/tinypass/internal/netutil"
 	"github.com/tinypass/tinypass/internal/store"
 )
@@ -551,10 +552,11 @@ type ServiceSwarmContext struct {
 	ManagerNodeID    string                    `json:"manager_node_id,omitempty"`
 	NodeID           string                    `json:"node_id"`
 	NodeName         string                    `json:"node_name"`
-	IsStateful       bool                      `json:"is_stateful"`
-	Deployed         bool                      `json:"deployed"`
-	StorageNodeID    string                    `json:"storage_node_id,omitempty"`
-	Nodes            []ServiceSwarmNodeSummary `json:"nodes"`
+	IsStateful       bool                         `json:"is_stateful"`
+	Deployed         bool                         `json:"deployed"`
+	StorageNodeID    string                       `json:"storage_node_id,omitempty"`
+	StorageStatus    *docker.ServiceStorageStatus `json:"storage_status,omitempty"`
+	Nodes            []ServiceSwarmNodeSummary    `json:"nodes"`
 	LabelKeys        []string                  `json:"label_keys"`
 	LabelValues      map[string][]string       `json:"label_values"`
 	Error            string                    `json:"error,omitempty"`
@@ -630,9 +632,19 @@ func (s *Server) handleGetServiceSwarmNodes(w http.ResponseWriter, r *http.Reque
 		out.Error = info.Error
 	}
 
-	// Best-effort task distribution & stateful storage owner detection (only when querying the service's current cluster node)
+	// Best-effort task distribution & authoritative stateful storage ownership detection
+	// (only when querying the service's current cluster node)
 	runningByNode := map[string]int{}
 	if sv.Type != "compose" && targetNodeID == sv.NodeID && s.hub != nil && s.hub.IsNodeOnline(sv.NodeID) {
+		if st, serr := s.hub.InspectServiceStorageStatus(ctx, sv); serr == nil && st != nil {
+			out.StorageStatus = st
+			if st.Stateful {
+				out.IsStateful = true
+			}
+			if st.StorageNodeID != "" {
+				out.StorageNodeID = st.StorageNodeID
+			}
+		}
 		if tasks, terr := s.hub.ListServiceTasks(ctx, sv); terr == nil {
 			observedStateful := map[string]bool{}
 			for _, t := range tasks {
@@ -646,7 +658,7 @@ func (s *Server) handleGetServiceSwarmNodes(w http.ResponseWriter, r *http.Reque
 					observedStateful[t.NodeID] = true
 				}
 			}
-			if out.IsStateful && out.Deployed && len(observedStateful) == 1 {
+			if out.StorageNodeID == "" && out.StorageStatus == nil && out.IsStateful && out.Deployed && len(observedStateful) == 1 {
 				for nid := range observedStateful {
 					out.StorageNodeID = nid
 				}
@@ -702,4 +714,132 @@ func (s *Server) handleGetServiceSwarmNodes(w http.ResponseWriter, r *http.Reque
 	sort.Strings(out.LabelKeys)
 
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handlePinServiceStorageNode(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	sv, err := s.store.GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "service not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.auth.CanWriteProject(r.Context(), u, sv.ProjectID) {
+		writeErr(w, http.StatusForbidden, "write permission required")
+		return
+	}
+	if sv.Type == "compose" {
+		writeErr(w, http.StatusBadRequest, "storage node pinning only applies to Docker Swarm services")
+		return
+	}
+	if sv.Status == "pending_cleanup" || sv.Status == "reconciling" || sv.Status == "deploying" {
+		writeErr(w, http.StatusConflict, "service operation pending")
+		return
+	}
+
+	var req struct {
+		StorageNodeID    string `json:"storage_node_id"`
+		AllowUnverified  bool   `json:"allow_unverified"`
+		ConfirmMigration bool   `json:"confirm_migration"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.StorageNodeID = strings.TrimSpace(req.StorageNodeID)
+	if req.StorageNodeID == "" {
+		writeErr(w, http.StatusBadRequest, "storage_node_id is required")
+		return
+	}
+	if s.hub == nil {
+		writeErr(w, http.StatusServiceUnavailable, "hub unavailable")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	res, err := s.hub.PinServiceStorageNode(ctx, sv, req.StorageNodeID, req.AllowUnverified, req.ConfirmMigration)
+	if err != nil {
+		statusCode := http.StatusBadRequest
+		if errors.Is(err, hub.ErrStorageRecoveryUnsupported) {
+			statusCode = http.StatusConflict
+		}
+		writeErr(w, statusCode, err.Error())
+		return
+	}
+
+	var updatedConstraints []string
+	if res.ServiceMissing {
+		info, ierr := s.hub.InspectNodeSwarm(ctx, sv.NodeID)
+		if ierr != nil || info == nil {
+			writeErr(w, http.StatusBadGateway, "failed to verify target Swarm node: "+fmt.Sprint(ierr))
+			return
+		}
+		var targetNode *docker.SwarmNodeInfo
+		for i := range info.SwarmNodes {
+			n := info.SwarmNodes[i]
+			if n.ID == req.StorageNodeID && n.State == "ready" && n.Availability == "active" {
+				targetNode = &n
+				break
+			}
+		}
+		if targetNode == nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("target Swarm node %s is not active/ready", req.StorageNodeID))
+			return
+		}
+		sv.SwarmConfig.Constraints = docker.ReconcileConstraintsForStorageNode(sv.SwarmConfig.Constraints, *targetNode, "node.id == "+req.StorageNodeID)
+		if !docker.MatchSwarmNodeConstraints(*targetNode, sv.SwarmConfig.Constraints) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("target Swarm node %s (%s) does not satisfy existing placement constraints; clear conflicting constraints first", targetNode.Hostname, req.StorageNodeID))
+			return
+		}
+		if err := sv.SwarmConfig.NormalizeAndValidate(true, len(sv.Ports) > 0); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.store.UpdateService(r.Context(), sv); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := s.store.UpdateServiceRuntime(r.Context(), sv.ID, "idle", "", ""); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		updatedConstraints = sv.SwarmConfig.Constraints
+		s.audit(r, "service.storage_node.recover_missing", "service", sv.ID, map[string]any{
+			"name":             sv.Name,
+			"storage_node_id":  req.StorageNodeID,
+			"confirm_migration": req.ConfirmMigration,
+		})
+	} else {
+		if len(sv.SwarmConfig.Constraints) > 0 && res.OwnerNode != nil && !docker.MatchSwarmNodeConstraints(*res.OwnerNode, sv.SwarmConfig.Constraints) {
+			sv.SwarmConfig.Constraints = docker.ReconcileConstraintsForStorageNode(sv.SwarmConfig.Constraints, *res.OwnerNode, "node.id == "+req.StorageNodeID)
+			if err := sv.SwarmConfig.NormalizeAndValidate(true, len(sv.Ports) > 0); err == nil {
+				if uerr := s.store.UpdateService(r.Context(), sv); uerr == nil {
+					updatedConstraints = sv.SwarmConfig.Constraints
+				}
+			}
+		}
+		s.audit(r, "service.storage_node.pin", "service", sv.ID, map[string]any{
+			"name":                     sv.Name,
+			"storage_node_id":          res.StorageNodeID,
+			"previous_storage_node_id": res.PreviousStorageNodeID,
+			"verified":                 res.Verified,
+			"allow_unverified":         req.AllowUnverified,
+			"confirm_migration":        req.ConfirmMigration,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                   "ok",
+		"storage_node_id":          res.StorageNodeID,
+		"previous_storage_node_id": res.PreviousStorageNodeID,
+		"verified":                 res.Verified,
+		"service_missing":          res.ServiceMissing,
+		"storage_status":           res.StorageStatus,
+		"updated_constraints":      updatedConstraints,
+	})
 }

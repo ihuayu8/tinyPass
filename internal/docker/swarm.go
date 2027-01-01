@@ -1116,8 +1116,149 @@ func statefulSwarmSpec(spec map[string]any) bool {
 func storageNodeLabel(spec map[string]any) string {
 	labels, _ := spec["Labels"].(map[string]any)
 	owner, _ := labels["tinypass.storage_node"].(string)
-	return owner
+	return strings.TrimSpace(owner)
 }
+func swarmSpecConstraints(spec map[string]any) []string {
+	tt, _ := spec["TaskTemplate"].(map[string]any)
+	placement, _ := tt["Placement"].(map[string]any)
+	var out []string
+	switch raw := placement["Constraints"].(type) {
+	case []any:
+		for _, v := range raw {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	case []string:
+		for _, s := range raw {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	}
+	return out
+}
+func swarmSpecReplicas(spec map[string]any) uint64 {
+	mode, _ := spec["Mode"].(map[string]any)
+	rep, _ := mode["Replicated"].(map[string]any)
+	switch v := rep["Replicas"].(type) {
+	case float64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case uint64:
+		return v
+	case int:
+		if v > 0 {
+			return uint64(v)
+		}
+	}
+	return 0
+}
+func existingPinnedNodeID(spec map[string]any) string {
+	pinned := map[string]bool{}
+	for _, raw := range swarmSpecConstraints(spec) {
+		field, op, val, err := store.ParseSwarmConstraint(raw)
+		if err != nil {
+			continue
+		}
+		if field == "node.id" && op == "==" && val != "" {
+			pinned[val] = true
+		}
+	}
+	if len(pinned) != 1 {
+		return ""
+	}
+	for id := range pinned {
+		return id
+	}
+	return ""
+}
+func specHasNodePin(spec map[string]any, nodeID string) bool {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return false
+	}
+	for _, raw := range swarmSpecConstraints(spec) {
+		if strings.ReplaceAll(raw, " ", "") == "node.id=="+nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// ReconcileConstraintsForStorageNode removes direct node pins/exclusions and role
+// constraints that conflict with target, and optionally prepends pinExpr.
+func ReconcileConstraintsForStorageNode(constraints []string, target SwarmNodeInfo, pinExpr string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(constraints)+1)
+	add := func(expr string) {
+		expr = strings.TrimSpace(expr)
+		if expr == "" {
+			return
+		}
+		key := strings.ReplaceAll(expr, " ", "")
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, expr)
+	}
+	if strings.TrimSpace(pinExpr) != "" {
+		add(pinExpr)
+	}
+	for _, raw := range constraints {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		field, op, val, err := store.ParseSwarmConstraint(trimmed)
+		if err != nil {
+			add(trimmed)
+			continue
+		}
+		if op == "==" && (field == "node.id" || field == "node.hostname") {
+			continue
+		}
+		if op == "!=" && field == "node.id" && val == target.ID {
+			continue
+		}
+		if op == "!=" && field == "node.hostname" && target.Hostname != "" && val == target.Hostname {
+			continue
+		}
+		if op == "==" && field == "node.role" && target.Role != "" && !strings.EqualFold(val, target.Role) {
+			continue
+		}
+		add(trimmed)
+	}
+	return out
+}
+
+func (c *Client) inferUnlabelledStatefulNode(ctx context.Context, spec map[string]any, tasks []SwarmTask) (string, error) {
+	observed := map[string]bool{}
+	for _, t := range tasks {
+		if t.NodeID != "" && t.ContainerID != "" {
+			observed[t.NodeID] = true
+		}
+	}
+	if len(observed) == 1 {
+		for node := range observed {
+			return node, nil
+		}
+	}
+	if len(observed) == 0 {
+		// Unambiguous fallback 1: existing Swarm service spec already carries a single node.id== constraint.
+		if pinned := existingPinnedNodeID(spec); pinned != "" {
+			return pinned, nil
+		}
+		// Unambiguous fallback 2: single-node Swarm cluster has only one possible node.
+		if nodes, err := c.ListSwarmNodes(ctx, ""); err == nil && len(nodes) == 1 && nodes[0].ID != "" {
+			return nodes[0].ID, nil
+		}
+	}
+	return "", fmt.Errorf("cannot determine original local volume node; verify and migrate/restore storage before redeploy")
+}
+
 func (c *Client) resolveStatefulNode(ctx context.Context, name string, previouslyDeployed bool) (string, error) {
 	return c.resolveStatefulNodeWithConstraints(ctx, name, previouslyDeployed, nil)
 }
@@ -1134,17 +1275,9 @@ func (c *Client) resolveStatefulNodeWithConstraints(ctx context.Context, name st
 			if err != nil {
 				return "", err
 			}
-			observed := map[string]bool{}
-			for _, t := range tasks {
-				if t.NodeID != "" && t.ContainerID != "" {
-					observed[t.NodeID] = true
-				}
-			}
-			if len(observed) != 1 {
-				return "", fmt.Errorf("cannot determine original local volume node; verify and migrate/restore storage before redeploy")
-			}
-			for node := range observed {
-				owner = node
+			owner, err = c.inferUnlabelledStatefulNode(ctx, existing.Spec, tasks)
+			if err != nil {
+				return "", err
 			}
 		}
 	} else {
@@ -1193,6 +1326,68 @@ func (c *Client) resolveStatefulNodeWithConstraints(ctx context.Context, name st
 	}
 	return owner, nil
 }
+
+// PinSwarmServiceStorageNode explicitly records tinypass.storage_node and a matching
+// node.id== placement constraint on an existing Swarm service without altering its replica count.
+func (c *Client) PinSwarmServiceStorageNode(ctx context.Context, name, targetNodeID string, allowRunningSwitch bool) (*SwarmNodeInfo, error) {
+	targetNodeID = strings.TrimSpace(targetNodeID)
+	if targetNodeID == "" {
+		return nil, fmt.Errorf("target storage node ID is required")
+	}
+	existing, err := c.InspectSwarmService(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	ownerInfo, err := c.checkStorageNodeInfo(ctx, targetNodeID)
+	if err != nil {
+		return nil, err
+	}
+	existingOwner := storageNodeLabel(existing.Spec)
+	replicas := swarmSpecReplicas(existing.Spec)
+	tasks, err := c.ListSwarmServiceTasks(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	runningElsewhere := false
+	for _, t := range tasks {
+		if t.DesiredState == "running" && t.State == "running" && t.NodeID != "" && t.NodeID != targetNodeID {
+			runningElsewhere = true
+			break
+		}
+	}
+	if !allowRunningSwitch && (runningElsewhere || (replicas > 0 && existingOwner != "" && existingOwner != targetNodeID)) {
+		return nil, fmt.Errorf("stop the stateful service before changing its storage node")
+	}
+
+	labels, _ := existing.Spec["Labels"].(map[string]any)
+	if labels == nil {
+		labels = map[string]any{}
+	}
+	labels["tinypass.storage_node"] = targetNodeID
+	existing.Spec["Labels"] = labels
+
+	tt, _ := existing.Spec["TaskTemplate"].(map[string]any)
+	if tt == nil {
+		tt = map[string]any{}
+	}
+	placement, _ := tt["Placement"].(map[string]any)
+	if placement == nil {
+		placement = map[string]any{}
+	}
+	nextConstraints := ReconcileConstraintsForStorageNode(swarmSpecConstraints(existing.Spec), *ownerInfo, "node.id=="+targetNodeID)
+	if !MatchSwarmNodeConstraints(*ownerInfo, nextConstraints) {
+		return nil, fmt.Errorf("target storage node %s (%s) does not satisfy existing placement constraints; update conflicting constraints first", ownerInfo.Hostname, targetNodeID)
+	}
+	placement["Constraints"] = nextConstraints
+	tt["Placement"] = placement
+	existing.Spec["TaskTemplate"] = tt
+
+	path := fmt.Sprintf("/services/%s/update?version=%d&registryAuthFrom=spec", url.PathEscape(existing.ID), existing.Version.Index)
+	if err := c.doSwarmJSON(ctx, http.MethodPost, path, existing.Spec, nil, nil); err != nil {
+		return nil, err
+	}
+	return ownerInfo, nil
+}
 func (c *Client) checkStorageNode(ctx context.Context, owner string) error {
 	_, err := c.checkStorageNodeInfo(ctx, owner)
 	return err
@@ -1218,16 +1413,7 @@ func (c *Client) validateStatefulPlacement(ctx context.Context, name string, exi
 	if owner == "" {
 		return fmt.Errorf("local volume ownership not recorded; redeploy to pin the verified original node before starting/scaling")
 	}
-	tt, _ := existing.Spec["TaskTemplate"].(map[string]any)
-	placement, _ := tt["Placement"].(map[string]any)
-	constraints, _ := placement["Constraints"].([]any)
-	pinned := false
-	for _, v := range constraints {
-		if value, ok := v.(string); ok && strings.ReplaceAll(value, " ", "") == "node.id=="+owner {
-			pinned = true
-		}
-	}
-	if !pinned {
+	if !specHasNodePin(existing.Spec, owner) {
 		return fmt.Errorf("storage node placement constraint not verified; redeploy before starting/scaling")
 	}
 	if err := c.checkStorageNode(ctx, owner); err != nil {

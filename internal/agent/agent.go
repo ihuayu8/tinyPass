@@ -472,6 +472,43 @@ func (r *Runner) handleCommand(ctx context.Context, env hub.Envelope, send func(
 		}
 		reply(hub.CommandResultPayload{OK: true, Data: data})
 
+	case hub.MsgStorageStatus:
+		var p hub.ServiceActionPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		expectStateful := p.Service.Type == "database" || len(p.Service.Volumes) > 0
+		st, err := r.exec.Client().InspectStatefulStorageStatus(ctx, docker.ContainerNameForService(&p.Service), expectStateful, p.Service.ContainerID != "")
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, err := json.Marshal(st)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
+	case hub.MsgPinStorageNode:
+		var p hub.PinStorageNodePayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		ownerInfo, err := r.exec.Client().PinSwarmServiceStorageNode(ctx, docker.ContainerNameForService(&p.Service), p.StorageNodeID, p.AllowRunningSwitch)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		data, err := json.Marshal(ownerInfo)
+		if err != nil {
+			reply(hub.CommandResultPayload{OK: false, Error: err.Error()})
+			return
+		}
+		reply(hub.CommandResultPayload{OK: true, Data: data})
+
 	case hub.MsgVerifyStorage:
 		var req docker.StorageRequirement
 		if err := json.Unmarshal(env.Payload, &req); err != nil {
